@@ -4,7 +4,7 @@
 # Cách dùng:
 #   - Sửa trực tiếp file này, HOẶC chép thành `paths.local.toml` (cùng thư mục, đã gitignore) rồi sửa bản
 #     local. Nếu có `paths.local.toml` thì CLI đọc file đó trước; không có thì đọc file này.
-#   - Chỉ định file khác:  py -m preprocessing.cli --paths D:/cfg/my_paths.toml render --subset test
+#   - Chỉ định file khác:  python run.py --paths D:/cfg/my_paths.toml render --subset test
 #   - Cờ dòng lệnh (--ffpp-root, --face-db, --out, ...) luôn GHI ĐÈ giá trị trong file.
 #
 # Quy ước giá trị:

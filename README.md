@@ -19,6 +19,7 @@ Code này hiện thực Mục 2 của `../compositional_generalization_proposal.
 | `paths.toml` | — | **Đường dẫn dataset, checkpoint, LLM, output**; mỗi khóa có comment đầy đủ |
 | `paths.py` | — | Đọc `paths.toml`, resolve đường dẫn tương đối |
 | `render_run.py` | P2–P5 | Render một subset bằng nhiều tiến trình CPU (A0–A5, real); A6 chạy ở tiến trình chính (GPU); kết quả không phụ thuộc số tiến trình |
+| `run.py` | — | Điểm vào CLI khi đứng trong `preprocessing/` |
 | `cli.py` | — | Các lệnh `paths`, `p1`, `render`, `validate`, `demo` |
 | `tests/test_pipeline.py` | — | 12 test bất biến |
 
@@ -27,21 +28,21 @@ Code này hiện thực Mục 2 của `../compositional_generalization_proposal.
 **Bước 1: khai báo đường dẫn.** Điền `paths.toml`, hoặc chép thành `paths.local.toml` (đã gitignore, được ưu tiên đọc trước) rồi điền bản local. Đường dẫn tương đối tính từ thư mục `preprocessing/`; các khóa trong `[output]` tính từ `output.root` (mặc định `CompFFD/data`). Kiểm tra bằng:
 
 ```bash
-py -m preprocessing.cli paths      # in đường dẫn đã resolve, đánh dấu [có] / [CHƯA CÓ]
+python run.py paths      # in đường dẫn đã resolve, đánh dấu [có] / [CHƯA CÓ]
 ```
 
-**Bước 2: chạy**, từ thư mục `CompFFD/`. Cờ dòng lệnh ghi đè giá trị trong file; `--paths <file>` dùng file cấu hình khác.
+**Bước 2: chạy**, đứng trong thư mục `preprocessing/` (từ `CompFFD/` thì thay `python run.py` bằng `python -m preprocessing.cli`). Cờ dòng lệnh ghi đè giá trị trong file; `--paths <file>` dùng file cấu hình khác.
 
 ```bash
-py -m unittest preprocessing.tests.test_pipeline -v     # 12 test, ~3 s
-py -m preprocessing.cli demo                            # MINH HỌA: P1(gộp vùng)→P6 trên 6 mặt tổng hợp → output.demo
+python -m unittest tests.test_pipeline -v              # 12 test, ~3 s
+python run.py demo                                      # MINH HỌA: P1(gộp vùng)→P6 trên 6 mặt tổng hợp → output.demo
 
 # Khi đã có FF++ và checkpoint (cần GPU):
-py -m preprocessing.cli p1                                       # → output.face_db
-py -m preprocessing.cli render --subset test --a6                # → output.compsynth
-py -m preprocessing.cli render --subset val  --a6 --include-a0
-py -m preprocessing.cli render --subset train_pool --per-frame 12 --a6
-py -m preprocessing.cli validate
+python run.py p1                                       # → output.face_db
+python run.py render --subset test --a6                # → output.compsynth
+python run.py render --subset val  --a6 --include-a0
+python run.py render --subset train_pool --per-frame 12 --a6
+python run.py validate
 ```
 
 **Cài thư viện (một lượt, đã cố định version).** Máy train là **Windows**, dùng Python 3.12 (onnxruntime-gpu chưa có wheel cho 3.15).
@@ -107,7 +108,7 @@ Sau đó chạy `render` trên Windows như bình thường. `paths.toml` đã �
   | 11 | 11 | 3,5× |
 
   Với số mẫu nhỏ, thời gian khởi động tiến trình chiếm phần lớn: mỗi tiến trình mất 1–2 s để import thư viện.
-- Trên Windows, tiến trình con được tạo bằng spawn. Vì vậy phải chạy qua `python -m preprocessing.cli`, hoặc từ một script có `if __name__ == "__main__":`. Không chạy được bằng code dán vào stdin.
+- Trên Windows, tiến trình con được tạo bằng spawn. Vì vậy phải chạy qua `python run.py` (hoặc `python -m preprocessing.cli`), hoặc từ một script có `if __name__ == "__main__":`. Không chạy được bằng code dán vào stdin.
 
 ## Đã chạy thử và chưa chạy thử
 

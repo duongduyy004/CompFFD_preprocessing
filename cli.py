@@ -1,16 +1,17 @@
-"""CLI cho preprocessing CompFFD. Chạy từ thư mục CompFFD/.
+"""CLI cho preprocessing CompFFD. Chạy trong preprocessing/: `python run.py <lệnh>`
+(hoặc trong CompFFD/: `python -m preprocessing.cli <lệnh>`).
 
 Đường dẫn dataset, checkpoint và output lấy từ preprocessing/paths.toml (hoặc paths.local.toml nếu có,
 hoặc file chỉ định bằng --paths). Cờ dòng lệnh ghi đè giá trị trong file.
 
-    py -m preprocessing.cli paths                      # in đường dẫn đã resolve, đánh dấu cái nào chưa có
-    py -m preprocessing.cli p1
-    py -m preprocessing.cli render --subset test [--a6]
-    py -m preprocessing.cli render --subset val --include-a0 [--a6]
-    py -m preprocessing.cli render --subset train_pool --per-frame 12 [--a6]
-    py -m preprocessing.cli validate
-    py -m preprocessing.cli demo                       # MINH HỌA: mặt tổng hợp, không cần FF++/GPU
-    py -m preprocessing.cli --paths D:/cfg/my.toml render --subset test
+    python run.py paths                      # in đường dẫn đã resolve, đánh dấu cái nào chưa có
+    python run.py p1
+    python run.py render --subset test [--a6]
+    python run.py render --subset val --include-a0 [--a6]
+    python run.py render --subset train_pool --per-frame 12 [--a6]
+    python run.py validate
+    python run.py demo                       # MINH HỌA: mặt tổng hợp, không cần FF++/GPU
+    python run.py --paths D:/cfg/my.toml render --subset test
 """
 from __future__ import annotations
 
@@ -200,7 +201,7 @@ def fill_from_paths(args, P: Paths):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="preprocessing.cli")
+    ap = argparse.ArgumentParser(prog="run.py")
     ap.add_argument("--paths", default=None, help="file TOML đường dẫn (mặc định preprocessing/paths.local.toml "
                                                   "nếu có, không thì preprocessing/paths.toml)")
     sub = ap.add_subparsers(dest="cmd", required=True)

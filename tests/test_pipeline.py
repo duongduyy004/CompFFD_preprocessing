@@ -1,7 +1,12 @@
-"""Kiểm tra bất biến của preprocessing trên mặt tổng hợp (MINH HỌA). Chạy từ CompFFD/:
-    py -m unittest preprocessing.tests.test_pipeline -v
+"""Kiểm tra bất biến của preprocessing trên mặt tổng hợp (MINH HỌA).
+    Trong preprocessing/:  python -m unittest tests.test_pipeline -v
+    Trong CompFFD/:        python -m unittest preprocessing.tests.test_pipeline -v
 """
+import sys
 import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # thư mục chứa package preprocessing
 
 import numpy as np
 
