@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 import config as C
+from artifacts import ArtifactFailed
 from companno import train_text_for_split
 from compsynth import Sample, random_recipe, real_sample, render, stable_seed, target_ok
 from p1_face import FaceRecord, region_masks
@@ -85,11 +86,11 @@ def to_regionfactor(img, mask_bin, rmap, L0, L1, pair, a0_as_real=False) -> dict
             "region_w": region_w, "forg_mask": forg, "pair": pair or "real"}
 
 
-def to_mllm_chat(ann: dict, pair: str | None, split, rng, prompt="<image>\nIs this face real or manipulated? "
+def to_mllm_chat(ann: dict, pair: str | None, L1: dict, split, rng, prompt="<image>\nIs this face real or manipulated? "
                  "Describe any manipulated region and artifact.") -> dict | None:
     """1 câu L5 (thiếu thì L4) + 2–3 câu L6 (≥1 pos và ≥1 neg; ảnh real toàn neg). Chỉ ảnh real hoặc ô seen;
     câu/QA nhắc ô unseen đã bị lọc. Loss chỉ tính trên token của assistant."""
-    kept = train_text_for_split(ann, pair, split)
+    kept = train_text_for_split(ann, pair, split, L1)
     if kept is None:
         return None
     desc = list(kept["L5"]) or ([kept["L4"]] if kept["L4"] else [])
@@ -130,7 +131,7 @@ class CompFFDTrain:
         self.cells = split.seen_cells()
         self.a6_pool = {}
         for row in a6_pool or []:
-            if row["split_tag"]["pair"] in split.seen:
+            if row["split_tag"]["pair"] in split.seen and split.train_ok(row["L1"]):
                 self.a6_pool.setdefault(row["split_tag"]["pair"], []).append(row)
         missing = [c for c in self.cells if c[1] == "A6" and C.cell_name(*c) not in self.a6_pool]
         if missing:
@@ -138,6 +139,7 @@ class CompFFDTrain:
             self.cells = [c for c in self.cells if c not in missing]
         self.len = epoch_len or 2 * len(self.frames)
         self.epoch = 0
+        self.max_draws = 50
         self._cache = {} if cache_faces else None
 
     def __len__(self):
@@ -155,8 +157,9 @@ class CompFFDTrain:
         return f
 
     def _draw(self, rng, want_fake):
-        face = self.face(self.frames[int(rng.integers(len(self.frames)))])
+        fid = self.frames[int(rng.integers(len(self.frames)))]
         if not want_fake:
+            face = self.face(fid)
             if self.rho_a0 > 0 and rng.random() < self.rho_a0:
                 r = C.REGIONS[int(rng.integers(len(C.REGIONS)))]
                 return render(face, random_recipe(face.frame_id, r, C.CONTROL, rng)), True
@@ -165,14 +168,20 @@ class CompFFDTrain:
         if a == "A6":
             rows = self.a6_pool[C.cell_name(r, a)]
             return load_row_sample(rows[int(rng.integers(len(rows)))], self.a6_root, self.face_db), False
+        face = self.face(fid)
         return render(face, random_recipe(face.frame_id, r, a, rng)), False
 
     def __getitem__(self, i):
         rng = np.random.default_rng([self.seed, self.epoch, i])
         want_fake = bool(rng.random() < 0.5)
-        for _ in range(20):
-            s, is_a0 = self._draw(rng, want_fake)
+        for _ in range(self.max_draws):
+            try:
+                s, is_a0 = self._draw(rng, want_fake)
+            except ArtifactFailed:
+                continue
             if s.L0 == "fake" and not target_ok(s):
+                continue
+            if not self.split.train_ok(s.L1):         # mask tràn → nhãn chứa ô unseen: bỏ, bốc lại
                 continue
             g = geometric_aug(s.image, s.L2["mask_bin"], s.region_map, rng)
             if g is None:
@@ -182,7 +191,7 @@ class CompFFDTrain:
             out = to_regionfactor(img, mb, rm, s.L0, s.L1, s.pair, a0_as_real=is_a0)
             out["is_a0"] = int(is_a0)
             return out
-        raise RuntimeError("không bốc được mẫu hợp lệ sau 20 lần")
+        raise RuntimeError(f"không bốc được mẫu hợp lệ sau {self.max_draws} lần")
 
 
 # ---------------------------------------------------------------- val / test offline
@@ -199,16 +208,23 @@ def load_row_sample(row: dict, root: Path, face_db: Path) -> Sample:
 
 
 class CompFFDEval:
-    """Val/test CompSynth. cells='seen' bắt buộc cho val khi chọn hyperparameter (nhìn ô unseen = rò rỉ).
-    Hậu xử lý cố định theo id (giống nhau giữa mọi mô hình), áp như nhau cho real và fake."""
+    """Val/test CompSynth. Hậu xử lý cố định theo id (giống nhau giữa mọi mô hình), áp như nhau cho real và fake.
 
-    def __init__(self, rows: list[dict], root: Path, face_db: Path, split=None, cells: str = "all",
+    `cells` bắt buộc ghi rõ (không có mặc định, để không vô tình nhìn ô unseen):
+      'seen'   — dùng cho val khi chọn hyperparameter/ngưỡng: ô đích seen VÀ nhãn L1 không chứa ô unseen nào.
+      'unseen' — ô đích unseen (đánh giá tổ hợp).
+      'all'    — toàn bộ (chỉ cho test, báo cáo cuối; gồm cả A0)."""
+
+    def __init__(self, rows: list[dict], root: Path, face_db: Path, split, cells: str,
                  postprocess_seed: int | None = 0):
-        assert cells in ("all", "seen", "unseen")
+        assert cells in ("all", "seen", "unseen"), cells
         if cells != "all":
-            assert split is not None
-            rows = [r for r in rows if r["L0"] == "real" or
-                    (r["split_tag"]["pair"] in (split.seen if cells == "seen" else split.unseen))]
+            assert split is not None, "cells='seen'/'unseen' cần split"
+            st = lambda r: split.status(r["split_tag"]["pair"])
+            if cells == "seen":
+                rows = [r for r in rows if st(r) in ("real", "seen") and split.train_ok(r["L1"])]
+            else:
+                rows = [r for r in rows if st(r) in ("real", "unseen")]
         self.rows, self.root, self.face_db, self.pp_seed = rows, Path(root), Path(face_db), postprocess_seed
 
     def __len__(self):

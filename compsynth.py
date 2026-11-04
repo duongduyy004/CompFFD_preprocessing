@@ -4,7 +4,7 @@ Quy trình cho một mẫu fake (Mục 3.3 bản đầy đủ):
     1. I' ← Artifact_a(I, M_r, s)
     2. M  ← vùng đích (A5: hợp vùng trước/sau warp) → dilate/erode k ∈ [0,5] → blur σ_m ~ U(1,15)
        (σ_m CÙNG phân phối cho mọi loại, kể cả A0, để độ sắc seam không lộ loại artifact)
-    3. I_fake ← M ⊙ I' + (1 − M) ⊙ I        (A1: M nhân thêm alpha)
+    3. I_fake ← M ⊙ I' + (1 − M) ⊙ I
     4. L1 từ o_r = |1[M>0.1] ∩ M_r| / |M_r| (A5: M_r lấy SAU warp), L2 = 1[M>0.1] + bbox, L3 = s, params
 
 Cùng recipe + cùng phiên bản code → cùng ảnh (mọi ngẫu nhiên lấy từ seed của recipe), nên tập train
@@ -141,7 +141,7 @@ def structural_labels(M: np.ndarray, region_map: np.ndarray, artifact: str | Non
 class Sample:
     id: str
     image: np.ndarray              # uint8 H×W×3 RGB
-    M: np.ndarray                  # float32 H×W, mask mềm (đã nhân alpha với A1); real: 0
+    M: np.ndarray                  # float32 H×W, mask mềm dùng để ghép (cũng là mask tính nhãn); real: 0
     region_map: np.ndarray         # uint8 H×W (A5: sau warp)
     recipe: dict | None
     L0: str
@@ -162,20 +162,29 @@ def render(face: FaceRecord, recipe: Recipe) -> Sample:
     target = face.region_map == C.REGIONS.index(recipe.region) + 1
     if not target.any():
         raise ValueError(f"{face.frame_id}: vùng {recipe.region} rỗng")
-    ctx = RegionCtx(recipe.region, target, face.region_map, face.landmarks)
+    # M dựng trước artifact (rng riêng [seed, 2]) để A6 biết vùng cần inpaint. A5 đổi hình vùng nên dựng M sau.
+    pre = None
+    if recipe.artifact != "A5":
+        pre = soft_mask(target, np.random.default_rng([recipe.seed, 2]))
+        pre = (protect(pre[0], face.region_map, recipe.region), pre[1])
+    ctx = RegionCtx(recipe.region, target, face.region_map, face.landmarks,
+                    support=None if pre is None else pre[0] > C.SUPPORT_EPS)
     out = ARTIFACT_FNS[recipe.artifact](img, ctx, recipe.strength, np.random.default_rng([recipe.seed, 1]))
     rmap = out.region_map if out.region_map is not None else face.region_map
-    tgt = out.target_mask if out.target_mask is not None else target
-    M, mparams = soft_mask(tgt, np.random.default_rng([recipe.seed, 2]))
-    M = protect(M, rmap, recipe.region)
-    Me = (M * out.alpha)[..., None]
+    if pre is None:
+        tgt = out.target_mask if out.target_mask is not None else target
+        M, mparams = soft_mask(tgt, np.random.default_rng([recipe.seed, 2]))
+        M = protect(M, rmap, recipe.region)
+    else:
+        M, mparams = pre
+    Me = M[..., None]
     fake = np.clip(np.rint(Me * out.image + (1.0 - Me) * img.astype(np.float32)), 0, 255).astype(np.uint8)
     lab = structural_labels(M, rmap, recipe.artifact)
     L3 = {"artifact": recipe.artifact, "strength": recipe.strength,
           "strength_bin": strength_bin(recipe.artifact, recipe.strength),
           "params": out.params, "mask": mparams, "o_r": lab["o_r"],
           "calibrated": C.STRENGTH_CALIBRATED}
-    return Sample(recipe.id, fake, M * out.alpha, rmap, recipe.to_dict(), "fake", lab["L1"],
+    return Sample(recipe.id, fake, M, rmap, recipe.to_dict(), "fake", lab["L1"],
                   {"mask_bin": lab["mask_bin"], "bbox": lab["bbox"], "bbox_all": lab["bbox_all"]},
                   L3, {**face.meta, "frame_id": face.frame_id})
 

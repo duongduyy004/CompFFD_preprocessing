@@ -97,12 +97,17 @@ class TestCompAnno(unittest.TestCase):
         ann["L6"].append({"type": "contrast", "q": f"Is the artifact on the {r} x or y?", "a": "x"})
         ann["L5"] = ["leak: " + l4_template("fake", {q: (a if q == r else "pristine") for q in C.REGIONS},
                                              {"strength_bin": "subtle"}, np.random.default_rng(0))]
-        kept = train_text_for_split(ann, C.cell_name(seen_r, seen_a), sp)
+        kept = train_text_for_split(ann, C.cell_name(seen_r, seen_a), sp, L1)
         self.assertEqual(kept["L5"], [])
         for t in [kept["L4"]] + [q["q"] + " " + q["a"] for q in kept["L6"]]:
             for ur, ua in sp.unseen_cells():
                 self.assertFalse(mentions_cell(t, ur, ua), t)
-        self.assertIsNone(train_text_for_split(ann, C.cell_name(r, a), sp))   # ảnh ô unseen: bỏ hẳn
+        self.assertIsNone(train_text_for_split(ann, C.cell_name(r, a), sp, L1))   # ảnh ô unseen: bỏ hẳn
+        ur, ua = next(c for c in sp.unseen_cells() if c[0] != seen_r)
+        spill = {**L1, ur: ua}                   # ô đích seen nhưng mask tràn → nhãn có ô unseen
+        self.assertTrue(sp.train_ok(L1))
+        self.assertFalse(sp.train_ok(spill))
+        self.assertIsNone(train_text_for_split(ann, C.cell_name(seen_r, seen_a), sp, spill))
 
 
 class TestSplitsAndLoader(unittest.TestCase):
@@ -126,6 +131,96 @@ class TestSplitsAndLoader(unittest.TestCase):
         self.assertEqual(d["region_w"].shape, (5, C.PATCH_GRID, C.PATCH_GRID))
         self.assertEqual(int(d["y_art"][0]), C.ARTIFACTS.index("A5") + 1)
         self.assertEqual(d["y_bin"], 1)
+
+
+class TestReviewFixes(unittest.TestCase):
+    """Các lỗi tìm được khi review code 04/11/2026."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.face = synthetic_face(11)
+        cls.sp = load_split("S-bal-01")
+
+    def test_train_online_never_labels_unseen(self):
+        import tempfile
+        from pathlib import Path
+        from loader import CompFFDTrain
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(3):
+                synthetic_face(200 + i, subset="train").save(Path(d))
+            fids = sorted(p.stem for p in Path(d).glob("*.npz"))
+            tr = CompFFDTrain(Path(d), fids, self.sp, seed=1, epoch_len=60)
+            outs = [tr[i] for i in range(len(tr))]
+        n_fake = 0
+        for o in outs:                                   # kiểm trên nhãn đầu ra y_art, không dùng lại bộ lọc
+            for r, y in zip(C.REGIONS, o["y_art"].tolist()):
+                if 1 <= y <= len(C.ARTIFACTS):
+                    n_fake += 1
+                    self.assertNotIn(C.cell_name(r, C.ARTIFACTS[y - 1]), self.sp.unseen, o["pair"])
+        self.assertGreater(n_fake, 0)
+
+    def test_hygiene_counts_label_spill(self):
+        from validate import check_split_hygiene, hygiene_ok
+        sr, sa = self.sp.seen_cells()[0]
+        ur, ua = next(c for c in self.sp.unseen_cells() if c[0] != sr)
+        L1 = {q: "pristine" for q in C.REGIONS}
+        L1.update({sr: sa, ur: ua})
+        row = {"id": "x", "L0": "fake", "L1": L1, "split_tag": {"pair": C.cell_name(sr, sa)},
+               "source": {"identity": "001"}, "L4": "", "L5": [], "L6": []}
+        h = check_split_hygiene({"train_pool": [row]}, [self.sp])
+        self.assertEqual(h["label_spill_dropped"], {"S-bal-01/train_pool": 1})
+        self.assertEqual(h["label_leaks_after_filter"], {})
+        self.assertTrue(hygiene_ok(h))
+
+    def test_eval_cells_required_and_filtered(self):
+        from loader import CompFFDEval
+        with self.assertRaises(TypeError):
+            CompFFDEval([], ".", ".", self.sp)
+        sr, sa = self.sp.seen_cells()[0]
+        ur, ua = next(c for c in self.sp.unseen_cells() if c[0] != sr)
+        clean = {q: "pristine" for q in C.REGIONS}
+        clean[sr] = sa
+        rows = [{"L0": "fake", "L1": clean, "split_tag": {"pair": C.cell_name(sr, sa)}},
+                {"L0": "fake", "L1": {**clean, ur: ua}, "split_tag": {"pair": C.cell_name(sr, sa)}},
+                {"L0": "fake", "L1": {**clean, sr: "pristine", ur: ua}, "split_tag": {"pair": C.cell_name(ur, ua)}}]
+        self.assertEqual(len(CompFFDEval(rows, ".", ".", self.sp, cells="seen")), 1)
+        self.assertEqual(len(CompFFDEval(rows, ".", ".", self.sp, cells="unseen")), 1)
+
+    def test_a6_outside_support_untouched(self):
+        import artifacts
+        prev = artifacts.INPAINTER
+        noise = lambda img, m, st, seed: np.random.default_rng(seed).uniform(0, 255, img.shape).astype(np.float32)
+        artifacts.INPAINTER = noise                      # đổi cả ảnh, như VAE decode + resize
+        try:
+            for r in C.REGIONS:
+                s = render(self.face, fixed_recipe(self.face.frame_id, r, "A6", "test"))
+                out = s.M <= C.SUPPORT_EPS
+                self.assertTrue(np.array_equal(s.image[out], self.face.image[out]), r)
+                self.assertGreater(int((s.image != self.face.image).any(-1).sum()), 0, r)
+        finally:
+            artifacts.INPAINTER = prev
+
+    def test_a1_label_mask_is_blend_mask(self):
+        s = render(self.face, fixed_recipe(self.face.frame_id, "mouth", "A1", "test"))
+        self.assertTrue(np.array_equal(s.L2["mask_bin"], s.M > C.L2_BIN_THR))
+        self.assertTrue(np.array_equal(s.image[s.M == 0], self.face.image[s.M == 0]))
+
+    def test_a5_fails_instead_of_folding(self):
+        import artifacts
+        from artifacts import ArtifactFailed
+        prev = artifacts._tri_area
+        calls = [0]
+
+        def flipped(pts, tris):                          # lần đầu (src) dương, mọi lần sau (dst) đều lật
+            calls[0] += 1
+            a = np.abs(prev(pts, tris))
+            return a if calls[0] == 1 else -a
+        artifacts._tri_area = flipped
+        try:
+            with self.assertRaises(ArtifactFailed):
+                render(self.face, fixed_recipe(self.face.frame_id, "nose", "A5", "test"))
+        finally:
+            artifacts._tri_area = prev
 
 
 if __name__ == "__main__":

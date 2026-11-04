@@ -7,20 +7,20 @@ Code này hiện thực Mục 2 của `../compositional_generalization_proposal.
 | File | Giai đoạn | Nội dung |
 |---|---|---|
 | `config.py` | — | Lưới 5 vùng × 6 loại + A0, các ngưỡng (o_r, L2, PSNR), phân phối σ_m, tham số P6 |
-| `splits.py` | — | Đọc `../compffd_splits/S-bal-*.json` và tra seen/unseen theo `pair`; đọc split video chuẩn của FF++ |
+| `splits.py` | — | Đọc `compffd_splits/S-bal-*.json` (trong repo), tra seen/unseen theo `pair` và theo toàn bộ nhãn L1 (`train_ok`); đọc split video chuẩn của FF++ |
 | `p1_face.py` | P1 | Lấy frame, RetinaFace, căn 336, landmark 81, BiSeNet, gộp 5 vùng không chồng lấp, QC (diện tích, yaw), cache `face_db/*.npz` |
 | `artifacts.py` | P2 | Primitive A0–A6. Cường độ chuẩn hóa s ∈ [0,1] được ánh xạ sang tham số gốc |
 | `compsynth.py` | P2 | Recipe → ảnh fake + L0–L3 trong cùng một lời gọi. Mask mềm, vùng bảo vệ, o_r |
 | `companno.py` | P3 | L4 template, L6 hỏi–đáp, L5 (LLM paraphrase qua endpoint vLLM), verifier parse ngược, lọc leakage theo split |
 | `validate.py` | P4 | Schema, khớp ảnh–nhãn, PSNR trong mask, khớp giữa các tầng, identity rời nhau, quét text, trùng lặp, overlay cho người kiểm |
 | `storage.py` | P5 | Manifest (Parquet nếu có `pyarrow`, nếu không thì JSONL), mask PNG, ảnh PNG cho val/test, dataset card |
-| `loader.py` | P6 | Train online: real:fake 1:1, fake chia đều các ô seen, có điều kiện I1 (`rho_a0`). Val/test offline (`cells="seen"` cho val). Adapter cho RegionFactor và MLLM |
+| `loader.py` | P6 | Train online: real:fake 1:1, fake chia đều các ô seen, có điều kiện I1 (`rho_a0`). Val/test offline (`cells` bắt buộc ghi rõ; `"seen"` cho val). Adapter cho RegionFactor và MLLM |
 | `synthetic_face.py` | — | Mặt vẽ bằng hình học, **MINH HỌA**, chỉ dùng để chạy thử khi chưa có FF++ |
 | `paths.toml` | — | **Đường dẫn dataset, checkpoint, LLM, output**; mỗi khóa có comment đầy đủ |
 | `paths.py` | — | Đọc `paths.toml`, resolve đường dẫn tương đối |
 | `render_run.py` | P2–P5 | Render một subset bằng nhiều tiến trình CPU (A0–A5, real); A6 chạy ở tiến trình chính (GPU); kết quả không phụ thuộc số tiến trình |
 | `cli.py` | — | Các lệnh `paths`, `p1`, `render`, `validate`, `demo` |
-| `tests/test_pipeline.py` | — | 12 test bất biến |
+| `tests/test_pipeline.py` | — | 18 test bất biến |
 
 ## Chạy
 
@@ -33,7 +33,7 @@ python cli.py paths      # in đường dẫn đã resolve, đánh dấu [có] /
 **Bước 2: chạy.** Mọi lệnh chạy từ thư mục gốc repo (`./`). Cờ dòng lệnh ghi đè giá trị trong file; `--paths <file>` dùng file cấu hình khác.
 
 ```bash
-python -m unittest tests.test_pipeline -v              # 12 test, ~3 s
+python -m unittest tests.test_pipeline -v              # 18 test, ~3 s
 python cli.py demo                                      # MINH HỌA: P1(gộp vùng)→P6 trên 6 mặt tổng hợp → output.demo
 
 # Khi đã có FF++ và checkpoint (cần GPU):
@@ -124,6 +124,10 @@ Các mục dưới đây chưa có trong đề cương. Nếu giữ, cần ghi v
 3. **Bốc lại xác định ở val/test.** Mẫu không đạt P4 (o_r của vùng đích < 0.3, hoặc PSNR ≥ 45 dB) được render lại với tag `subset#k`, tối đa 5 lần. Số lần thử ghi vào `L3.attempt`. Lý do: loại hẳn mẫu sẽ làm thủng lưới ghép cặp theo frame. Cái giá: bước PSNR hơi thiên về mẫu mạnh hơn, nên cần báo cáo tỉ lệ bốc lại theo từng ô.
 4. **Few-shot paraphrase dạng khuyết** (`[ARTIFACT] on the [REGION]`). Đề cương ghi "few-shot chỉ lấy từ tổ hợp seen". Nhưng pool annotation dùng chung cho cả 9 split, và ô nào cũng unseen ở 3 split. Vì vậy không có ví dụ lexical nào an toàn cho mọi split.
 5. **Leakage xử lý ở lúc nạp.** Annotation sinh một lần, không phụ thuộc split. `train_text_for_split` bỏ ảnh của ô unseen và bỏ mọi câu hoặc QA nhắc tới ô unseen, ví dụ lựa chọn sai trong câu contrast. `validate` kiểm lại bước lọc này trên cả 9 split.
+8. **Lọc leakage trên nhãn, không chỉ trên ô đích** (sửa sau review 04/11/2026). Mask của ô seen có thể tràn sang vùng khác (skin không được bảo vệ) và gán nhãn một ô unseen, ví dụ eyes×A2 tràn sang skin thành skin×A2. Mẫu như vậy bị bỏ ở train online (bốc lại), ở pool A6, ở text MLLM và ở `CompFFDEval(cells="seen")`. `validate` đếm số mẫu bị bỏ theo split (`label_spill_dropped`) và kiểm bằng cách tra thẳng L1 (`label_leaks_after_filter` phải bằng 0). Hệ quả cần đo ở pilot: ô hay tràn (ví dụ ô eyes, mouth sang skin) bị bỏ nhiều hơn ở những split mà ô skin cùng loại là unseen, nên phân bố σ_m của ô đó trong train nghiêng về σ nhỏ.
+9. **A6 inpaint đúng vùng M > 0** (sửa sau review). Trước đây SD chỉ inpaint vùng đích nới 4 px, trong khi M rộng hơn tới khoảng 3σ_m; dải giữa hai mask mang dấu vết VAE và resize 336→512→336 (giống A3). Nay M được dựng trước artifact, mask SD = vùng M > `SUPPORT_EPS` (nới 1 px), và ngoài mask SD giữ nguyên pixel gốc.
+10. **A1: alpha nằm trong I'** (sửa sau review). Trước đây ảnh được ghép bằng M·alpha còn nhãn tính trên M. Nay I' = alpha·nguồn + (1 − alpha)·I, ghép bằng M như mọi loại; ảnh fake không đổi (cùng công thức), nhưng `Sample.M` giờ trùng với mask tính nhãn.
+11. **A5 không dùng warp lật tam giác** (sửa sau review). Nếu sau 5 lần giảm d vẫn lật thì báo `ArtifactFailed`; render (val/test) và train online bốc lại recipe. `disp_px` ghi đúng d đã dùng.
 6. **A0 trong P6.** Ở train thường, A0 nhận `y_art = −100`. Ở điều kiện I1, ảnh A0 nhận nhãn real với `y_art = 0` và cờ `is_a0 = 1`.
 7. **A3:** biến thể super-resolution mới có hook (`artifacts.SR_FN`, `SR_P = 0`); chưa gắn Real-ESRGAN.
 

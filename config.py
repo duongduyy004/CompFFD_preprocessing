@@ -80,6 +80,9 @@ SIGMA_MAX_PER_THICKNESS = 0.5     # σ thực dùng = min(σ_m, 0.5 × độ dà
 # skin không được bảo vệ: vùng lớn, phần tràn sang nhỏ và đã đo bằng o_r. Chỉ phụ thuộc vùng, không theo loại.
 PROTECT_REGIONS = ["eyes", "nose", "mouth", "boundary"]
 PROTECT_SIGMA = 1.0
+# Ngưỡng "M > 0" khi lấy vùng hỗ trợ của mask (A6 inpaint đúng vùng này). M ≤ 0.5/255 → mọi pixel đổi < 0.5
+# mức xám, làm tròn về giá trị gốc, nên phần ngoài vùng này giữ nguyên ảnh real.
+SUPPORT_EPS = 0.5 / 255
 O_R_POS = 0.30                    # o_r ≥ 0.30 → nhãn A_k
 O_R_NEG = 0.05                    # o_r < 0.05 → pristine; giữa hai ngưỡng → ignore
 L2_BIN_THR = 0.10                 # mask nhị phân L2 = 1[M > 0.1]

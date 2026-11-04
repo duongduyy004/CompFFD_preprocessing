@@ -8,9 +8,15 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from config import CELLS, CONTROL, cell_name, parse_cell
+from config import ARTIFACTS, CELLS, CONTROL, cell_name, parse_cell
 
-DEFAULT_SPLIT_DIR = Path(__file__).resolve().parent.parent / "compffd_splits"
+DEFAULT_SPLIT_DIR = Path(__file__).resolve().parent / "compffd_splits"     # nằm trong repo (xem SOURCE.md)
+
+
+def labeled_cells(L1: dict) -> set[str]:
+    """Mọi ô (vùng×loại A1–A6) mà nhãn L1 gán cho ảnh, gồm cả vùng bị mask tràn sang (không chỉ vùng đích).
+    A0 (đối chứng), pristine, ignore không tính."""
+    return {cell_name(r, a) for r, a in L1.items() if a in ARTIFACTS}
 
 
 @dataclass(frozen=True)
@@ -31,6 +37,12 @@ class CompSplit:
             return "unseen"
         raise KeyError(f"ô {pair} không có trong split {self.name}")
 
+    def train_ok(self, L1: dict) -> bool:
+        """Được dùng để train (hoặc chọn hyperparameter trên val) ở split này: KHÔNG ô nào trong nhãn L1 là
+        unseen. Kiểm tra trên L1 chứ không chỉ trên `pair`, vì mask của ô seen có thể tràn sang vùng khác và gán
+        nhãn một ô unseen (ví dụ eyes×A2 tràn sang skin → skin×A2)."""
+        return not (labeled_cells(L1) & self.unseen)
+
     def seen_cells(self) -> list[tuple[str, str]]:
         return [c for c in CELLS if cell_name(*c) in self.seen]
 
@@ -50,7 +62,10 @@ def load_split(name_or_path: str | Path, split_dir: Path = DEFAULT_SPLIT_DIR) ->
 
 
 def load_all_splits(split_dir: Path = DEFAULT_SPLIT_DIR) -> list[CompSplit]:
-    return [load_split(p) for p in sorted(split_dir.glob("S-bal-*.json"))]
+    files = sorted(Path(split_dir).glob("S-bal-*.json"))
+    if not files:     # danh sách rỗng sẽ làm mọi kiểm tra leakage "đạt" mà không kiểm gì
+        raise FileNotFoundError(f"không thấy S-bal-*.json trong {split_dir}")
+    return [load_split(p) for p in files]
 
 
 def ffpp_video_subsets(split_json_dir: Path) -> dict[str, str]:

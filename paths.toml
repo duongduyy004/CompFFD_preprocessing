@@ -57,8 +57,9 @@ diff_root = ""
 
 [splits]
 # Thư mục chứa 9 split tổ hợp S-bal-01..09.json (20 ô seen / 10 ô unseen mỗi split),
-# sinh bởi scripts/compffd_splits.py. Dùng bởi: validate (quét leakage text), loader (tra seen/unseen).
-compffd_split_dir = "../compffd_splits"
+# sinh bởi CompFFD/scripts/compffd_splits.py; đã chép vào repo (compffd_splits/, nguồn + sha256 ở SOURCE.md).
+# Dùng bởi: validate (quét leakage nhãn + text), loader (tra seen/unseen).
+compffd_split_dir = "compffd_splits"
 
 
 [models]

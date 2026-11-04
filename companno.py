@@ -459,10 +459,13 @@ class L5Pool:
 
 
 # ---------------------------------------------------------------- vệ sinh split
-def train_text_for_split(ann: dict, pair: str | None, split) -> dict | None:
-    """Text được phép dùng để train ở `split`: ảnh phải là real hoặc thuộc ô seen; bỏ mọi câu/QA nhắc
-    tới ô unseen (ví dụ lựa chọn sai trong câu contrast). Trả về None nếu ảnh không dùng được."""
+def train_text_for_split(ann: dict, pair: str | None, split, L1: dict) -> dict | None:
+    """Text được phép dùng để train ở `split`: ảnh phải là real hoặc thuộc ô seen, và nhãn L1 không chứa ô
+    unseen nào (mask tràn); bỏ mọi câu/QA nhắc tới ô unseen (ví dụ lựa chọn sai trong câu contrast).
+    Trả về None nếu ảnh không dùng được."""
     if pair is not None and split.status(pair) != "seen":
+        return None
+    if not split.train_ok(L1):
         return None
     unseen = split.unseen_cells()
     leak = lambda t: any(mentions_cell(t, r, a) for r, a in unseen)

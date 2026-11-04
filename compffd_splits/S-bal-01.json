@@ -1,0 +1,54 @@
+{
+  "split": "S-bal-01",
+  "partition": 1,
+  "seed": 20261027,
+  "seen": [
+    "eyes×A1",
+    "eyes×A3",
+    "eyes×A5",
+    "eyes×A6",
+    "nose×A2",
+    "nose×A4",
+    "nose×A5",
+    "nose×A6",
+    "mouth×A2",
+    "mouth×A3",
+    "mouth×A4",
+    "mouth×A5",
+    "skin×A1",
+    "skin×A3",
+    "skin×A4",
+    "skin×A5",
+    "boundary×A1",
+    "boundary×A2",
+    "boundary×A4",
+    "boundary×A6"
+  ],
+  "unseen": [
+    "eyes×A2",
+    "eyes×A4",
+    "nose×A1",
+    "nose×A3",
+    "mouth×A1",
+    "mouth×A6",
+    "skin×A2",
+    "skin×A6",
+    "boundary×A3",
+    "boundary×A5"
+  ],
+  "seen_per_region": {
+    "eyes": 4,
+    "nose": 4,
+    "mouth": 4,
+    "skin": 4,
+    "boundary": 4
+  },
+  "seen_per_artifact": {
+    "A1": 3,
+    "A2": 3,
+    "A3": 3,
+    "A4": 4,
+    "A5": 4,
+    "A6": 3
+  }
+}

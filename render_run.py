@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 
 import config as C
+from artifacts import ArtifactFailed
 from companno import annotate
 from compsynth import fixed_recipe, real_sample, render, stable_seed, target_ok
 from p1_face import FaceRecord
@@ -75,7 +76,12 @@ def run_jobs(ctx: RenderCtx, fid: str, jobs) -> list[dict]:
                 s = real_sample(face)
             else:
                 r, a, tag = cell
-                s = render(face, fixed_recipe(fid, r, a, tag if att == 0 else f"{tag}#{att}", ctx.base_seed))
+                rec = fixed_recipe(fid, r, a, tag if att == 0 else f"{tag}#{att}", ctx.base_seed)
+                try:
+                    s = render(face, rec)
+                except ArtifactFailed as e:                   # ví dụ A5 lật tam giác: bốc lại recipe
+                    res["errors"][f"{rec.id}#{att}"] = [f"artifact:{e}"]
+                    continue
                 s.L3["attempt"] = att
             if s.L0 == "fake" and not target_ok(s):            # o_r vùng đích < 0.3
                 res["errors"][f"{s.id}#{att}"] = [f"label:target_not_labeled o_r={s.L3['o_r'][s.recipe['region']]}"]

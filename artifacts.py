@@ -19,19 +19,23 @@ import numpy as np
 import config as C
 
 
+class ArtifactFailed(RuntimeError):
+    """Không tạo được artifact hợp lệ với recipe này (ví dụ A5 vẫn lật tam giác). Bên gọi bốc lại recipe."""
+
+
 @dataclass
 class RegionCtx:
     region: str
     region_mask: np.ndarray        # bool H×W, vùng đích (trước artifact)
     region_map: np.ndarray         # uint8 H×W, 0..5
     landmarks: np.ndarray          # float32 81×2
+    support: np.ndarray | None = None   # bool H×W, nơi mask mềm M > 0 (compsynth tính trước; A6 dùng làm mask SD)
 
 
 @dataclass
 class ArtifactOut:
     image: np.ndarray                          # I', float32 H×W×3 trong [0, 255]
     params: dict
-    alpha: float = 1.0                         # hệ số nhân vào M (chỉ A1 khác 1)
     target_mask: np.ndarray | None = None      # thay cho region_mask khi dựng M (A5)
     region_map: np.ndarray | None = None       # region_map sau artifact (A5)
     extra: dict = field(default_factory=dict)
@@ -89,9 +93,11 @@ def a1_blend(img, ctx, s, rng):
     A = cv2.getRotationMatrix2D((float(cx), float(cy)), 0.0, sc)
     A[:, 2] += (tx, ty)
     src = cv2.warpAffine(src, A, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    # alpha là cường độ của A1 (như Δab của A2): trộn ngay trong I', để M (và nhãn L1/L2 tính từ M) giống mọi loại.
     alpha = 0.25 + 0.75 * s
+    src = alpha * src + (1.0 - alpha) * _f(img)
     p.update(op=str(op), scale=round(sc, 4), shift=(round(tx / w, 4), round(ty / h, 4)), alpha=round(alpha, 4))
-    return ArtifactOut(src, p, alpha=alpha)
+    return ArtifactOut(src, p)
 
 
 # ---------------------------------------------------------------- A2: lệch màu / ánh sáng (Lab)
@@ -215,7 +221,10 @@ def a5_warp(img, ctx, s, rng):
     th = rng.uniform(0, 2 * np.pi)
     sign = 1.0 if rng.random() < 0.5 else -1.0
     a0 = _tri_area(src, tris)
-    for _ in range(5):                                            # giảm d nếu tam giác bị lật
+    ok = False
+    for k in range(5):                                            # giảm d nếu tam giác bị lật
+        if k:
+            d *= 0.5
         dst = src.copy()
         P = src[sel]
         if mode == "translate":
@@ -226,8 +235,10 @@ def a5_warp(img, ctx, s, rng):
             dst[sel] = c + (P - c) * (1 + sign * d / rmax)
         a1 = _tri_area(dst, tris)
         if (np.sign(a1) == np.sign(a0)).all() and (np.abs(a1) > 0.1 * np.abs(a0)).all():
+            ok = True
             break
-        d *= 0.5
+    if not ok:      # không dùng warp có tam giác lật: báo lỗi để bốc lại recipe
+        raise ArtifactFailed(f"A5 {ctx.region}: tam giác vẫn lật sau 5 lần giảm d (d cuối={d:.3f}px)")
     mapx, mapy = piecewise_affine_maps(src, dst, tris, h, w)
     out = cv2.remap(_f(img), mapx, mapy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
     rmap = cv2.remap(ctx.region_map, mapx, mapy, cv2.INTER_NEAREST, borderMode=cv2.BORDER_REFLECT)
@@ -261,7 +272,9 @@ class SDInpainter:
         out = self.pipe(prompt=self.prompt, image=Image.fromarray(img).resize((512, 512)),
                         mask_image=Image.fromarray((mask * 255).astype(np.uint8)).resize((512, 512)),
                         strength=float(strength), generator=g, num_inference_steps=30).images[0]
-        return np.asarray(out.resize((w, h), Image.BICUBIC), np.float32)
+        out = np.asarray(out.resize((w, h), Image.BICUBIC), np.float32)
+        # Ngoài mask: giữ nguyên pixel gốc, không để dấu vết VAE decode + resize 336→512→336 lọt ra
+        return np.where(mask[..., None] > 0, out, img.astype(np.float32))
 
 
 INPAINTER: Callable[[np.ndarray, np.ndarray, float, int], np.ndarray] | None = None
@@ -272,10 +285,12 @@ def a6_inpaint(img, ctx, s, rng):
         raise RuntimeError("A6 cần gắn artifacts.INPAINTER = SDInpainter(...) trước khi render (offline, GPU)")
     strength = 0.3 + 0.5 * s                                      # denoise ∈ [0.3, 0.8]
     seed = int(rng.integers(0, 2**31 - 1))
-    # Mask đưa vào SD: vùng đích nới 4 px. Kết quả CHỈ được dán lại trong M ở compsynth.render,
-    # nên dấu vết VAE ngoài mask không lọt vào ảnh fake.
-    m = cv2.dilate(ctx.region_mask.astype(np.uint8), np.ones((9, 9), np.uint8))
+    # Mask SD phải phủ HẾT phần M > 0 (M nới + blur rộng hơn vùng đích tới ~3σ_m). Nếu chỉ phủ vùng đích,
+    # dải giữa hai mask mang dấu vết VAE/resize (giống A3) mà vẫn được ghép vào ảnh fake.
+    sup = ctx.support if ctx.support is not None else ctx.region_mask
+    m = cv2.dilate(sup.astype(np.uint8), np.ones((3, 3), np.uint8))
     out = INPAINTER(img, m, strength, seed)
+    out = np.where(m[..., None] > 0, out, img.astype(np.float32))     # cả với INPAINTER tùy biến
     return ArtifactOut(out, {"denoise": round(strength, 4), "sd_seed": seed, "prompt": "a natural human face",
                              "model": getattr(INPAINTER, "model_id", "custom")})
 

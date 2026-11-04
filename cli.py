@@ -28,7 +28,7 @@ from p1_face import load_face_db
 from paths import Paths, load_paths
 from splits import load_all_splits
 from storage import read_manifest, write_dataset_card, write_manifest
-from validate import check_duplicates, check_split_hygiene, dump, human_check_overlays, summarize
+from validate import check_duplicates, check_split_hygiene, dump, human_check_overlays, hygiene_ok, summarize
 
 FACE_SUBSET = {"train_pool": "train", "val": "val", "test": "test"}
 
@@ -88,7 +88,9 @@ def cmd_validate(args):
     write_dataset_card(root, card)
     dump(rep, root / "p4_global.json")
     print(json.dumps(rep, ensure_ascii=False, indent=1))
-    ok = not rep["hygiene"]["identity_overlap"] and not rep["hygiene"]["text_leaks_after_filter"]
+    ok = hygiene_ok(rep["hygiene"])
+    if "train_pool" not in by:
+        print("CẢNH BÁO: chưa có manifest train_pool → kiểm tra leakage nhãn/text train chưa chạy trên dữ liệu train")
     print("SPLIT HYGIENE:", "OK" if ok else "LỖI")
     return rep
 
@@ -194,6 +196,10 @@ def fill_from_paths(args, P: Paths):
             raise SystemExit(f"[llm].url đã đặt nhưng [llm].model trống ({P.file})")
         if args.a6 and not args.sd_model:
             raise SystemExit(f"--a6 cần [models].sd_inpaint_model ({P.file})")
+        if args.base_seed in (None, ""):      # không tự đặt mặc định: đổi seed = ra bộ test khác
+            raise SystemExit(f"[run].base_seed trống ({P.file}); điền lại hoặc truyền --base-seed")
+        if args.llm_concurrency in (None, ""):
+            args.llm_concurrency = 16
     hf = P.path("models", "hf_cache")
     if hf is not None:
         os.environ.setdefault("HF_HOME", str(hf))
