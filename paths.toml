@@ -129,5 +129,10 @@ demo = "_demo_out"
 # Thiết bị cho các model GPU (BiSeNet, insightface, SD inpainting): "cuda" | "cuda:1" | "cpu".
 device = "cuda"
 
+# Số tiến trình render CPU (ô A0–A5 và mẫu real), chia theo frame. A6 luôn chạy ở tiến trình chính (một bản
+# model SD trên GPU), song song với các tiến trình này. Kết quả không phụ thuộc giá trị này. Máy train có 12 luồng
+# CPU: để lại vài luồng cho tiến trình chính, thread L5 và hệ điều hành. Cờ dòng lệnh: --workers.
+render_workers = 8
+
 # Seed gốc cho recipe cố định của val/test. KHÔNG đổi sau khi đã công bố bộ test: đổi seed = bộ test khác.
 base_seed = 20261104

@@ -18,6 +18,7 @@ Code này hiện thực Mục 2 của `../compositional_generalization_proposal.
 | `synthetic_face.py` | — | Mặt vẽ bằng hình học, **MINH HỌA**, chỉ dùng để chạy thử khi chưa có FF++ |
 | `paths.toml` | — | **Đường dẫn dataset, checkpoint, LLM, output**; mỗi khóa có comment đầy đủ |
 | `paths.py` | — | Đọc `paths.toml`, resolve đường dẫn tương đối |
+| `render_run.py` | P2–P5 | Render một subset bằng nhiều tiến trình CPU (A0–A5, real); A6 chạy ở tiến trình chính (GPU); kết quả không phụ thuộc số tiến trình |
 | `cli.py` | — | Các lệnh `paths`, `p1`, `render`, `validate`, `demo` |
 | `tests/test_pipeline.py` | — | 12 test bất biến |
 
@@ -89,6 +90,24 @@ Sau đó chạy `render` trên Windows như bình thường. `paths.toml` đã �
 - **Ngoại lệ:** nếu MLLM được đánh giá thuộc họ Qwen thì đổi sang `hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4` (khoảng 6 GB), để model paraphrase khác họ với MLLM và MLLM không được lợi vì quen văn phong khi đo γ_explain.
 - Trước khi chạy toàn bộ, thử khoảng 1.000 mẫu (`render --limit 30`) rồi xem `L5.keep_rate` và `L5.reasons` trong `p4_<subset>.json`.
 - **Không dùng FFTG (arXiv 2502.20698) làm nguồn L5.** FFTG để MLLM nhìn ảnh rồi tự viết nội dung, ngược với nguyên tắc của CompAnno (nội dung lấy từ recipe, LLM chỉ đọc text) và làm mất điểm mới N2. FFTG chỉ dùng làm ablation: chạy annotation kiểu FFTG trên một tập con CompSynth rồi chấm bằng `verify()`, để định lượng nhiễu của nhãn do MLLM viết.
+
+## Render nhiều tiến trình
+
+`render` chia frame cho `[run].render_workers` tiến trình CPU, mặc định 8, đổi bằng `--workers`. Mỗi tiến trình render ô A0–A5 và mẫu real, chạy P4, rồi ghi ảnh/mask.
+
+- **A6** chỉ chạy ở tiến trình chính, vì GPU chỉ giữ một bản model SD; phần này chạy song song với các tiến trình CPU. L5 cũng do tiến trình chính gửi lên vLLM.
+- **Kết quả không phụ thuộc số tiến trình.** Đã kiểm tra trên mặt tổng hợp: 1 và 8 tiến trình cho manifest và ảnh trùng từng byte, cả khi có A6 (dùng inpainter giả).
+- **Tốc độ đo trên máy train** (12 luồng, 64 frame test, chưa gồm A6):
+
+  | Số tiến trình | ms/mẫu | Nhanh hơn 1 tiến trình |
+  |---|---|---|
+  | 1 | 39 | 1,0× |
+  | 4 | 15 | 2,6× |
+  | 8 | 11 | 3,7× |
+  | 11 | 11 | 3,5× |
+
+  Với số mẫu nhỏ, thời gian khởi động tiến trình chiếm phần lớn: mỗi tiến trình mất 1–2 s để import thư viện.
+- Trên Windows, tiến trình con được tạo bằng spawn. Vì vậy phải chạy qua `python -m preprocessing.cli`, hoặc từ một script có `if __name__ == "__main__":`. Không chạy được bằng code dán vào stdin.
 
 ## Đã chạy thử và chưa chạy thử
 

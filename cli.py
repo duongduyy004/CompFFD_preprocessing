@@ -20,93 +20,49 @@ import os
 from collections import Counter
 from pathlib import Path
 
-import numpy as np
 
 from . import artifacts
 from . import config as C
-from .companno import L5Pool, OpenAICompatLLM, annotate
-from .compsynth import fixed_recipe, real_sample, render, stable_seed, target_ok
-from .p1_face import FaceRecord, load_face_db
+from .companno import L5Pool, OpenAICompatLLM
+from .p1_face import load_face_db
 from .paths import Paths, load_paths
 from .splits import load_all_splits
-from .storage import read_manifest, sample_row, write_dataset_card, write_manifest, write_sample_files
-from .validate import (check_duplicates, check_row, check_split_hygiene, dump, human_check_overlays,
-                       summarize)
+from .storage import read_manifest, write_dataset_card, write_manifest
+from .validate import check_duplicates, check_split_hygiene, dump, human_check_overlays, summarize
 
 FACE_SUBSET = {"train_pool": "train", "val": "val", "test": "test"}
 
 
-def _cells(subset, include_a0, a6, rng=None, per_frame=0):
-    types = C.ARTIFACTS if a6 else [a for a in C.ARTIFACTS if a != "A6"]
-    grid = [(r, a) for r, a in C.CELLS if a in types]
-    if subset == "train_pool":
-        idx = rng.choice(len(grid), size=min(per_frame, len(grid)), replace=False)
-        return [grid[i] for i in idx]
-    return grid + (C.CONTROL_CELLS if include_a0 or subset == "test" else [])
-
-
 def cmd_render(args):
+    from .render_run import RenderCtx, render_subset
     root = Path(args.out)
     llm = None
     if args.llm_url and not args.no_llm:
         llm = OpenAICompatLLM(args.llm_url, args.llm_model)
         llm.revision = args.llm_revision
         print(f"LLM: {llm.base_url} phục vụ {llm.health()}; {args.llm_concurrency} request song song", flush=True)
-    # L5 chạy song song với render: mẫu đạt P4 được đẩy vào pool, CPU tiếp tục render mẫu kế tiếp.
+    # L5 chạy song song với render: mẫu đạt P4 được đẩy vào pool, render tiếp tục với mẫu kế tiếp.
     l5pool = L5Pool(llm, args.llm_concurrency) if llm is not None else None
-    if args.a6:
+    if args.a6 and artifacts.INPAINTER is None:          # đã gắn sẵn (ví dụ trong test) thì dùng lại
         artifacts.INPAINTER = artifacts.SDInpainter(model_id=args.sd_model, device=args.device)
     fids = load_face_db(Path(args.face_db), FACE_SUBSET[args.subset])
     if args.limit:
         fids = fids[: args.limit]
-    save_pixels = args.subset in ("val", "test")
-    rows, errors, per_cell, retries = [], {}, Counter(), Counter()
-
-    def one(face, s):
-        """P4 cho một mẫu: trả về (row | None, lỗi)."""
-        if s.L0 == "fake" and not target_ok(s):          # o_r vùng đích < 0.3
-            return None, [f"label:target_not_labeled o_r={s.L3['o_r'][s.recipe['region']]}"]
-        seed = s.recipe["seed"] if s.recipe else stable_seed(args.base_seed, s.id)
-        ann = annotate(s.L0, s.L1, s.L3, seed, llm=None)   # L4 + L6; L5 sinh song song sau khi đạt P4
-        keep_px = save_pixels or (s.recipe is not None and s.recipe["artifact"] == "A6")
-        row = sample_row(s, args.subset, ann, root, keep_px, write=False)
-        err = check_row(row, s.image, face.image, s.L2["mask_bin"])
-        if not err and l5pool is not None:
-            l5pool.submit(row, seed)
-        return (None if err else row), err
-
-    for fid in fids:
-        face = FaceRecord.load(Path(args.face_db) / f"{fid}.npz")
-        jobs = [(real_sample(face), None)] if args.subset != "train_pool" or args.pool_real else []
-        rng = np.random.default_rng(stable_seed(args.base_seed, "pool_cells", fid))
-        for k, (r, a) in enumerate(_cells(args.subset, args.include_a0, args.a6, rng, args.per_frame)):
-            jobs.append((None, (r, a, args.subset if args.subset != "train_pool" else f"train_pool{k}")))
-        for real, cell in jobs:
-            # Mẫu không đạt P4 thì loại, không sửa tay. Val/test cần đủ lưới ghép cặp theo frame, nên bốc lại
-            # recipe một cách xác định (tag#attempt) tối đa max_attempts lần; số lần thử ghi vào L3.
-            for att in range(1 if real is not None else args.max_attempts):
-                if real is not None:
-                    s = real
-                else:
-                    r, a, tag = cell
-                    s = render(face, fixed_recipe(fid, r, a, tag if att == 0 else f"{tag}#{att}", args.base_seed))
-                    s.L3["attempt"] = att
-                row, err = one(face, s)
-                errors[f"{s.id}#{att}"] = err
-                if row is not None:
-                    write_sample_files(s, row, root)
-                    rows.append(row)
-                    per_cell[row["split_tag"]["pair"] or "real"] += 1
-                    retries[att] += 1
-                    break
+    ctx = RenderCtx(str(args.face_db), str(root), args.subset, int(args.base_seed), bool(args.include_a0),
+                    bool(args.a6), int(args.per_frame), bool(args.pool_real), int(args.max_attempts))
+    workers = max(1, int(args.workers or 1))
+    print(f"render {args.subset}: {len(fids)} frame, {workers} tiến trình CPU"
+          + (", A6 ở tiến trình chính (GPU)" if args.a6 else ""), flush=True)
+    out = render_subset(ctx, fids, workers, l5pool)
+    rows = out["rows"]
     if l5pool is not None:
         print(f"render xong; chờ L5 ({l5pool.stats['samples'] - l5pool.stats['done']} mẫu còn lại)...", flush=True)
         l5 = l5pool.close()
     path = write_manifest(rows, root / "manifest" / args.subset)
-    rep = {"subset": args.subset, "frames": len(fids), "kept": len(rows), "per_cell": dict(per_cell),
-           "kept_at_attempt": dict(retries),
-           "p4": summarize(errors), "rejected_ids": [k for k, v in errors.items() if v][:200]}
-    keys = ["subset", "frames", "kept", "kept_at_attempt", "p4"]
+    rep = {"subset": args.subset, "frames": len(fids), "kept": len(rows), "per_cell": dict(out["per_cell"]),
+           "kept_at_attempt": dict(out["retries"]), "workers": workers, "render_sec": out["sec"],
+           "p4": summarize(out["errors"]), "rejected_ids": [k for k, v in out["errors"].items() if v][:200]}
+    keys = ["subset", "frames", "kept", "kept_at_attempt", "render_sec", "p4"]
     if l5pool is not None:
         rep["L5"] = l5
         keys.append("L5")
@@ -153,7 +109,7 @@ def cmd_demo(args):
     for i, sub in enumerate(subsets):
         synthetic_face(100 + i, subset=sub).save(db)
     ns = argparse.Namespace(face_db=db, out=out / "compsynth", llm_url=None, llm_model=None, a6=False,
-                            sd_model=None, llm_concurrency=1, llm_revision=None, no_llm=True, device="cpu", limit=0, max_attempts=5, base_seed=20261104,
+                            sd_model=None, llm_concurrency=1, llm_revision=None, no_llm=True, workers=1, device="cpu", limit=0, max_attempts=5, base_seed=20261104,
                             include_a0=True, per_frame=8, pool_real=True)
     for sub in ("train_pool", "val", "test"):
         ns.subset = sub
@@ -207,7 +163,8 @@ FROM_PATHS = {
                "llm_revision": ("llm", "revision", "value"),
                "sd_model": ("models", "sd_inpaint_model", "value"),
                "base_seed": ("run", "base_seed", "value"),
-               "device": ("run", "device", "value")},
+               "device": ("run", "device", "value"),
+               "workers": ("run", "render_workers", "value")},
     "validate": {"root": ("output", "compsynth", "path"),
                  "split_dir": ("splits", "compffd_split_dir", "path")},
     "demo": {"out": ("output", "demo", "path"),
@@ -277,6 +234,7 @@ def main(argv=None):
     p.add_argument("--base-seed", type=int)
     p.add_argument("--limit", type=int, default=0, help="chỉ xử lý N frame đầu (chạy thử)")
     p.add_argument("--max-attempts", type=int, default=5)
+    p.add_argument("--workers", type=int, help="số tiến trình render CPU (mặc định [run].render_workers)")
     p.add_argument("--device")
     p.set_defaults(fn=cmd_render)
     p = sub.add_parser("validate", help="P4 toàn cục + dataset card")
