@@ -1,0 +1,2 @@
+# Môi trường RIÊNG cho server LLM (vLLM pin torch==2.14.0, transformers<5.21: xung đột với requirements.txt)
+vllm==0.33.0

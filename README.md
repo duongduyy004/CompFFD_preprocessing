@@ -43,7 +43,33 @@ py -m preprocessing.cli render --subset train_pool --per-frame 12 --a6
 py -m preprocessing.cli validate
 ```
 
-Phụ thuộc: `numpy`, `opencv-python-headless`, `scipy` (đã cài cho `py`). Không bắt buộc: `pyarrow`. Riêng P1 và A6 cần thêm `insightface`, `onnxruntime-gpu`, `dlib`, `torch`, `diffusers`.
+**Cài thư viện (một lượt, đã cố định version).** Máy train là **Windows**, dùng Python 3.12 (onnxruntime-gpu chưa có wheel cho 3.15).
+
+```powershell
+py install 3.12                         # hoặc cài Python 3.12 từ python.org
+py -3.12 -m venv .venv
+.venv\Scripts\activate
+pip install --no-deps -r requirements.txt
+python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+python -c "import onnxruntime as o; o.preload_dlls(); print(o.get_available_providers())"   # phải có CUDAExecutionProvider
+```
+
+| File | Dùng cho |
+|---|---|
+| `requirements.in` | Các gói dùng trực tiếp, đã pin version. Sửa file này khi muốn đổi version |
+| `requirements.txt` | Lock **Windows**: 66 gói, torch `2.15.0+cu132` (CUDA 13.2, hỗ trợ RTX 5060) |
+| `requirements-linux.txt` | Lock Linux/WSL2: 78 gói, cùng nguồn `requirements.in` |
+| `requirements-llm.in` / `requirements-llm.txt` | vLLM để sinh L5. **Chỉ chạy trong WSL2, venv riêng** |
+
+- Hai lock được sinh bằng `uv pip compile`; lệnh sinh ghi ở đầu mỗi file. Cả hai đã dry-run cài thành công trên đúng platform; chưa cài thật.
+- **Phải dùng `--no-deps`.** `insightface` khai báo phụ thuộc `onnxruntime` bản CPU; nếu để pip tự cài, bản CPU sẽ đè lên `onnxruntime-gpu`. Hai lock đã bỏ bản CPU và liệt kê đủ các gói còn lại. P1 kiểm tra điều này khi khởi động và báo lỗi nếu thiếu `CUDAExecutionProvider`.
+- **dlib:** dùng `dlib-bin`, là wheel dựng sẵn, vẫn `import dlib` như bình thường. Không cần Visual Studio Build Tools hay CMake.
+- **CUDA cho onnxruntime:** lấy từ các gói `nvidia-*` trong lock. P1 gọi `onnxruntime.preload_dlls()` trước khi nạp RetinaFace. Driver NVIDIA phải hỗ trợ CUDA 13.
+- **Train trên Windows với `DataLoader(num_workers > 0)`:** đặt vòng train trong `if __name__ == "__main__":`, và gọi `ds.set_epoch(e)` trước khi tạo iterator ở mỗi epoch (`as_torch` trả về `TorchWrap`, pickle được).
+- **LLM cho L5 trên Windows:** vLLM không chạy native trên Windows. Có hai cách:
+  - (a) Chạy vLLM trong WSL2 bằng `requirements-llm.txt`. Từ Windows, gọi qua `http://localhost:8000/v1`.
+  - (b) Dùng Ollama native, `[llm].url = "http://localhost:11434/v1"`. Client tự gọi lặp với seed + k nếu server không trả đủ `n=3` câu.
+- Chỉ chạy unit test hoặc `demo` (không cần GPU) thì chỉ cần `numpy`, `scipy`, `opencv-python`, và `pyarrow` (tùy chọn).
 
 ## LLM cho annotation (L5)
 
