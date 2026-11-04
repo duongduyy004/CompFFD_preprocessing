@@ -1,0 +1,111 @@
+# =====================================================================================================
+# Cấu hình đường dẫn cho preprocessing CompFFD (dataset, checkpoint, output).
+#
+# Cách dùng:
+#   - Sửa trực tiếp file này, HOẶC chép thành `paths.local.toml` (cùng thư mục, đã gitignore) rồi sửa bản
+#     local. Nếu có `paths.local.toml` thì CLI đọc file đó trước; không có thì đọc file này.
+#   - Chỉ định file khác:  py -m preprocessing.cli --paths D:/cfg/my_paths.toml render --subset test
+#   - Cờ dòng lệnh (--ffpp-root, --face-db, --out, ...) luôn GHI ĐÈ giá trị trong file.
+#
+# Quy ước giá trị:
+#   - Chuỗi rỗng "" = chưa có / không dùng. Lệnh nào cần mà để trống thì báo lỗi rõ tên khóa.
+#   - Đường dẫn tương đối được tính từ THƯ MỤC CHỨA FILE TOML NÀY (preprocessing/), không phải từ thư mục
+#     đang đứng khi chạy lệnh.
+#   - Trên Windows dùng dấu "/" (D:/data/FF++) hoặc chuỗi nháy đơn 'D:\data\FF++'. Chuỗi nháy kép với "\"
+#     sẽ bị TOML hiểu là ký tự escape.
+# =====================================================================================================
+
+
+[datasets]
+# Thư mục gốc FaceForensics++ (sau khi tải bằng script chính thức của FF++).
+# Bên trong phải có: original_sequences/youtube/<ffpp_compression>/videos/000.mp4 ... 999.mp4
+# Chỉ dùng VIDEO REAL làm nguồn tổng hợp CompSynth. Dùng bởi lệnh: p1. Trạng thái: chưa có, cần gửi đơn xin truy cập.
+ffpp_root = ""
+
+# Thư mục chứa 3 file split chuẩn của FF++: train.json, val.json, test.json (720/140/140 video).
+# Mỗi file là danh sách cặp ["071", "054"]; cả hai id trong cặp đều thuộc subset đó.
+# Lấy từ repo FaceForensics (dataset/splits/). Dùng bởi lệnh: p1 (gán subset và identity cho từng frame).
+ffpp_split_dir = ""
+
+# Mức nén video FF++ dùng làm nguồn: "raw" | "c23" | "c40". Đề cương chốt "c23".
+ffpp_compression = "c23"
+
+# ---- Tập test thật (KHÔNG dùng trong preprocessing; khai báo sẵn cho bước đánh giá) ----
+# Nguyên tắc chống leakage: không dùng các tập này để tinh chỉnh ngưỡng/hyperparameter dưới bất kỳ hình thức nào.
+
+# RLDF — ghép cục bộ thật theo vùng (arXiv 2610.21438). Đích test chính. License chưa rõ.
+rldf_root = ""
+# Celeb-DF v2.
+celebdf_v2_root = ""
+# DFDC (test set công khai).
+dfdc_root = ""
+# DF40 — dùng phần face editing.
+df40_root = ""
+# DiFF — dùng phần Face Edit (DiFF-FE).
+diff_root = ""
+
+
+[splits]
+# Thư mục chứa 9 split tổ hợp S-bal-01..09.json (20 ô seen / 10 ô unseen mỗi split),
+# sinh bởi scripts/compffd_splits.py. Dùng bởi: validate (quét leakage text), loader (tra seen/unseen).
+compffd_split_dir = "../compffd_splits"
+
+
+[models]
+# File landmark 81 điểm của dlib (shape_predictor_81_face_landmarks.dat, cùng file SBI dùng).
+# Dùng ở P1 để lấy landmark (A5 warp, dải boundary). Dùng bởi lệnh: p1.
+dlib81_predictor = ""
+
+# Thư mục clone repo zllrunning/face-parsing.PyTorch (cần file model.py chứa class BiSeNet;
+# BiSeNet không có trên pip). Dùng ở P1 để parse 19 lớp → gộp 5 vùng. Dùng bởi lệnh: p1.
+bisenet_repo = ""
+
+# Checkpoint BiSeNet đã train trên CelebAMask-HQ (thường tên 79999_iter.pth). Dùng bởi lệnh: p1.
+bisenet_ckpt = ""
+
+# Thư mục model của insightface (chứa models/buffalo_l/ với detector RetinaFace det_10g).
+# Để trống = mặc định của insightface (~/.insightface), sẽ tự tải nếu chưa có. Dùng bởi lệnh: p1.
+insightface_root = ""
+
+# Model Stable Diffusion inpainting cho A6: id trên Hugging Face hoặc đường dẫn thư mục local.
+# Chỉ dùng khi render có cờ --a6 (cần GPU). Đổi model thì phải tăng COMPSYNTH_VERSION trong config.py.
+sd_inpaint_model = "stable-diffusion-v1-5/stable-diffusion-inpainting"
+
+# Thư mục cache của Hugging Face (đặt biến môi trường HF_HOME trước khi tải model).
+# Để trống = mặc định (~/.cache/huggingface). Nên trỏ sang ổ có nhiều dung lượng.
+hf_cache = ""
+
+
+[llm]
+# Endpoint OpenAI-compatible (vLLM chạy local) để sinh L5 (paraphrase text-only + verifier).
+# Ví dụ "http://localhost:8000/v1". Để trống = bỏ qua L5, chỉ sinh L4 (template) và L6 (hỏi–đáp).
+url = ""
+
+# Tên model đã nạp trong vLLM (trường "model" của request). Ghi vào dataset card. Bắt buộc nếu url khác rỗng.
+model = ""
+
+
+[output]
+# Thư mục gốc cho mọi output. Các khóa bên dưới nếu là đường dẫn tương đối thì tính từ `root`.
+# Ước tính dung lượng: test đủ 140 video × 32 frame × 35 ô ≈ 157k ảnh PNG 336² ≈ 25–40 GB.
+root = "../data"
+
+# Cache P1: mỗi frame real một file <frame_id>.npz (ảnh 336×336, 81 landmark, region_map) + index.json.
+# Là đầu vào của render và của loader train online. Dùng bởi lệnh: p1 (ghi), render/demo (đọc).
+face_db = "face_db"
+
+# Dataset CompSynth đã render: manifest/, masks/, images/ (chỉ val/test và pool A6), p4_*.json,
+# human_check/, dataset_card.md. Đổi phiên bản CompSynth thì đổi tên thư mục (compsynth_v2, ...).
+# Dùng bởi lệnh: render (ghi), validate (đọc + ghi báo cáo).
+compsynth = "compsynth_v1"
+
+# Thư mục output của lệnh demo (mặt tổng hợp MINH HỌA). Xóa thoải mái.
+demo = "_demo_out"
+
+
+[run]
+# Thiết bị cho các model GPU (BiSeNet, insightface, SD inpainting): "cuda" | "cuda:1" | "cpu".
+device = "cuda"
+
+# Seed gốc cho recipe cố định của val/test. KHÔNG đổi sau khi đã công bố bộ test: đổi seed = bộ test khác.
+base_seed = 20261104

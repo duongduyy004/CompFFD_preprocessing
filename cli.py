@@ -1,18 +1,22 @@
-"""CLI cho preprocessing CompFFD. Chạy từ thư mục CompFFD/:
+"""CLI cho preprocessing CompFFD. Chạy từ thư mục CompFFD/.
 
-    py -m preprocessing.cli p1      --ffpp-root D:/data/FF++ --ffpp-splits D:/data/FF++/splits --out data/face_db \
-                                    --dlib81 shape_predictor_81_face_landmarks.dat \
-                                    --bisenet-repo third_party/face-parsing.PyTorch --bisenet-ckpt 79999_iter.pth
-    py -m preprocessing.cli render  --face-db data/face_db --subset test --out data/compsynth_v1 [--a6] [--llm-url ...]
-    py -m preprocessing.cli render  --face-db data/face_db --subset val  --out data/compsynth_v1 --include-a0
-    py -m preprocessing.cli render  --face-db data/face_db --subset train_pool --per-frame 12 --out data/compsynth_v1
-    py -m preprocessing.cli validate --root data/compsynth_v1
-    py -m preprocessing.cli demo    --out _demo_out      # MINH HỌA: mặt tổng hợp, không cần FF++/GPU
+Đường dẫn dataset, checkpoint và output lấy từ preprocessing/paths.toml (hoặc paths.local.toml nếu có,
+hoặc file chỉ định bằng --paths). Cờ dòng lệnh ghi đè giá trị trong file.
+
+    py -m preprocessing.cli paths                      # in đường dẫn đã resolve, đánh dấu cái nào chưa có
+    py -m preprocessing.cli p1
+    py -m preprocessing.cli render --subset test [--a6]
+    py -m preprocessing.cli render --subset val --include-a0 [--a6]
+    py -m preprocessing.cli render --subset train_pool --per-frame 12 [--a6]
+    py -m preprocessing.cli validate
+    py -m preprocessing.cli demo                       # MINH HỌA: mặt tổng hợp, không cần FF++/GPU
+    py -m preprocessing.cli --paths D:/cfg/my.toml render --subset test
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections import Counter
 from pathlib import Path
 
@@ -23,6 +27,7 @@ from . import config as C
 from .companno import OpenAICompatLLM, annotate
 from .compsynth import fixed_recipe, real_sample, render, stable_seed, target_ok
 from .p1_face import FaceRecord, load_face_db
+from .paths import Paths, load_paths
 from .splits import load_all_splits
 from .storage import read_manifest, sample_row, write_dataset_card, write_manifest, write_sample_files
 from .validate import (check_duplicates, check_row, check_split_hygiene, dump, human_check_overlays,
@@ -44,7 +49,7 @@ def cmd_render(args):
     root = Path(args.out)
     llm = OpenAICompatLLM(args.llm_url, args.llm_model) if args.llm_url else None
     if args.a6:
-        artifacts.INPAINTER = artifacts.SDInpainter(device=args.device)
+        artifacts.INPAINTER = artifacts.SDInpainter(model_id=args.sd_model, device=args.device)
     fids = load_face_db(Path(args.face_db), FACE_SUBSET[args.subset])
     if args.limit:
         fids = fids[: args.limit]
@@ -91,7 +96,8 @@ def cmd_render(args):
            "kept_at_attempt": dict(retries),
            "p4": summarize(errors), "rejected_ids": [k for k, v in errors.items() if v][:200]}
     dump(rep, root / f"p4_{args.subset}.json")
-    print(json.dumps({k: rep[k] for k in ("subset", "frames", "kept", "kept_at_attempt", "p4")}, ensure_ascii=False, indent=1))
+    print(json.dumps({k: rep[k] for k in ("subset", "frames", "kept", "kept_at_attempt", "p4")},
+                     ensure_ascii=False, indent=1))
     print("manifest:", path)
     return rep
 
@@ -103,7 +109,7 @@ def cmd_validate(args):
         p = root / "manifest" / s
         if p.with_suffix(".parquet").exists() or p.with_suffix(".jsonl").exists():
             by[s] = read_manifest(p)
-    rep = {"hygiene": check_split_hygiene(by, load_all_splits()),
+    rep = {"hygiene": check_split_hygiene(by, load_all_splits(Path(args.split_dir))),
            "duplicates": {s: check_duplicates(r) for s, r in by.items()}}
     n = sum(human_check_overlays(r, root, root / "human_check" / s, args.n_human) for s, r in by.items())
     rep["human_check_overlays"] = n
@@ -120,7 +126,8 @@ def cmd_validate(args):
 def cmd_p1(args):
     from .p1_face import run_p1
     print(run_p1(Path(args.ffpp_root), Path(args.ffpp_splits), Path(args.out), Path(args.dlib81),
-                 Path(args.bisenet_repo), Path(args.bisenet_ckpt), args.compression, args.device))
+                 Path(args.bisenet_repo), Path(args.bisenet_ckpt), args.compression, args.device,
+                 insightface_root=args.insightface_root))
 
 
 def cmd_demo(args):
@@ -132,15 +139,15 @@ def cmd_demo(args):
     for i, sub in enumerate(subsets):
         synthetic_face(100 + i, subset=sub).save(db)
     ns = argparse.Namespace(face_db=db, out=out / "compsynth", llm_url=None, llm_model=None, a6=False,
-                            device="cpu", limit=0, max_attempts=5, base_seed=20261104, include_a0=True, per_frame=8,
-                            pool_real=True)
+                            sd_model=None, device="cpu", limit=0, max_attempts=5, base_seed=20261104,
+                            include_a0=True, per_frame=8, pool_real=True)
     for sub in ("train_pool", "val", "test"):
         ns.subset = sub
         cmd_render(ns)
-    cmd_validate(argparse.Namespace(root=out / "compsynth", n_human=20))
+    cmd_validate(argparse.Namespace(root=out / "compsynth", n_human=20, split_dir=args.split_dir))
     from .loader import CompFFDEval, CompFFDTrain
     from .splits import load_split
-    sp = load_split("S-bal-01")
+    sp = load_split("S-bal-01", Path(args.split_dir))
     tr = CompFFDTrain(db, load_face_db(db, "train"), sp, seed=0, epoch_len=16, rho_a0=0.25)
     b = [tr[i] for i in range(len(tr))]
     print("train online:", Counter(x["pair"] for x in b).most_common(5), "y_bin:", Counter(x["y_bin"] for x in b))
@@ -150,42 +157,121 @@ def cmd_demo(args):
     print("val (chỉ ô seen của S-bal-01):", len(te), "mẫu; ví dụ", te[1]["pair"], te[1]["y_art"].tolist())
 
 
+def cmd_paths(args):
+    """In mọi khóa trong file paths đã resolve; đánh dấu đường dẫn có/chưa có trên đĩa."""
+    P = args.paths_obj
+    print("file:", P.file)
+    for sec, kv in P.raw.items():
+        for k, raw in kv.items():
+            if (sec, k) in PATH_KEYS:
+                v = P.path(sec, k)
+                shown = "(trống)" if v is None else f"{v}  [{'có' if v.exists() else 'CHƯA CÓ'}]"
+            else:
+                shown = "(trống)" if raw == "" else raw
+            print(f"  [{sec}].{k} = {shown}")
+
+
+# Cờ dòng lệnh → (section, key, kiểu) trong paths.toml. Cờ để None thì lấy từ file.
+#   path     : bắt buộc, resolve thành Path; trống → báo lỗi
+#   optional : resolve thành Path; trống → None
+#   value    : giữ nguyên giá trị (chuỗi/số); trống → None
+FROM_PATHS = {
+    "p1": {"ffpp_root": ("datasets", "ffpp_root", "path"),
+           "ffpp_splits": ("datasets", "ffpp_split_dir", "path"),
+           "compression": ("datasets", "ffpp_compression", "value"),
+           "out": ("output", "face_db", "path"),
+           "dlib81": ("models", "dlib81_predictor", "path"),
+           "bisenet_repo": ("models", "bisenet_repo", "path"),
+           "bisenet_ckpt": ("models", "bisenet_ckpt", "path"),
+           "insightface_root": ("models", "insightface_root", "optional"),
+           "device": ("run", "device", "value")},
+    "render": {"face_db": ("output", "face_db", "path"),
+               "out": ("output", "compsynth", "path"),
+               "llm_url": ("llm", "url", "value"),
+               "llm_model": ("llm", "model", "value"),
+               "sd_model": ("models", "sd_inpaint_model", "value"),
+               "base_seed": ("run", "base_seed", "value"),
+               "device": ("run", "device", "value")},
+    "validate": {"root": ("output", "compsynth", "path"),
+                 "split_dir": ("splits", "compffd_split_dir", "path")},
+    "demo": {"out": ("output", "demo", "path"),
+             "split_dir": ("splits", "compffd_split_dir", "path")},
+}
+PATH_KEYS = {
+    ("datasets", k) for k in ("ffpp_root", "ffpp_split_dir", "rldf_root", "celebdf_v2_root", "dfdc_root",
+                              "df40_root", "diff_root")
+} | {("splits", "compffd_split_dir")} | {
+    ("models", k) for k in ("dlib81_predictor", "bisenet_repo", "bisenet_ckpt", "insightface_root", "hf_cache")
+} | {("output", k) for k in ("root", "face_db", "compsynth", "demo")}
+
+
+def fill_from_paths(args, P: Paths):
+    for dest, (sec, key, kind) in FROM_PATHS.get(args.cmd, {}).items():
+        if getattr(args, dest, None) is not None:
+            continue                                  # cờ dòng lệnh ghi đè file
+        if kind == "path":
+            v = P.require(sec, key)
+        elif kind == "optional":
+            v = P.path(sec, key)
+        else:
+            v = P.value(sec, key)
+        setattr(args, dest, v)
+    if args.cmd == "render":
+        if args.llm_url and not args.llm_model:
+            raise SystemExit(f"[llm].url đã đặt nhưng [llm].model trống ({P.file})")
+        if args.a6 and not args.sd_model:
+            raise SystemExit(f"--a6 cần [models].sd_inpaint_model ({P.file})")
+    hf = P.path("models", "hf_cache")
+    if hf is not None:
+        os.environ.setdefault("HF_HOME", str(hf))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="preprocessing.cli")
+    ap.add_argument("--paths", default=None, help="file TOML đường dẫn (mặc định preprocessing/paths.local.toml "
+                                                  "nếu có, không thì preprocessing/paths.toml)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("p1")
-    p.add_argument("--ffpp-root", required=True)
-    p.add_argument("--ffpp-splits", required=True, help="thư mục chứa train.json/val.json/test.json của FF++")
-    p.add_argument("--out", required=True)
-    p.add_argument("--dlib81", required=True)
-    p.add_argument("--bisenet-repo", required=True)
-    p.add_argument("--bisenet-ckpt", required=True)
-    p.add_argument("--compression", default="c23")
-    p.add_argument("--device", default="cuda")
+    p = sub.add_parser("paths", help="in đường dẫn đã resolve và kiểm tra tồn tại")
+    p.set_defaults(fn=cmd_paths)
+    p = sub.add_parser("p1", help="P1: chuẩn hóa mặt từ video real FF++ → face_db")
+    p.add_argument("--ffpp-root")
+    p.add_argument("--ffpp-splits", help="thư mục chứa train.json/val.json/test.json của FF++")
+    p.add_argument("--out", help="thư mục face_db")
+    p.add_argument("--dlib81")
+    p.add_argument("--bisenet-repo")
+    p.add_argument("--bisenet-ckpt")
+    p.add_argument("--insightface-root")
+    p.add_argument("--compression")
+    p.add_argument("--device")
     p.set_defaults(fn=cmd_p1)
-    p = sub.add_parser("render")
-    p.add_argument("--face-db", required=True)
+    p = sub.add_parser("render", help="P2–P5: render val/test/train_pool từ face_db")
+    p.add_argument("--face-db")
     p.add_argument("--subset", choices=["train_pool", "val", "test"], required=True)
-    p.add_argument("--out", required=True)
+    p.add_argument("--out", help="thư mục dataset CompSynth")
     p.add_argument("--a6", action="store_true", help="render cả ô A6 (cần GPU + diffusers)")
+    p.add_argument("--sd-model", help="model SD inpainting cho A6")
     p.add_argument("--include-a0", action="store_true", help="thêm cột A0 cho val (test luôn có)")
     p.add_argument("--per-frame", type=int, default=12, help="train_pool: số recipe mỗi frame")
     p.add_argument("--pool-real", action="store_true", help="train_pool: thêm mẫu real cho mỗi frame")
-    p.add_argument("--llm-url", default=None, help="endpoint OpenAI-compatible, ví dụ http://localhost:8000/v1")
-    p.add_argument("--llm-model", default=None)
-    p.add_argument("--base-seed", type=int, default=20261104)
-    p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--llm-url", help="endpoint OpenAI-compatible, ví dụ http://localhost:8000/v1")
+    p.add_argument("--llm-model")
+    p.add_argument("--base-seed", type=int)
+    p.add_argument("--limit", type=int, default=0, help="chỉ xử lý N frame đầu (chạy thử)")
     p.add_argument("--max-attempts", type=int, default=5)
-    p.add_argument("--device", default="cuda")
+    p.add_argument("--device")
     p.set_defaults(fn=cmd_render)
-    p = sub.add_parser("validate")
-    p.add_argument("--root", required=True)
+    p = sub.add_parser("validate", help="P4 toàn cục + dataset card")
+    p.add_argument("--root", help="thư mục dataset CompSynth")
+    p.add_argument("--split-dir", help="thư mục S-bal-*.json")
     p.add_argument("--n-human", type=int, default=C.HUMAN_CHECK_N)
     p.set_defaults(fn=cmd_validate)
-    p = sub.add_parser("demo")
-    p.add_argument("--out", default="_demo_out")
+    p = sub.add_parser("demo", help="MINH HỌA trên mặt tổng hợp")
+    p.add_argument("--out")
+    p.add_argument("--split-dir")
     p.set_defaults(fn=cmd_demo)
     args = ap.parse_args(argv)
+    args.paths_obj = load_paths(args.paths)
+    fill_from_paths(args, args.paths_obj)
     args.fn(args)
 
 

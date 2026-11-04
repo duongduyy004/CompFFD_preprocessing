@@ -16,24 +16,31 @@ Code này hiện thực Mục 2 của `../compositional_generalization_proposal.
 | `storage.py` | P5 | Manifest (Parquet nếu có `pyarrow`, nếu không thì JSONL), mask PNG, ảnh PNG cho val/test, dataset card |
 | `loader.py` | P6 | Train online: real:fake 1:1, fake chia đều các ô seen, có điều kiện I1 (`rho_a0`). Val/test offline (`cells="seen"` cho val). Adapter cho RegionFactor và MLLM |
 | `synthetic_face.py` | — | Mặt vẽ bằng hình học, **MINH HỌA**, chỉ dùng để chạy thử khi chưa có FF++ |
-| `cli.py` | — | Các lệnh `p1`, `render`, `validate`, `demo` |
+| `paths.toml` | — | **Đường dẫn dataset, checkpoint, LLM, output**; mỗi khóa có comment đầy đủ |
+| `paths.py` | — | Đọc `paths.toml`, resolve đường dẫn tương đối |
+| `cli.py` | — | Các lệnh `paths`, `p1`, `render`, `validate`, `demo` |
 | `tests/test_pipeline.py` | — | 12 test bất biến |
 
 ## Chạy
 
-Chạy từ thư mục `CompFFD/`:
+**Bước 1: khai báo đường dẫn.** Điền `paths.toml`, hoặc chép thành `paths.local.toml` (đã gitignore, được ưu tiên đọc trước) rồi điền bản local. Đường dẫn tương đối tính từ thư mục `preprocessing/`; các khóa trong `[output]` tính từ `output.root` (mặc định `CompFFD/data`). Kiểm tra bằng:
+
+```bash
+py -m preprocessing.cli paths      # in đường dẫn đã resolve, đánh dấu [có] / [CHƯA CÓ]
+```
+
+**Bước 2: chạy**, từ thư mục `CompFFD/`. Cờ dòng lệnh ghi đè giá trị trong file; `--paths <file>` dùng file cấu hình khác.
 
 ```bash
 py -m unittest preprocessing.tests.test_pipeline -v     # 12 test, ~3 s
-py -m preprocessing.cli demo --out _demo_out            # MINH HỌA: P1(gộp vùng)→P6 trên 6 mặt tổng hợp
+py -m preprocessing.cli demo                            # MINH HỌA: P1(gộp vùng)→P6 trên 6 mặt tổng hợp → output.demo
 
 # Khi đã có FF++ và checkpoint (cần GPU):
-py -m preprocessing.cli p1 --ffpp-root <FF++> --ffpp-splits <dir chứa train/val/test.json> --out data/face_db \
-   --dlib81 shape_predictor_81_face_landmarks.dat --bisenet-repo <face-parsing.PyTorch> --bisenet-ckpt 79999_iter.pth
-py -m preprocessing.cli render --face-db data/face_db --subset test --out data/compsynth_v1 --a6 [--llm-url http://localhost:8000/v1 --llm-model <tên>]
-py -m preprocessing.cli render --face-db data/face_db --subset val  --out data/compsynth_v1 --a6 --include-a0
-py -m preprocessing.cli render --face-db data/face_db --subset train_pool --per-frame 12 --a6 --out data/compsynth_v1
-py -m preprocessing.cli validate --root data/compsynth_v1
+py -m preprocessing.cli p1                                       # → output.face_db
+py -m preprocessing.cli render --subset test --a6                # → output.compsynth
+py -m preprocessing.cli render --subset val  --a6 --include-a0
+py -m preprocessing.cli render --subset train_pool --per-frame 12 --a6
+py -m preprocessing.cli validate
 ```
 
 Phụ thuộc: `numpy`, `opencv-python-headless`, `scipy` (đã cài cho `py`). Không bắt buộc: `pyarrow`. Riêng P1 và A6 cần thêm `insightface`, `onnxruntime-gpu`, `dlib`, `torch`, `diffusers`.

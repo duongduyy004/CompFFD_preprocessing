@@ -164,9 +164,10 @@ def build_record(frame_id: str, aligned: np.ndarray, landmarks: np.ndarray, pars
 class RetinaFaceDetector:
     """RetinaFace qua insightface (det_10g trong gói buffalo_l). Trả về mặt có điểm cao nhất."""
 
-    def __init__(self, ctx_id: int = 0, det_size: int = 640):
+    def __init__(self, ctx_id: int = 0, det_size: int = 640, root: Path | None = None):
         from insightface.app import FaceAnalysis           # pip install insightface onnxruntime-gpu
-        self.app = FaceAnalysis(name="buffalo_l", allowed_modules=["detection"])
+        kw = {"root": str(root)} if root else {}           # None → mặc định ~/.insightface
+        self.app = FaceAnalysis(name="buffalo_l", allowed_modules=["detection"], **kw)
         self.app.prepare(ctx_id=ctx_id, det_size=(det_size, det_size))
 
     def __call__(self, rgb: np.ndarray):
@@ -232,11 +233,13 @@ def process_frame(rgb: np.ndarray, frame_id: str, meta: dict, det, lmk, parser) 
 
 
 def run_p1(ffpp_root: Path, ffpp_split_dir: Path, out_dir: Path, predictor_path: Path,
-           bisenet_repo: Path, bisenet_ckpt: Path, compression: str = "c23", device: str = "cuda") -> dict:
+           bisenet_repo: Path, bisenet_ckpt: Path, compression: str = "c23", device: str = "cuda",
+           insightface_root: Path | None = None) -> dict:
     """Chạy P1 trên toàn bộ video real FF++ (original_sequences/youtube/<c>/videos/*.mp4)."""
     from .splits import ffpp_video_subsets
     subsets = ffpp_video_subsets(ffpp_split_dir)
-    det = RetinaFaceDetector(ctx_id=0 if device.startswith("cuda") else -1)
+    gpu = int(device.split(":")[1]) if device.startswith("cuda:") else (0 if device.startswith("cuda") else -1)
+    det = RetinaFaceDetector(ctx_id=gpu, root=insightface_root)
     lmk = Landmarker81(predictor_path)
     parser = BiSeNetParser(bisenet_repo, bisenet_ckpt, device)
     vdir = Path(ffpp_root) / "original_sequences" / "youtube" / compression / "videos"
