@@ -12,9 +12,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import config as C
-from .companno import manipulated, mentions_cell, qa_mentions_cell, verify
-from .storage import load_png
+import config as C
+from companno import manipulated, mentions_cell, qa_mentions_cell, verify
+from storage import load_png
 
 L1_VALUES = {"pristine", "ignore", *C.ALL_TYPES}
 
@@ -87,7 +87,7 @@ def check_row(row: dict, fake_img=None, real_img=None, mask_bin=None, size: int 
 
 
 def mentions_region(text: str, region: str) -> bool:
-    from .companno import _norm, _terms
+    from companno import _norm, _terms
     return region in _terms(_norm(text))[0]
 
 
@@ -98,7 +98,7 @@ def check_split_hygiene(rows_by_subset: dict[str, list[dict]], splits) -> dict:
     overlap = {f"{a}&{b}": sorted(ids[a] & ids[b])[:10] for i, a in enumerate(subs) for b in subs[i + 1:]
                if ids[a] & ids[b]}
     leaks = defaultdict(int)
-    from .companno import train_text_for_split
+    from companno import train_text_for_split
     for sp in splits:
         unseen = sp.unseen_cells()
         for row in rows_by_subset.get("train_pool", []):

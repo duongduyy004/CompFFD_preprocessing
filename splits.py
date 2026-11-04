@@ -8,7 +8,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import CELLS, CONTROL, cell_name, parse_cell
+from config import CELLS, CONTROL, cell_name, parse_cell
 
 DEFAULT_SPLIT_DIR = Path(__file__).resolve().parent.parent / "compffd_splits"
 

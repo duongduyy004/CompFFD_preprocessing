@@ -19,30 +19,29 @@ Code này hiện thực Mục 2 của `../compositional_generalization_proposal.
 | `paths.toml` | — | **Đường dẫn dataset, checkpoint, LLM, output**; mỗi khóa có comment đầy đủ |
 | `paths.py` | — | Đọc `paths.toml`, resolve đường dẫn tương đối |
 | `render_run.py` | P2–P5 | Render một subset bằng nhiều tiến trình CPU (A0–A5, real); A6 chạy ở tiến trình chính (GPU); kết quả không phụ thuộc số tiến trình |
-| `run.py` | — | Điểm vào CLI khi đứng trong `preprocessing/` |
 | `cli.py` | — | Các lệnh `paths`, `p1`, `render`, `validate`, `demo` |
 | `tests/test_pipeline.py` | — | 12 test bất biến |
 
 ## Chạy
 
-**Bước 1: khai báo đường dẫn.** Điền `paths.toml`, hoặc chép thành `paths.local.toml` (đã gitignore, được ưu tiên đọc trước) rồi điền bản local. Đường dẫn tương đối tính từ thư mục `preprocessing/`; các khóa trong `[output]` tính từ `output.root` (mặc định `CompFFD/data`). Kiểm tra bằng:
+**Bước 1: khai báo đường dẫn.** Điền `paths.toml`, hoặc chép thành `paths.local.toml` (đã gitignore, được ưu tiên đọc trước) rồi điền bản local. Đường dẫn tương đối tính từ thư mục gốc repo; các khóa trong `[output]` tính từ `output.root` (mặc định `CompFFD/data`). Kiểm tra bằng:
 
 ```bash
-python run.py paths      # in đường dẫn đã resolve, đánh dấu [có] / [CHƯA CÓ]
+python cli.py paths      # in đường dẫn đã resolve, đánh dấu [có] / [CHƯA CÓ]
 ```
 
-**Bước 2: chạy**, đứng trong thư mục `preprocessing/` (từ `CompFFD/` thì thay `python run.py` bằng `python -m preprocessing.cli`). Cờ dòng lệnh ghi đè giá trị trong file; `--paths <file>` dùng file cấu hình khác.
+**Bước 2: chạy.** Mọi lệnh chạy từ thư mục gốc repo (`./`). Cờ dòng lệnh ghi đè giá trị trong file; `--paths <file>` dùng file cấu hình khác.
 
 ```bash
 python -m unittest tests.test_pipeline -v              # 12 test, ~3 s
-python run.py demo                                      # MINH HỌA: P1(gộp vùng)→P6 trên 6 mặt tổng hợp → output.demo
+python cli.py demo                                      # MINH HỌA: P1(gộp vùng)→P6 trên 6 mặt tổng hợp → output.demo
 
 # Khi đã có FF++ và checkpoint (cần GPU):
-python run.py p1                                       # → output.face_db
-python run.py render --subset test --a6                # → output.compsynth
-python run.py render --subset val  --a6 --include-a0
-python run.py render --subset train_pool --per-frame 12 --a6
-python run.py validate
+python cli.py p1                                       # → output.face_db
+python cli.py render --subset test --a6                # → output.compsynth
+python cli.py render --subset val  --a6 --include-a0
+python cli.py render --subset train_pool --per-frame 12 --a6
+python cli.py validate
 ```
 
 **Cài thư viện (một lượt, đã cố định version).** Máy train là **Windows**, dùng Python 3.12 (onnxruntime-gpu chưa có wheel cho 3.15).
@@ -77,8 +76,8 @@ python -c "import onnxruntime as o; o.preload_dlls(); print(o.get_available_prov
 
 **Cài và chạy** (trong terminal WSL):
 ```bash
-bash /mnt/d/deepfake-llm/CompFFD/preprocessing/vllm/setup_wsl.sh   # một lần: venv ~/.venv-llm + requirements-llm.txt
-bash /mnt/d/deepfake-llm/CompFFD/preprocessing/vllm/serve.sh       # mỗi lần render; render kèm --a6 thì: GPU_UTIL=0.45 bash .../serve.sh
+bash vllm/setup_wsl.sh   # một lần: venv ~/.venv-llm + requirements-llm.txt
+bash vllm/serve.sh       # mỗi lần render; render kèm --a6 thì: GPU_UTIL=0.45 bash vllm/serve.sh
 ```
 Sau đó chạy `render` trên Windows như bình thường. `paths.toml` đã đặt sẵn `url`, `model`, `revision` và `concurrency = 32`.
 
@@ -108,7 +107,7 @@ Sau đó chạy `render` trên Windows như bình thường. `paths.toml` đã �
   | 11 | 11 | 3,5× |
 
   Với số mẫu nhỏ, thời gian khởi động tiến trình chiếm phần lớn: mỗi tiến trình mất 1–2 s để import thư viện.
-- Trên Windows, tiến trình con được tạo bằng spawn. Vì vậy phải chạy qua `python run.py` (hoặc `python -m preprocessing.cli`), hoặc từ một script có `if __name__ == "__main__":`. Không chạy được bằng code dán vào stdin.
+- Trên Windows, tiến trình con được tạo bằng spawn. Vì vậy phải chạy qua `python cli.py`, hoặc từ một script có `if __name__ == "__main__":`. Không chạy được bằng code dán vào stdin.
 
 ## Đã chạy thử và chưa chạy thử
 

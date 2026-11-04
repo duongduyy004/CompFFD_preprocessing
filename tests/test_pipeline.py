@@ -1,22 +1,20 @@
 """Kiểm tra bất biến của preprocessing trên mặt tổng hợp (MINH HỌA).
-    Trong preprocessing/:  python -m unittest tests.test_pipeline -v
-    Trong CompFFD/:        python -m unittest preprocessing.tests.test_pipeline -v
+Chạy từ thư mục gốc repo:  python -m unittest tests.test_pipeline -v
 """
 import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # thư mục chứa package preprocessing
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # thư mục gốc repo
 
 import numpy as np
 
-from preprocessing import config as C
-from preprocessing.companno import (annotate, l4_template, mentions_cell, parse_text, train_text_for_split,
-                                    verify)
-from preprocessing.compsynth import Recipe, fixed_recipe, real_sample, render, target_ok
-from preprocessing.loader import geometric_aug, postprocess, to_regionfactor
-from preprocessing.splits import load_all_splits, load_split
-from preprocessing.synthetic_face import synthetic_face
+import config as C
+from companno import annotate, l4_template, mentions_cell, parse_text, train_text_for_split, verify
+from compsynth import Recipe, fixed_recipe, real_sample, render, target_ok
+from loader import geometric_aug, postprocess, to_regionfactor
+from splits import load_all_splits, load_split
+from synthetic_face import synthetic_face
 
 ONLINE = [a for a in C.ARTIFACTS if a != "A6"] + [C.CONTROL]
 

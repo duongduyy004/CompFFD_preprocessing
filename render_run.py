@@ -19,12 +19,12 @@ from pathlib import Path
 
 import numpy as np
 
-from . import config as C
-from .companno import annotate
-from .compsynth import fixed_recipe, real_sample, render, stable_seed, target_ok
-from .p1_face import FaceRecord
-from .storage import sample_row, write_sample_files
-from .validate import check_row
+import config as C
+from companno import annotate
+from compsynth import fixed_recipe, real_sample, render, stable_seed, target_ok
+from p1_face import FaceRecord
+from storage import sample_row, write_sample_files
+from validate import check_row
 
 
 @dataclass(frozen=True)

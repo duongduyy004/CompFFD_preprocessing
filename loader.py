@@ -15,11 +15,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import config as C
-from .companno import train_text_for_split
-from .compsynth import Sample, random_recipe, real_sample, render, stable_seed, target_ok
-from .p1_face import FaceRecord, region_masks
-from .storage import load_png
+import config as C
+from companno import train_text_for_split
+from compsynth import Sample, random_recipe, real_sample, render, stable_seed, target_ok
+from p1_face import FaceRecord, region_masks
+from storage import load_png
 
 ART_INDEX = {"pristine": 0, **{a: i + 1 for i, a in enumerate(C.ARTIFACTS)}}
 

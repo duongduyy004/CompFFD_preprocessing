@@ -8,8 +8,8 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from . import config as C
-from .p1_face import FaceRecord, build_record
+import config as C
+from p1_face import FaceRecord, build_record
 
 P = C.PARSING_CLASSES
 

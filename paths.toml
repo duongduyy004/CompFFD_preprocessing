@@ -4,12 +4,12 @@
 # Cách dùng:
 #   - Sửa trực tiếp file này, HOẶC chép thành `paths.local.toml` (cùng thư mục, đã gitignore) rồi sửa bản
 #     local. Nếu có `paths.local.toml` thì CLI đọc file đó trước; không có thì đọc file này.
-#   - Chỉ định file khác:  python run.py --paths D:/cfg/my_paths.toml render --subset test
+#   - Chỉ định file khác:  python cli.py --paths D:/cfg/my_paths.toml render --subset test
 #   - Cờ dòng lệnh (--ffpp-root, --face-db, --out, ...) luôn GHI ĐÈ giá trị trong file.
 #
 # Quy ước giá trị:
 #   - Chuỗi rỗng "" = chưa có / không dùng. Lệnh nào cần mà để trống thì báo lỗi rõ tên khóa.
-#   - Đường dẫn tương đối được tính từ THƯ MỤC CHỨA FILE TOML NÀY (preprocessing/), không phải từ thư mục
+#   - Đường dẫn tương đối được tính từ THƯ MỤC CHỨA FILE TOML NÀY (thư mục gốc repo), không phải từ thư mục
 #     đang đứng khi chạy lệnh.
 #   - Trên Windows dùng dấu "/" (D:/data/FF++) hoặc chuỗi nháy đơn 'D:\data\FF++'. Chuỗi nháy kép với "\"
 #     sẽ bị TOML hiểu là ký tự escape.
@@ -32,7 +32,7 @@ ffpp_root = ""
 # Lấy từ repo GitHub ondyari/FaceForensics, thư mục dataset/splits/ (công khai, không cần đơn).
 # Bản Kaggle thường KHÔNG kèm 3 file này; không dùng split tự chia, vì split chuẩn là điều kiện so sánh
 # với prior work và chống trùng identity. Dùng bởi lệnh: p1 (gán subset và identity cho từng frame).
-# Đã tải sẵn ngày 04/11/2026 về preprocessing/ffpp_splits/ (nằm trong repo) (raw.githubusercontent.com/ondyari/FaceForensics/master/
+# Đã tải sẵn ngày 04/11/2026 về ffpp_splits/ (nằm trong repo) (raw.githubusercontent.com/ondyari/FaceForensics/master/
 # dataset/splits/); kiểm tra: 360/70/70 cặp → 720/140/140 video, id 000..999, không trùng giữa các subset.
 ffpp_split_dir = "ffpp_splits"
 
@@ -87,7 +87,7 @@ hf_cache = ""
 
 
 [llm]
-# Backend CHỐT cho L5: vLLM chạy trong WSL2 trên chính máy train (bật bằng `bash preprocessing/vllm/serve.sh`
+# Backend CHỐT cho L5: vLLM chạy trong WSL2 trên chính máy train (bật bằng `bash vllm/serve.sh`
 # trong WSL; Windows gọi vào qua localhost). L5 = paraphrase text-only + verifier.
 # `render` kiểm tra server trước khi chạy; server chưa bật thì báo lỗi kèm hướng dẫn. Bỏ L5 một lượt: --no-llm.
 # Để trống url = luôn bỏ L5 (chỉ sinh L4 template và L6 hỏi–đáp).

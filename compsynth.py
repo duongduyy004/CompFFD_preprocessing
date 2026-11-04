@@ -18,9 +18,9 @@ from dataclasses import asdict, dataclass, field
 import cv2
 import numpy as np
 
-from . import config as C
-from .artifacts import ARTIFACT_FNS, RegionCtx
-from .p1_face import FaceRecord, region_masks
+import config as C
+from artifacts import ARTIFACT_FNS, RegionCtx
+from p1_face import FaceRecord, region_masks
 
 
 # ---------------------------------------------------------------- recipe

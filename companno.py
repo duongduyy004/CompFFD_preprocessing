@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import config as C
+import config as C
 
 # ---------------------------------------------------------------- từ điển (tiếng Anh)
 REGION_SYN = {
@@ -327,7 +327,7 @@ class OpenAICompatLLM:
                 ids = [m["id"] for m in json.loads(r.read())["data"]]
         except Exception as e:  # noqa: BLE001
             raise SystemExit(f"Không kết nối được LLM server {self.base_url} ({type(e).__name__}: {e}).\n"
-                             f"  Bật server trong WSL2: bash preprocessing/vllm/serve.sh\n"
+                             f"  Bật server trong WSL2: bash vllm/serve.sh\n"
                              f"  Hoặc bỏ L5 lượt này: thêm --no-llm") from None
         if self.model not in ids:
             raise SystemExit(f"Server {self.base_url} đang phục vụ {ids}, không có '{self.model}' ([llm].model)")

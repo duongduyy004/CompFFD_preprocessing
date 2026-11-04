@@ -13,8 +13,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import config as C
-from .compsynth import Sample
+import config as C
+from compsynth import Sample
 
 JSON_FIELDS = ("source", "recipe", "L1", "L2", "L3", "L6", "L5", "split_tag")
 
@@ -122,7 +122,7 @@ def read_manifest(path: Path) -> list[dict]:
 def write_dataset_card(root: Path, info: dict) -> Path:
     """Dataset card: phiên bản, hash từ điển/template, LLM + prompt, tỉ lệ loại ở P4.
     Đổi bất kỳ thành phần nào thì sinh lại và tăng COMPSYNTH_VERSION."""
-    from .companno import TEMPLATE_VERSION, vocab_hash
+    from companno import TEMPLATE_VERSION, vocab_hash
     lines = [f"# CompSynth dataset card — v{C.COMPSYNTH_VERSION}", "",
              f"- Ngày sinh: {date.today().isoformat()}",
              f"- Template: {TEMPLATE_VERSION}; hash từ điển + template: `{vocab_hash()}`",

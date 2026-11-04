@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Dựng môi trường vLLM trong WSL2 (Ubuntu) trên máy train — chạy MỘT lần. CHƯA CHẠY THỬ.
 #
-#   Trong WSL:  bash /mnt/d/deepfake-llm/CompFFD/preprocessing/vllm/setup_wsl.sh
+#   Trong WSL, đứng ở thư mục gốc repo:  bash vllm/setup_wsl.sh
 #
 # Yêu cầu: WSL2 + driver NVIDIA trên Windows hỗ trợ CUDA 13 (KHÔNG cài driver NVIDIA bên trong WSL;
 # WSL dùng driver của Windows). Venv đặt trong hệ thống file của WSL ($HOME) để nạp nhanh, không đặt ở /mnt/d.

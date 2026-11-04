@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Bật vLLM server phục vụ L5 (chạy trong WSL2; Windows gọi http://localhost:8000/v1). CHƯA CHẠY THỬ.
 #
-#   Trong WSL:  bash /mnt/d/deepfake-llm/CompFFD/preprocessing/vllm/serve.sh
-#   Khi render kèm --a6 (SD inpainting cùng GPU 16 GB):  GPU_UTIL=0.45 bash .../serve.sh
+#   Trong WSL, đứng ở thư mục gốc repo:  bash vllm/serve.sh
+#   Khi render kèm --a6 (SD inpainting cùng GPU 16 GB):  GPU_UTIL=0.45 bash vllm/serve.sh
 #
 # MODEL và REVISION phải trùng [llm].model và [llm].revision trong paths.toml. Đổi model/revision thì
 # phải sinh lại toàn bộ L5 và tăng COMPSYNTH_VERSION.

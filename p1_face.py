@@ -16,7 +16,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import config as C
+import config as C
 
 
 # ---------------------------------------------------------------- frame
@@ -285,7 +285,7 @@ def run_p1(ffpp_root: Path, ffpp_split_dir: Path, out_dir: Path, predictor_path:
            bisenet_repo: Path, bisenet_ckpt: Path, compression: str = "c23", device: str = "cuda",
            insightface_root: Path | None = None) -> dict:
     """Chạy P1 trên toàn bộ video real FF++. Chỉ dùng video REAL; video fake của các phương pháp không dùng."""
-    from .splits import ffpp_video_subsets
+    from splits import ffpp_video_subsets
     subsets = ffpp_video_subsets(ffpp_split_dir)
     gpu = int(device.split(":")[1]) if device.startswith("cuda:") else (0 if device.startswith("cuda") else -1)
     det = RetinaFaceDetector(ctx_id=gpu, root=insightface_root)

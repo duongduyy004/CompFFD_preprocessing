@@ -1,17 +1,16 @@
-"""CLI cho preprocessing CompFFD. Chạy trong preprocessing/: `python run.py <lệnh>`
-(hoặc trong CompFFD/: `python -m preprocessing.cli <lệnh>`).
+"""CLI cho preprocessing CompFFD. Chạy từ thư mục gốc repo: `python cli.py <lệnh>`.
 
-Đường dẫn dataset, checkpoint và output lấy từ preprocessing/paths.toml (hoặc paths.local.toml nếu có,
+Đường dẫn dataset, checkpoint và output lấy từ paths.toml (hoặc paths.local.toml nếu có,
 hoặc file chỉ định bằng --paths). Cờ dòng lệnh ghi đè giá trị trong file.
 
-    python run.py paths                      # in đường dẫn đã resolve, đánh dấu cái nào chưa có
-    python run.py p1
-    python run.py render --subset test [--a6]
-    python run.py render --subset val --include-a0 [--a6]
-    python run.py render --subset train_pool --per-frame 12 [--a6]
-    python run.py validate
-    python run.py demo                       # MINH HỌA: mặt tổng hợp, không cần FF++/GPU
-    python run.py --paths D:/cfg/my.toml render --subset test
+    python cli.py paths                      # in đường dẫn đã resolve, đánh dấu cái nào chưa có
+    python cli.py p1
+    python cli.py render --subset test [--a6]
+    python cli.py render --subset val --include-a0 [--a6]
+    python cli.py render --subset train_pool --per-frame 12 [--a6]
+    python cli.py validate
+    python cli.py demo                       # MINH HỌA: mặt tổng hợp, không cần FF++/GPU
+    python cli.py --paths D:/cfg/my.toml render --subset test
 """
 from __future__ import annotations
 
@@ -22,20 +21,20 @@ from collections import Counter
 from pathlib import Path
 
 
-from . import artifacts
-from . import config as C
-from .companno import L5Pool, OpenAICompatLLM
-from .p1_face import load_face_db
-from .paths import Paths, load_paths
-from .splits import load_all_splits
-from .storage import read_manifest, write_dataset_card, write_manifest
-from .validate import check_duplicates, check_split_hygiene, dump, human_check_overlays, summarize
+import artifacts
+import config as C
+from companno import L5Pool, OpenAICompatLLM
+from p1_face import load_face_db
+from paths import Paths, load_paths
+from splits import load_all_splits
+from storage import read_manifest, write_dataset_card, write_manifest
+from validate import check_duplicates, check_split_hygiene, dump, human_check_overlays, summarize
 
 FACE_SUBSET = {"train_pool": "train", "val": "val", "test": "test"}
 
 
 def cmd_render(args):
-    from .render_run import RenderCtx, render_subset
+    from render_run import RenderCtx, render_subset
     root = Path(args.out)
     llm = None
     if args.llm_url and not args.no_llm:
@@ -95,7 +94,7 @@ def cmd_validate(args):
 
 
 def cmd_p1(args):
-    from .p1_face import run_p1
+    from p1_face import run_p1
     print(run_p1(Path(args.ffpp_root), Path(args.ffpp_splits), Path(args.out), Path(args.dlib81),
                  Path(args.bisenet_repo), Path(args.bisenet_ckpt), args.compression, args.device,
                  insightface_root=args.insightface_root))
@@ -103,7 +102,7 @@ def cmd_p1(args):
 
 def cmd_demo(args):
     """MINH HỌA: 6 mặt tổng hợp (2 train, 2 val, 2 test) → render → validate → thử loader."""
-    from .synthetic_face import synthetic_face
+    from synthetic_face import synthetic_face
     out = Path(args.out)
     db = out / "face_db"
     subsets = ["train", "train", "val", "val", "test", "test"]
@@ -116,8 +115,8 @@ def cmd_demo(args):
         ns.subset = sub
         cmd_render(ns)
     cmd_validate(argparse.Namespace(root=out / "compsynth", n_human=20, split_dir=args.split_dir))
-    from .loader import CompFFDEval, CompFFDTrain
-    from .splits import load_split
+    from loader import CompFFDEval, CompFFDTrain
+    from splits import load_split
     sp = load_split("S-bal-01", Path(args.split_dir))
     tr = CompFFDTrain(db, load_face_db(db, "train"), sp, seed=0, epoch_len=16, rho_a0=0.25)
     b = [tr[i] for i in range(len(tr))]
@@ -201,9 +200,9 @@ def fill_from_paths(args, P: Paths):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="run.py")
-    ap.add_argument("--paths", default=None, help="file TOML đường dẫn (mặc định preprocessing/paths.local.toml "
-                                                  "nếu có, không thì preprocessing/paths.toml)")
+    ap = argparse.ArgumentParser(prog="cli.py")
+    ap.add_argument("--paths", default=None, help="file TOML đường dẫn (mặc định paths.local.toml "
+                                                  "nếu có, không thì paths.toml)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("paths", help="in đường dẫn đã resolve và kiểm tra tồn tại")
     p.set_defaults(fn=cmd_paths)
