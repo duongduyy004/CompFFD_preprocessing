@@ -165,7 +165,13 @@ class RetinaFaceDetector:
     """RetinaFace qua insightface (det_10g trong gói buffalo_l). Trả về mặt có điểm cao nhất."""
 
     def __init__(self, ctx_id: int = 0, det_size: int = 640, root: Path | None = None):
-        from insightface.app import FaceAnalysis           # pip install insightface onnxruntime-gpu
+        import onnxruntime
+        if hasattr(onnxruntime, "preload_dlls"):            # nạp DLL CUDA/cuDNN từ các gói nvidia-* (cần trên Windows)
+            onnxruntime.preload_dlls()
+        if ctx_id >= 0 and "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
+            raise RuntimeError("onnxruntime không có CUDAExecutionProvider: kiểm tra đã cài onnxruntime-gpu "
+                               "(không phải onnxruntime CPU) bằng `pip install --no-deps -r requirements.txt`")
+        from insightface.app import FaceAnalysis
         kw = {"root": str(root)} if root else {}           # None → mặc định ~/.insightface
         self.app = FaceAnalysis(name="buffalo_l", allowed_modules=["detection"], **kw)
         self.app.prepare(ctx_id=ctx_id, det_size=(det_size, det_size))

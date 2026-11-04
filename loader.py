@@ -225,17 +225,30 @@ class CompFFDEval:
         return out
 
 
+class TorchWrap:
+    """Bọc dataset numpy thành torch Dataset (CHƯA CHẠY THỬ với DataLoader).
+
+    Là class cấp module (không lồng trong hàm) để pickle được: trên Windows, DataLoader với num_workers > 0
+    khởi tạo worker bằng spawn và phải pickle dataset. Script train trên Windows phải đặt vòng train trong
+    `if __name__ == "__main__":`. Với CompFFDTrain, gọi set_epoch(e) TRƯỚC khi tạo iterator mỗi epoch
+    (worker spawn nhận bản sao dataset tại thời điểm đó), hoặc dùng persistent_workers=False.
+    """
+
+    def __init__(self, ds):
+        self.ds = ds
+
+    def __len__(self):
+        return len(self.ds)
+
+    def set_epoch(self, e: int):
+        if hasattr(self.ds, "set_epoch"):
+            self.ds.set_epoch(e)
+
+    def __getitem__(self, i):
+        import torch
+        d = self.ds[i]
+        return {k: (torch.from_numpy(v) if isinstance(v, np.ndarray) else v) for k, v in d.items()}
+
+
 def as_torch(ds):
-    """Bọc dataset numpy thành torch Dataset (CHƯA CHẠY THỬ)."""
-    import torch
-    from torch.utils.data import Dataset
-
-    class _T(Dataset):
-        def __len__(self):
-            return len(ds)
-
-        def __getitem__(self, i):
-            d = ds[i]
-            return {k: (torch.from_numpy(v) if isinstance(v, np.ndarray) else v) for k, v in d.items()}
-
-    return _T()
+    return TorchWrap(ds)

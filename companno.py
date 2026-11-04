@@ -310,13 +310,23 @@ class OpenAICompatLLM:
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model, self.temperature, self.n, self.timeout = model, temperature, n, timeout
 
-    def __call__(self, messages: list[dict], seed: int) -> list[str]:
+    def _post(self, messages, seed, n):
         body = json.dumps({"model": self.model, "messages": messages, "temperature": self.temperature,
-                           "n": self.n, "seed": seed, "max_tokens": 120}).encode()
+                           "n": n, "seed": seed, "max_tokens": 120}).encode()
         req = urllib.request.Request(self.url, body, {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             out = json.loads(r.read())
         return [c["message"]["content"].strip() for c in out["choices"]]
+
+    def __call__(self, messages: list[dict], seed: int) -> list[str]:
+        """Server không hỗ trợ n > 1 (ví dụ Ollama) chỉ trả 1 câu → gọi thêm với seed + k cho đủ n.
+        Seed vẫn xác định theo mẫu nên vẫn tái lập được."""
+        outs = self._post(messages, seed, self.n)
+        k = 1
+        while len(outs) < self.n:
+            outs += self._post(messages, seed + k, 1)
+            k += 1
+        return outs[: self.n]
 
     def card(self) -> dict:
         return {"model": self.model, "temperature": self.temperature, "n": self.n,
