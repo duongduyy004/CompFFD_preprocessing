@@ -24,7 +24,7 @@ import numpy as np
 
 from . import artifacts
 from . import config as C
-from .companno import OpenAICompatLLM, annotate
+from .companno import L5Pool, OpenAICompatLLM, annotate
 from .compsynth import fixed_recipe, real_sample, render, stable_seed, target_ok
 from .p1_face import FaceRecord, load_face_db
 from .paths import Paths, load_paths
@@ -47,7 +47,13 @@ def _cells(subset, include_a0, a6, rng=None, per_frame=0):
 
 def cmd_render(args):
     root = Path(args.out)
-    llm = OpenAICompatLLM(args.llm_url, args.llm_model) if args.llm_url else None
+    llm = None
+    if args.llm_url and not args.no_llm:
+        llm = OpenAICompatLLM(args.llm_url, args.llm_model)
+        llm.revision = args.llm_revision
+        print(f"LLM: {llm.base_url} phục vụ {llm.health()}; {args.llm_concurrency} request song song", flush=True)
+    # L5 chạy song song với render: mẫu đạt P4 được đẩy vào pool, CPU tiếp tục render mẫu kế tiếp.
+    l5pool = L5Pool(llm, args.llm_concurrency) if llm is not None else None
     if args.a6:
         artifacts.INPAINTER = artifacts.SDInpainter(model_id=args.sd_model, device=args.device)
     fids = load_face_db(Path(args.face_db), FACE_SUBSET[args.subset])
@@ -61,10 +67,12 @@ def cmd_render(args):
         if s.L0 == "fake" and not target_ok(s):          # o_r vùng đích < 0.3
             return None, [f"label:target_not_labeled o_r={s.L3['o_r'][s.recipe['region']]}"]
         seed = s.recipe["seed"] if s.recipe else stable_seed(args.base_seed, s.id)
-        ann = annotate(s.L0, s.L1, s.L3, seed, llm)
+        ann = annotate(s.L0, s.L1, s.L3, seed, llm=None)   # L4 + L6; L5 sinh song song sau khi đạt P4
         keep_px = save_pixels or (s.recipe is not None and s.recipe["artifact"] == "A6")
         row = sample_row(s, args.subset, ann, root, keep_px, write=False)
         err = check_row(row, s.image, face.image, s.L2["mask_bin"])
+        if not err and l5pool is not None:
+            l5pool.submit(row, seed)
         return (None if err else row), err
 
     for fid in fids:
@@ -91,13 +99,19 @@ def cmd_render(args):
                     per_cell[row["split_tag"]["pair"] or "real"] += 1
                     retries[att] += 1
                     break
+    if l5pool is not None:
+        print(f"render xong; chờ L5 ({l5pool.stats['samples'] - l5pool.stats['done']} mẫu còn lại)...", flush=True)
+        l5 = l5pool.close()
     path = write_manifest(rows, root / "manifest" / args.subset)
     rep = {"subset": args.subset, "frames": len(fids), "kept": len(rows), "per_cell": dict(per_cell),
            "kept_at_attempt": dict(retries),
            "p4": summarize(errors), "rejected_ids": [k for k, v in errors.items() if v][:200]}
+    keys = ["subset", "frames", "kept", "kept_at_attempt", "p4"]
+    if l5pool is not None:
+        rep["L5"] = l5
+        keys.append("L5")
     dump(rep, root / f"p4_{args.subset}.json")
-    print(json.dumps({k: rep[k] for k in ("subset", "frames", "kept", "kept_at_attempt", "p4")},
-                     ensure_ascii=False, indent=1))
+    print(json.dumps({k: rep[k] for k in keys}, ensure_ascii=False, indent=1))
     print("manifest:", path)
     return rep
 
@@ -139,7 +153,7 @@ def cmd_demo(args):
     for i, sub in enumerate(subsets):
         synthetic_face(100 + i, subset=sub).save(db)
     ns = argparse.Namespace(face_db=db, out=out / "compsynth", llm_url=None, llm_model=None, a6=False,
-                            sd_model=None, device="cpu", limit=0, max_attempts=5, base_seed=20261104,
+                            sd_model=None, llm_concurrency=1, llm_revision=None, no_llm=True, device="cpu", limit=0, max_attempts=5, base_seed=20261104,
                             include_a0=True, per_frame=8, pool_real=True)
     for sub in ("train_pool", "val", "test"):
         ns.subset = sub
@@ -189,6 +203,8 @@ FROM_PATHS = {
                "out": ("output", "compsynth", "path"),
                "llm_url": ("llm", "url", "value"),
                "llm_model": ("llm", "model", "value"),
+               "llm_concurrency": ("llm", "concurrency", "value"),
+               "llm_revision": ("llm", "revision", "value"),
                "sd_model": ("models", "sd_inpaint_model", "value"),
                "base_seed": ("run", "base_seed", "value"),
                "device": ("run", "device", "value")},
@@ -217,7 +233,7 @@ def fill_from_paths(args, P: Paths):
             v = P.value(sec, key)
         setattr(args, dest, v)
     if args.cmd == "render":
-        if args.llm_url and not args.llm_model:
+        if args.llm_url and not args.no_llm and not args.llm_model:
             raise SystemExit(f"[llm].url đã đặt nhưng [llm].model trống ({P.file})")
         if args.a6 and not args.sd_model:
             raise SystemExit(f"--a6 cần [models].sd_inpaint_model ({P.file})")
@@ -255,6 +271,9 @@ def main(argv=None):
     p.add_argument("--pool-real", action="store_true", help="train_pool: thêm mẫu real cho mỗi frame")
     p.add_argument("--llm-url", help="endpoint OpenAI-compatible, ví dụ http://localhost:8000/v1")
     p.add_argument("--llm-model")
+    p.add_argument("--no-llm", action="store_true", help="bỏ L5 lượt này dù [llm].url đã đặt")
+    p.add_argument("--llm-revision", help="revision model (chỉ để ghi vào thông tin LLM)")
+    p.add_argument("--llm-concurrency", type=int, help="số request L5 gửi song song (mặc định [llm].concurrency)")
     p.add_argument("--base-seed", type=int)
     p.add_argument("--limit", type=int, default=0, help="chỉ xử lý N frame đầu (chạy thử)")
     p.add_argument("--max-attempts", type=int, default=5)

@@ -304,19 +304,54 @@ def paraphrase_messages(l4_bracketed: str) -> list[dict]:
 
 
 class OpenAICompatLLM:
-    """Client tối giản cho endpoint /v1/chat/completions (vLLM chạy local). CHƯA CHẠY THỬ."""
+    """Client cho endpoint /v1/chat/completions. Backend chốt: vLLM (WSL2, xem vllm/serve.sh). CHƯA CHẠY THỬ
+    với server thật.
 
-    def __init__(self, base_url: str, model: str, temperature: float = 0.7, n: int = 3, timeout: int = 120):
-        self.url = base_url.rstrip("/") + "/chat/completions"
-        self.model, self.temperature, self.n, self.timeout = model, temperature, n, timeout
+    Tham số sampling gửi TƯỜNG MINH trong mọi request (mặc định = generation_config.json của
+    Qwen2.5-7B-Instruct-AWQ): kết quả không phụ thuộc mặc định của server. top_k và repetition_penalty là tham
+    số mở rộng của vLLM (server OpenAI chuẩn sẽ bỏ qua).
+    """
 
-    def _post(self, messages, seed, n):
-        body = json.dumps({"model": self.model, "messages": messages, "temperature": self.temperature,
-                           "n": n, "seed": seed, "max_tokens": 120}).encode()
-        req = urllib.request.Request(self.url, body, {"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            out = json.loads(r.read())
-        return [c["message"]["content"].strip() for c in out["choices"]]
+    def __init__(self, base_url: str, model: str, temperature: float = 0.7, top_p: float = 0.8, top_k: int = 20,
+                 repetition_penalty: float = 1.05, max_tokens: int = 120, n: int = 3, timeout: int = 120):
+        self.base_url = base_url.rstrip("/")
+        self.url = self.base_url + "/chat/completions"
+        self.model, self.n, self.timeout = model, n, timeout
+        self.sampling = {"temperature": temperature, "top_p": top_p, "top_k": top_k,
+                         "repetition_penalty": repetition_penalty, "max_tokens": max_tokens}
+
+    def health(self) -> list[str]:
+        """GET /models: trả về danh sách model server đang phục vụ; báo lỗi rõ nếu không kết nối được hoặc sai model."""
+        try:
+            with urllib.request.urlopen(self.base_url + "/models", timeout=10) as r:
+                ids = [m["id"] for m in json.loads(r.read())["data"]]
+        except Exception as e:  # noqa: BLE001
+            raise SystemExit(f"Không kết nối được LLM server {self.base_url} ({type(e).__name__}: {e}).\n"
+                             f"  Bật server trong WSL2: bash preprocessing/vllm/serve.sh\n"
+                             f"  Hoặc bỏ L5 lượt này: thêm --no-llm") from None
+        if self.model not in ids:
+            raise SystemExit(f"Server {self.base_url} đang phục vụ {ids}, không có '{self.model}' ([llm].model)")
+        return ids
+
+    def _post(self, messages, seed, n, retries: int = 3):
+        """Một request; lỗi mạng / timeout / HTTP 5xx → thử lại (chờ 2, 4, 8 s). Lỗi 4xx → ném luôn."""
+        import time
+        import urllib.error
+        body = json.dumps({"model": self.model, "messages": messages, "n": n, "seed": seed,
+                           **self.sampling}).encode()
+        for attempt in range(retries + 1):
+            req = urllib.request.Request(self.url, body, {"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    out = json.loads(r.read())
+                return [c["message"]["content"].strip() for c in out["choices"]]
+            except urllib.error.HTTPError as e:
+                if e.code < 500 or attempt == retries:
+                    raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                if attempt == retries:
+                    raise
+            time.sleep(2 ** (attempt + 1))
 
     def __call__(self, messages: list[dict], seed: int) -> list[str]:
         """Server không hỗ trợ n > 1 (ví dụ Ollama) chỉ trả 1 câu → gọi thêm với seed + k cho đủ n.
@@ -329,8 +364,11 @@ class OpenAICompatLLM:
         return outs[: self.n]
 
     def card(self) -> dict:
-        return {"model": self.model, "temperature": self.temperature, "n": self.n,
-                "system_prompt_sha": hashlib.sha256(PARAPHRASE_SYSTEM.encode()).hexdigest()[:12]}
+        prompt_blob = json.dumps([PARAPHRASE_SYSTEM, FEWSHOT], ensure_ascii=False)
+        return {"base_url": self.base_url, "model": self.model, "revision": self.revision, "n": self.n,
+                **self.sampling, "prompt_sha": hashlib.sha256(prompt_blob.encode()).hexdigest()[:12]}
+
+    revision: str | None = None     # gán từ [llm].revision để ghi vào dataset card
 
 
 def annotate(L0: str, L1: dict, L3: dict, seed: int, llm=None) -> dict:
@@ -341,14 +379,83 @@ def annotate(L0: str, L1: dict, L3: dict, seed: int, llm=None) -> dict:
     if not ok:
         raise AssertionError(f"template không qua verifier ({why}): {l4}")
     qa = l6_qa(L0, L1, np.random.default_rng([seed, 4]))
-    l5, rejects = [], []
-    if llm is not None:
-        bracketed = l4_template(L0, L1, L3, np.random.default_rng([seed, 3]), bracket=True)
-        for cand in llm(paraphrase_messages(bracketed), seed):
-            cand = cand.replace("[", "").replace("]", "").strip()
-            ok, why = verify(cand, L0, L1, L3)
-            (l5.append(cand) if ok else rejects.append({"text": cand, "reason": why}))
+    l5, rejects = generate_l5(L0, L1, L3, seed, llm) if llm is not None else ([], [])
     return {"L4": l4, "L5": l5, "L6": qa, "L5_rejects": rejects}
+
+
+def generate_l5(L0: str, L1: dict, L3: dict, seed: int, llm) -> tuple[list[str], list[dict]]:
+    """L5 cho một mẫu: paraphrase L4 (bản có [ngoặc]) rồi chỉ giữ câu qua verifier.
+    Chỉ phụ thuộc (nhãn, seed) → kết quả không đổi theo thứ tự chạy hay số luồng."""
+    bracketed = l4_template(L0, L1, L3, np.random.default_rng([seed, 3]), bracket=True)
+    l5, rejects = [], []
+    for cand in llm(paraphrase_messages(bracketed), seed):
+        cand = cand.replace("[", "").replace("]", "").strip()
+        ok, why = verify(cand, L0, L1, L3)
+        (l5.append(cand) if ok else rejects.append({"text": cand, "reason": why}))
+    return l5, rejects
+
+
+class L5Pool:
+    """Sinh L5 song song: `concurrency` request đồng thời tới server LLM (thread, vì việc chính là chờ HTTP).
+
+    submit(row, seed) trả về ngay; kết quả ghi vào row["L5"] khi xong. close() chờ hết và trả thống kê.
+    Request lỗi sau khi đã retry → row["L5"] = [] và đếm vào errors (không dừng cả lượt render).
+    Ollama: phải đặt biến môi trường OLLAMA_NUM_PARALLEL (ví dụ = concurrency) thì mới xử lý song song thật.
+    """
+
+    def __init__(self, llm, concurrency: int = 16, log_every: int = 500):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+        self.llm, self.log_every, self.t0 = llm, log_every, time.time()
+        self.ex = ThreadPoolExecutor(max_workers=max(1, concurrency), thread_name_prefix="l5")
+        self.lock = threading.Lock()
+        self.futures = []
+        self.stats = {"samples": 0, "done": 0, "generated": 0, "kept": 0, "errors": 0}
+        self.reasons: dict[str, int] = {}
+        self.error_examples: list[str] = []
+
+    def submit(self, row: dict, seed: int):
+        self.stats["samples"] += 1
+        self.futures.append(self.ex.submit(self._job, row, seed))
+
+    def _job(self, row, seed):
+        import time
+        try:
+            l5, rejects = generate_l5(row["L0"], row["L1"], row["L3"], seed, self.llm)
+            err = None
+        except Exception as e:  # noqa: BLE001 — lỗi mạng/server sau khi đã retry
+            l5, rejects, err = [], [], f"{type(e).__name__}: {e}"[:200]
+        row["L5"] = l5
+        with self.lock:
+            s = self.stats
+            s["done"] += 1
+            s["kept"] += len(l5)
+            s["generated"] += len(l5) + len(rejects)
+            if err:
+                s["errors"] += 1
+                if len(self.error_examples) < 10:
+                    self.error_examples.append(err)
+            for rj in rejects:
+                k = rj["reason"].split("=")[0]
+                self.reasons[k] = self.reasons.get(k, 0) + 1
+            if s["done"] % self.log_every == 0:
+                dt = time.time() - self.t0
+                print(f"  L5: {s['done']}/{s['samples']} mẫu, {s['done'] / dt:.1f} mẫu/s, "
+                      f"giữ {s['kept']}/{max(s['generated'], 1)} câu, lỗi {s['errors']}", flush=True)
+
+    def close(self) -> dict:
+        import time
+        for f in self.futures:
+            f.result()
+        self.ex.shutdown()
+        s = dict(self.stats)
+        s["keep_rate"] = round(s["kept"] / max(s["generated"], 1), 4)
+        s["reasons"] = dict(sorted(self.reasons.items(), key=lambda x: -x[1]))
+        s["error_examples"] = self.error_examples
+        s["sec"] = round(time.time() - self.t0, 1)
+        s["llm"] = self.llm.card() if hasattr(self.llm, "card") else str(self.llm)
+        return s
 
 
 # ---------------------------------------------------------------- vệ sinh split

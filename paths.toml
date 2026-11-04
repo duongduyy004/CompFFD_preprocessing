@@ -87,12 +87,24 @@ hf_cache = ""
 
 
 [llm]
-# Endpoint OpenAI-compatible (vLLM chạy local) để sinh L5 (paraphrase text-only + verifier).
-# Ví dụ "http://localhost:8000/v1". Để trống = bỏ qua L5, chỉ sinh L4 (template) và L6 (hỏi–đáp).
-url = ""
+# Backend CHỐT cho L5: vLLM chạy trong WSL2 trên chính máy train (bật bằng `bash preprocessing/vllm/serve.sh`
+# trong WSL; Windows gọi vào qua localhost). L5 = paraphrase text-only + verifier.
+# `render` kiểm tra server trước khi chạy; server chưa bật thì báo lỗi kèm hướng dẫn. Bỏ L5 một lượt: --no-llm.
+# Để trống url = luôn bỏ L5 (chỉ sinh L4 template và L6 hỏi–đáp).
+url = "http://localhost:8000/v1"
 
-# Tên model đã nạp trong vLLM (trường "model" của request). Ghi vào dataset card. Bắt buộc nếu url khác rỗng.
-model = ""
+# Tên model server đang phục vụ (trường "model" của request; vLLM mặc định = id Hugging Face). Phải trùng
+# MODEL trong vllm/serve.sh. Ghi vào thông tin LLM trong p4_<subset>.json.
+model = "Qwen/Qwen2.5-7B-Instruct-AWQ"
+
+# Commit Hugging Face của model (pin để tái lập; lấy ngày 04/11/2026). Phải trùng REVISION trong vllm/serve.sh.
+# Chỉ để ghi nhận; server mới là nơi nạp đúng revision này.
+revision = "b25037543e9394b818fdfca67ab2a00ecc7dd641"
+
+# Số request L5 gửi SONG SONG tới vLLM (thread pool; render vẫn chạy tiếp trong lúc chờ LLM).
+# Kết quả không phụ thuộc giá trị này: mỗi mẫu có seed riêng. Gợi ý 16–64: tăng đến khi số mẫu/s trong log
+# L5 ngừng tăng. Cờ dòng lệnh: --llm-concurrency.
+concurrency = 32
 
 
 [output]
