@@ -2,7 +2,7 @@
 # torch 2.15.0+cu132 (CUDA 13.2, DLL đi kèm wheel); onnxruntime-gpu 1.31.1 build cho CUDA 13, lấy DLL CUDA/cuDNN
 # từ các gói nvidia-* bên dưới. Cần driver NVIDIA hỗ trợ CUDA 13.
 # Sinh ngày 2026-11-04 từ requirements.in bằng:
-#   uv pip compile requirements.in -o requirements.txt --python-platform x86_64-pc-windows-msvc #       --python-version 3.12 --index-strategy unsafe-best-match --emit-index-url --no-emit-package onnxruntime
+#   uv pip compile requirements.in -o requirements.txt --python-platform x86_64-pc-windows-msvc --python-version 3.12 --index-strategy unsafe-best-match --emit-index-url --no-emit-package onnxruntime
 #
 # CÀI (PowerShell, một lượt):
 #   py install 3.12                      # Python install manager; hoặc cài 3.12 từ python.org

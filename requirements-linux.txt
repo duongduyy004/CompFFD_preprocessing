@@ -1,6 +1,6 @@
 # Lock đầy đủ cho LINUX / WSL2, x86_64, Python 3.12, GPU NVIDIA (CUDA 13.2). Cùng nguồn requirements.in với
 # bản Windows (requirements.txt). Sinh ngày 2026-11-04 bằng:
-#   uv pip compile requirements.in -o requirements-linux.txt --python-platform x86_64-manylinux_2_28 #       --python-version 3.12 --index-strategy unsafe-best-match --emit-index-url --no-emit-package onnxruntime
+#   uv pip compile requirements.in -o requirements-linux.txt --python-platform x86_64-manylinux_2_28 --python-version 3.12 --index-strategy unsafe-best-match --emit-index-url --no-emit-package onnxruntime
 #
 # CÀI:
 #   python3.12 -m venv .venv && source .venv/bin/activate

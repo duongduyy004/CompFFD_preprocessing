@@ -66,28 +66,29 @@ python -c "import onnxruntime as o; o.preload_dlls(); print(o.get_available_prov
 - **dlib:** dùng `dlib-bin`, là wheel dựng sẵn, vẫn `import dlib` như bình thường. Không cần Visual Studio Build Tools hay CMake.
 - **CUDA cho onnxruntime:** lấy từ các gói `nvidia-*` trong lock. P1 gọi `onnxruntime.preload_dlls()` trước khi nạp RetinaFace. Driver NVIDIA phải hỗ trợ CUDA 13.
 - **Train trên Windows với `DataLoader(num_workers > 0)`:** đặt vòng train trong `if __name__ == "__main__":`, và gọi `ds.set_epoch(e)` trước khi tạo iterator ở mỗi epoch (`as_torch` trả về `TorchWrap`, pickle được).
-- **LLM cho L5 trên Windows:** vLLM không chạy native trên Windows. Có hai cách:
-  - (a) Chạy vLLM trong WSL2 bằng `requirements-llm.txt`. Từ Windows, gọi qua `http://localhost:8000/v1`.
-  - (b) Dùng Ollama native, `[llm].url = "http://localhost:11434/v1"`. Client tự gọi lặp với seed + k nếu server không trả đủ `n=3` câu.
+- **LLM cho L5:** dùng vLLM trong WSL2 trên chính máy train. Xem mục "LLM cho annotation (L5)" bên dưới.
 - Chỉ chạy unit test hoặc `demo` (không cần GPU) thì chỉ cần `numpy`, `scipy`, `opencv-python`, và `pyarrow` (tùy chọn).
 
 ## LLM cho annotation (L5)
 
-Máy local: **RTX 5060 16 GB** (Blackwell, sm_120). Model 7–8B ở bf16 (khoảng 15 GB weights) không vừa kèm KV cache, nên phải dùng bản 4-bit hoặc model nhỏ hơn.
+**Đã chốt: vLLM + `Qwen/Qwen2.5-7B-Instruct-AWQ`**, chạy trong WSL2 trên chính máy train (RTX 5060 16 GB). Revision được pin ở `b25037543e9394b818fdfca67ab2a00ecc7dd641`. Lý do: vLLM có continuous batching và prefix caching, nên thông lượng cao hơn hẳn Ollama hoặc transformers khi phải sinh hàng trăm nghìn câu ngắn. vLLM không chạy native trên Windows, nhưng chạy trong WSL2 thì GPU gần như không mất hiệu năng. Từ Windows vẫn gọi được vào qua `localhost`.
 
-| Lựa chọn | Model | VRAM xấp xỉ | Ghi chú |
-|---|---|---|---|
-| **Mặc định** | `Qwen/Qwen2.5-7B-Instruct-AWQ` | khoảng 5.5 GB | AWQ chính thức của Qwen, Apache-2.0 |
-| Khi MLLM được đánh giá thuộc họ Qwen | `hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4` | khoảng 6 GB | Model paraphrase phải khác họ với MLLM, để MLLM không có lợi thế quen văn phong khi đo γ_explain. Bản lượng tử do cộng đồng làm |
-| Không lượng tử | `microsoft/Phi-3.5-mini-instruct` (3.8B) | khoảng 8 GB | MIT. Nghe theo yêu cầu kém hơn, cần đo tỉ lệ giữ lại |
-| Chạy native Windows | `qwen2.5:7b` qua Ollama (Q4_K_M) | khoảng 5 GB | Endpoint `http://localhost:11434/v1`. Có thể không hỗ trợ `n=3` (chưa kiểm chứng); nếu đúng thì client phải gọi lặp |
+**Cài và chạy** (trong terminal WSL):
+```bash
+bash /mnt/d/deepfake-llm/CompFFD/preprocessing/vllm/setup_wsl.sh   # một lần: venv ~/.venv-llm + requirements-llm.txt
+bash /mnt/d/deepfake-llm/CompFFD/preprocessing/vllm/serve.sh       # mỗi lần render; render kèm --a6 thì: GPU_UTIL=0.45 bash .../serve.sh
+```
+Sau đó chạy `render` trên Windows như bình thường. `paths.toml` đã đặt sẵn `url`, `model`, `revision` và `concurrency = 32`.
 
-- Tránh `Qwen2.5-3B-Instruct`: theo hiểu biết hiện tại, bản này dùng Qwen Research License, không phải Apache-2.0 (chưa kiểm chứng lại).
-- vLLM chỉ chạy trong WSL2 hoặc Linux. GPU Blackwell cần CUDA 12.8+ và bản PyTorch/vLLM có hỗ trợ sm_120. Lệnh khởi động: `vllm serve Qwen/Qwen2.5-7B-Instruct-AWQ --max-model-len 2048 --gpu-memory-utilization 0.85`.
-- Ghi đúng tên bản lượng tử vào `[llm].model`, vì tên này được ghi vào dataset card và là một phần của cấu hình tái lập.
-- LLM, BiSeNet và SD inpainting (A6) chạy tuần tự, không chạy cùng lúc trên GPU.
-- Trước khi chạy toàn bộ, thử trên khoảng 1.000 câu L4 để đo tỉ lệ qua verifier. Lý do bị loại được ghi trong `L5_rejects`.
-- **Không dùng FFTG (arXiv 2502.20698) làm nguồn L5.** FFTG để MLLM nhìn ảnh rồi viết nội dung, ngược với nguyên tắc CompAnno: nội dung lấy từ recipe, LLM chỉ đọc text. Dùng FFTG cũng làm mất điểm mới N2. FFTG chỉ dùng làm ablation: chạy annotation kiểu FFTG trên một tập con CompSynth rồi chấm bằng `verify()`, để định lượng nhiễu của nhãn do MLLM viết.
+- `render` gọi `GET /models` trước khi chạy. Nếu server chưa bật hoặc đang phục vụ model khác, lệnh báo lỗi kèm hướng dẫn. Muốn bỏ L5 cho một lượt thì thêm `--no-llm`.
+- **Tham số sampling được gửi tường minh** trong mọi request, khớp với `generation_config.json` của model: `temperature 0.7, top_p 0.8, top_k 20, repetition_penalty 1.05, max_tokens 120`, `n = 3`, kèm seed riêng cho từng mẫu. Vì vậy kết quả không phụ thuộc vào giá trị mặc định của server. Toàn bộ thông tin này cùng model, revision và hash của prompt được ghi vào mục `L5.llm` trong `p4_<subset>.json`.
+- **Song song:** `[llm].concurrency` request chạy cùng lúc (đặt bằng `--llm-concurrency`), trong khi CPU vẫn render mẫu kế tiếp. Kết quả không phụ thuộc số luồng; đã kiểm tra với server giả, 1 luồng và 16 luồng cho L5 giống hệt nhau. Nên tăng dần trong khoảng 16–64 cho đến khi số mẫu/s trong log L5 không tăng nữa.
+- **Lỗi request** được thử lại 3 lần (chờ 2, 4, rồi 8 s). Nếu vẫn lỗi thì mẫu đó có `L5 = []` và được đếm vào `L5.errors`; lượt render không dừng.
+- **VRAM:** `serve.sh` mặc định cho vLLM dùng `GPU_UTIL=0.85`. Khi render kèm `--a6`, SD inpainting dùng chung GPU, nên hạ xuống 0.45. Không sinh L5 cùng lúc với lúc train.
+- `MODEL` và `REVISION` trong `serve.sh` phải trùng với `[llm].model` và `[llm].revision` trong `paths.toml`. Nếu đổi model, revision hoặc tham số sampling thì phải sinh lại toàn bộ L5 và tăng `COMPSYNTH_VERSION`.
+- **Ngoại lệ:** nếu MLLM được đánh giá thuộc họ Qwen thì đổi sang `hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4` (khoảng 6 GB), để model paraphrase khác họ với MLLM và MLLM không được lợi vì quen văn phong khi đo γ_explain.
+- Trước khi chạy toàn bộ, thử khoảng 1.000 mẫu (`render --limit 30`) rồi xem `L5.keep_rate` và `L5.reasons` trong `p4_<subset>.json`.
+- **Không dùng FFTG (arXiv 2502.20698) làm nguồn L5.** FFTG để MLLM nhìn ảnh rồi tự viết nội dung, ngược với nguyên tắc của CompAnno (nội dung lấy từ recipe, LLM chỉ đọc text) và làm mất điểm mới N2. FFTG chỉ dùng làm ablation: chạy annotation kiểu FFTG trên một tập con CompSynth rồi chấm bằng `verify()`, để định lượng nhiễu của nhãn do MLLM viết.
 
 ## Đã chạy thử và chưa chạy thử
 

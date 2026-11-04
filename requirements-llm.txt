@@ -1,13 +1,12 @@
 # Lock cho server LLM sinh L5 (vLLM). vLLM KHÔNG chạy native Windows: cài trong WSL2 (Python 3.12), venv RIÊNG.
-# Server trong WSL2 gọi được từ Windows qua http://localhost:8000/v1. Thay thế native Windows: Ollama (xem README).
+# Server trong WSL2 gọi được từ Windows qua http://localhost:8000/v1. Dựng môi trường: vllm/setup_wsl.sh; bật server: vllm/serve.sh.
 # vLLM 0.33.0 pin torch==2.14.0 và transformers<5.21, xung đột với requirements.txt (torch 2.15.0).
 # Sinh ngày 2026-11-04 bằng:
-#   uv pip compile requirements-llm.in -o requirements-llm.txt --python-version 3.12 #       --python-platform x86_64-manylinux_2_28
+#   uv pip compile requirements-llm.in -o requirements-llm.txt --python-version 3.12 --python-platform x86_64-manylinux_2_28
 #
 # CÀI:
-#   python3.12 -m venv .venv-llm && source .venv-llm/bin/activate
-#   pip install -r requirements-llm.txt
-#   vllm serve Qwen/Qwen2.5-7B-Instruct-AWQ --port 8000 --max-model-len 2048 --gpu-memory-utilization 0.45
+#   bash vllm/setup_wsl.sh      (tạo ~/.venv-llm và cài file này)
+#   bash vllm/serve.sh          (pin model + revision; GPU_UTIL=0.45 khi render kèm --a6)
 
 agent-detector==2.0.0
     # via fastapi-cloud-cli
