@@ -17,17 +17,27 @@
 
 
 [datasets]
-# Thư mục gốc FaceForensics++ (sau khi tải bằng script chính thức của FF++).
-# Bên trong phải có: original_sequences/youtube/<ffpp_compression>/videos/000.mp4 ... 999.mp4
-# Chỉ dùng VIDEO REAL làm nguồn tổng hợp CompSynth. Dùng bởi lệnh: p1. Trạng thái: chưa có, cần gửi đơn xin truy cập.
+# Thư mục gốc FaceForensics++. P1 tự nhận một trong hai bố cục bên trong (thử theo thứ tự):
+#   (b) Bản phẳng kiểu Kaggle "xdxd003/ff-c23": <root>/{csv, DeepFakeDetection, DeepFakes, Face2Face, FaceShifter,
+#       FaceSwap, NeuralTextures, original}/  → video real đọc từ <root>/original/
+#   (a) Bản chính thức (script tải của FF++): <root>/original_sequences/youtube/<ffpp_compression>/videos/
+# Chỉ dùng VIDEO REAL làm nguồn tổng hợp CompSynth; video fake của 6 phương pháp và thư mục csv không dùng ở
+# preprocessing. Tên file video real phải chứa id 3 chữ số của FF++ (000.mp4, ...), trùng với id trong
+# train/val/test.json; code báo lỗi nếu thư mục chứa video tên theo cặp 000_003 (video fake) hoặc một id khớp
+# nhiều file. Dùng bởi lệnh: p1.
 ffpp_root = ""
 
 # Thư mục chứa 3 file split chuẩn của FF++: train.json, val.json, test.json (720/140/140 video).
 # Mỗi file là danh sách cặp ["071", "054"]; cả hai id trong cặp đều thuộc subset đó.
-# Lấy từ repo FaceForensics (dataset/splits/). Dùng bởi lệnh: p1 (gán subset và identity cho từng frame).
-ffpp_split_dir = ""
+# Lấy từ repo GitHub ondyari/FaceForensics, thư mục dataset/splits/ (công khai, không cần đơn).
+# Bản Kaggle thường KHÔNG kèm 3 file này; không dùng split tự chia, vì split chuẩn là điều kiện so sánh
+# với prior work và chống trùng identity. Dùng bởi lệnh: p1 (gán subset và identity cho từng frame).
+# Đã tải sẵn ngày 04/11/2026 về preprocessing/ffpp_splits/ (nằm trong repo) (raw.githubusercontent.com/ondyari/FaceForensics/master/
+# dataset/splits/); kiểm tra: 360/70/70 cặp → 720/140/140 video, id 000..999, không trùng giữa các subset.
+ffpp_split_dir = "ffpp_splits"
 
-# Mức nén video FF++ dùng làm nguồn: "raw" | "c23" | "c40". Đề cương chốt "c23".
+# Mức nén video FF++ dùng làm nguồn: "raw" | "c23" | "c40". Đề cương chốt "c23" (bản Kaggle ff-c23 đã là c23).
+# Với bố cục (b) giá trị này chỉ được ghi vào meta của frame; với bố cục (a) nó chọn thư mục con c23/c40/raw.
 ffpp_compression = "c23"
 
 # ---- Tập test thật (KHÔNG dùng trong preprocessing; khai báo sẵn cho bước đánh giá) ----

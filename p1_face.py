@@ -232,21 +232,71 @@ def process_frame(rgb: np.ndarray, frame_id: str, meta: dict, det, lmk, parser) 
     return build_record(frame_id, aligned, landmarks, parse_map, dict(meta, det_score=d["score"]))
 
 
+VIDEO_EXTS = (".mp4", ".avi", ".mov", ".mkv")
+
+
+def real_video_dir(ffpp_root: Path, compression: str) -> Path:
+    """Thư mục video real, tự nhận theo bố cục bên trong ffpp_root:
+    - bản phẳng kiểu Kaggle (xdxd003/ff-c23): <root>/original/*.mp4
+    - bản chính thức (script tải của FF++):  <root>/original_sequences/youtube/<compression>/videos/*.mp4"""
+    root = Path(ffpp_root)
+    candidates = [root / "original", root / "original_sequences" / "youtube" / compression / "videos"]
+    for c in candidates:
+        if c.is_dir():
+            return c
+    raise FileNotFoundError(f"không tìm thấy thư mục video real trong {root}; đã thử: "
+                            + ", ".join(str(c.relative_to(root)) for c in candidates))
+
+
+def index_videos(vdir: Path) -> dict[str, Path]:
+    """{video_id 3 chữ số: đường dẫn}. Nhận '000.mp4', 'id000.mp4'... (lấy 3 chữ số đầu).
+    Báo lỗi, không đoán, khi: tên theo cặp '000_003' (đó là video FAKE của FF++), hoặc một id khớp nhiều file."""
+    import re
+    if not Path(vdir).is_dir():
+        raise FileNotFoundError(f"không có thư mục video real: {vdir}")
+    out: dict[str, Path] = {}
+    pair_named = []
+    for p in sorted(Path(vdir).iterdir()):
+        if p.suffix.lower() not in VIDEO_EXTS:
+            continue
+        if re.fullmatch(r"\d{3}_\d{3}", p.stem):
+            pair_named.append(p.name)
+            continue
+        m = re.search(r"(\d{3})", p.stem)
+        if not m:
+            continue
+        vid = m.group(1)
+        if vid in out:
+            raise ValueError(f"id {vid} khớp nhiều file: {out[vid].name}, {p.name} trong {vdir}")
+        out[vid] = p
+    if pair_named and not out:
+        raise ValueError(f"{vdir} chứa video đặt tên theo cặp ({pair_named[0]}, ...): đây là video FAKE. "
+                         f"Kiểm tra [datasets].ffpp_root (phải chứa original/ hoặc original_sequences/)")
+    return out
+
+
 def run_p1(ffpp_root: Path, ffpp_split_dir: Path, out_dir: Path, predictor_path: Path,
            bisenet_repo: Path, bisenet_ckpt: Path, compression: str = "c23", device: str = "cuda",
            insightface_root: Path | None = None) -> dict:
-    """Chạy P1 trên toàn bộ video real FF++ (original_sequences/youtube/<c>/videos/*.mp4)."""
+    """Chạy P1 trên toàn bộ video real FF++. Chỉ dùng video REAL; video fake của các phương pháp không dùng."""
     from .splits import ffpp_video_subsets
     subsets = ffpp_video_subsets(ffpp_split_dir)
     gpu = int(device.split(":")[1]) if device.startswith("cuda:") else (0 if device.startswith("cuda") else -1)
     det = RetinaFaceDetector(ctx_id=gpu, root=insightface_root)
     lmk = Landmarker81(predictor_path)
     parser = BiSeNetParser(bisenet_repo, bisenet_ckpt, device)
-    vdir = Path(ffpp_root) / "original_sequences" / "youtube" / compression / "videos"
-    stats = {"frames": 0, "no_face": 0, "qc_fail": 0}
+    vdir = real_video_dir(ffpp_root, compression)
+    print(f"P1: đọc video real từ {vdir}")
+    videos = index_videos(vdir)
+    missing = sorted(v for v in subsets if v not in videos)
+    if missing:
+        print(f"CẢNH BÁO: {len(missing)}/{len(subsets)} video trong split không có ở {vdir}, ví dụ {missing[:5]}")
+    stats = {"frames": 0, "no_face": 0, "qc_fail": 0, "missing_video": len(missing)}
     index = []
     for vid, subset in sorted(subsets.items()):
-        for fidx, rgb in read_frames(vdir / f"{vid}.mp4", C.FRAMES_PER_VIDEO[subset]):
+        if vid not in videos:
+            continue
+        for fidx, rgb in read_frames(videos[vid], C.FRAMES_PER_VIDEO[subset]):
             fid = f"ff_{vid}_f{fidx:03d}"
             meta = {"dataset": "FF++", "compression": compression, "video": vid, "frame": fidx,
                     "identity": vid, "subset": subset}
