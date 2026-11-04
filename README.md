@@ -1,0 +1,64 @@
+# Preprocessing CompFFD (P1–P6)
+
+Code này hiện thực Mục 2 của `../compositional_generalization_proposal.md`. Chi tiết lấy từ bản đầy đủ `../compositional_generalization_proposal.before_rewrite_2026-10-28.md`, Mục 3.2–3.4.
+
+## Cấu trúc
+
+| File | Giai đoạn | Nội dung |
+|---|---|---|
+| `config.py` | — | Lưới 5 vùng × 6 loại + A0, các ngưỡng (o_r, L2, PSNR), phân phối σ_m, tham số P6 |
+| `splits.py` | — | Đọc `../compffd_splits/S-bal-*.json` và tra seen/unseen theo `pair`; đọc split video chuẩn của FF++ |
+| `p1_face.py` | P1 | Lấy frame, RetinaFace, căn 336, landmark 81, BiSeNet, gộp 5 vùng không chồng lấp, QC (diện tích, yaw), cache `face_db/*.npz` |
+| `artifacts.py` | P2 | Primitive A0–A6. Cường độ chuẩn hóa s ∈ [0,1] được ánh xạ sang tham số gốc |
+| `compsynth.py` | P2 | Recipe → ảnh fake + L0–L3 trong cùng một lời gọi. Mask mềm, vùng bảo vệ, o_r |
+| `companno.py` | P3 | L4 template, L6 hỏi–đáp, L5 (LLM paraphrase qua endpoint vLLM), verifier parse ngược, lọc leakage theo split |
+| `validate.py` | P4 | Schema, khớp ảnh–nhãn, PSNR trong mask, khớp giữa các tầng, identity rời nhau, quét text, trùng lặp, overlay cho người kiểm |
+| `storage.py` | P5 | Manifest (Parquet nếu có `pyarrow`, nếu không thì JSONL), mask PNG, ảnh PNG cho val/test, dataset card |
+| `loader.py` | P6 | Train online: real:fake 1:1, fake chia đều các ô seen, có điều kiện I1 (`rho_a0`). Val/test offline (`cells="seen"` cho val). Adapter cho RegionFactor và MLLM |
+| `synthetic_face.py` | — | Mặt vẽ bằng hình học, **MINH HỌA**, chỉ dùng để chạy thử khi chưa có FF++ |
+| `cli.py` | — | Các lệnh `p1`, `render`, `validate`, `demo` |
+| `tests/test_pipeline.py` | — | 12 test bất biến |
+
+## Chạy
+
+Chạy từ thư mục `CompFFD/`:
+
+```bash
+py -m unittest preprocessing.tests.test_pipeline -v     # 12 test, ~3 s
+py -m preprocessing.cli demo --out _demo_out            # MINH HỌA: P1(gộp vùng)→P6 trên 6 mặt tổng hợp
+
+# Khi đã có FF++ và checkpoint (cần GPU):
+py -m preprocessing.cli p1 --ffpp-root <FF++> --ffpp-splits <dir chứa train/val/test.json> --out data/face_db \
+   --dlib81 shape_predictor_81_face_landmarks.dat --bisenet-repo <face-parsing.PyTorch> --bisenet-ckpt 79999_iter.pth
+py -m preprocessing.cli render --face-db data/face_db --subset test --out data/compsynth_v1 --a6 [--llm-url http://localhost:8000/v1 --llm-model <tên>]
+py -m preprocessing.cli render --face-db data/face_db --subset val  --out data/compsynth_v1 --a6 --include-a0
+py -m preprocessing.cli render --face-db data/face_db --subset train_pool --per-frame 12 --a6 --out data/compsynth_v1
+py -m preprocessing.cli validate --root data/compsynth_v1
+```
+
+Phụ thuộc: `numpy`, `opencv-python-headless`, `scipy` (đã cài cho `py`). Không bắt buộc: `pyarrow`. Riêng P1 và A6 cần thêm `insightface`, `onnxruntime-gpu`, `dlib`, `torch`, `diffusers`.
+
+## Đã chạy thử và chưa chạy thử
+
+- **Đã chạy thử, trên mặt tổng hợp:** P1 phần gộp vùng và QC; P2 với A0–A5; P3 phần template, QA, verifier và lọc leakage; P4; P5; P6 lõi numpy. Bản demo sinh đủ lưới test: 2 frame × (1 real + 25 ô + 5 ô A0). Quét leakage sau lọc trên cả 9 split cho 0 lỗi.
+- **Chưa chạy thử:** các wrapper RetinaFace, dlib, BiSeNet; A6 (SD inpainting); client LLM; wrapper torch `as_torch`. Lý do: máy chưa có FF++, checkpoint và GPU.
+- **Tốc độ render** (CPU local, một luồng): A0 khoảng 12 ms, A1–A3 khoảng 10–19 ms, A5 khoảng 32 ms, A4 khoảng 50–75 ms mỗi ảnh.
+
+## Quyết định khi code, cần xác nhận
+
+Các mục dưới đây chưa có trong đề cương. Nếu giữ, cần ghi vào nhật ký thay đổi của đề cương.
+
+1. **Vùng bảo vệ** (`PROTECT_REGIONS`). Khi render ô (r, a), M được nhân với (1 − mask mềm của các vùng eyes/nose/mouth/boundary khác r). Lý do: chạy demo không có bước này thì mask skin sau dilate + blur phủ kín mắt, mũi, miệng và boundary (o_r ≈ 1). Khi đó mọi ô skin×A_k thành sửa toàn mặt, phá ý nghĩa của lưới. Quy tắc chỉ phụ thuộc vùng, không phụ thuộc loại, nên ràng buộc 1 vẫn giữ. Hệ quả cần đo ở pilot: ô skin có thêm seam cố định quanh mắt, mũi, miệng.
+2. **Chặn σ theo độ dày vùng:** σ thực dùng = min(σ_m, 0.5 × độ dày vùng). σ_m vẫn bốc từ U(1, 15) chung cho mọi loại. Lý do: boundary chỉ dày 6–12 px; với σ = 15 rồi chuẩn hóa theo max, mask loang ra gần cả mặt.
+3. **Bốc lại xác định ở val/test.** Mẫu không đạt P4 (o_r của vùng đích < 0.3, hoặc PSNR ≥ 45 dB) được render lại với tag `subset#k`, tối đa 5 lần. Số lần thử ghi vào `L3.attempt`. Lý do: loại hẳn mẫu sẽ làm thủng lưới ghép cặp theo frame. Cái giá: bước PSNR hơi thiên về mẫu mạnh hơn, nên cần báo cáo tỉ lệ bốc lại theo từng ô.
+4. **Few-shot paraphrase dạng khuyết** (`[ARTIFACT] on the [REGION]`). Đề cương ghi "few-shot chỉ lấy từ tổ hợp seen". Nhưng pool annotation dùng chung cho cả 9 split, và ô nào cũng unseen ở 3 split. Vì vậy không có ví dụ lexical nào an toàn cho mọi split.
+5. **Leakage xử lý ở lúc nạp.** Annotation sinh một lần, không phụ thuộc split. `train_text_for_split` bỏ ảnh của ô unseen và bỏ mọi câu hoặc QA nhắc tới ô unseen, ví dụ lựa chọn sai trong câu contrast. `validate` kiểm lại bước lọc này trên cả 9 split.
+6. **A0 trong P6.** Ở train thường, A0 nhận `y_art = −100`. Ở điều kiện I1, ảnh A0 nhận nhãn real với `y_art = 0` và cờ `is_a0 = 1`.
+7. **A3:** biến thể super-resolution mới có hook (`artifacts.SR_FN`, `SR_P = 0`); chưa gắn Real-ESRGAN.
+
+## Việc còn mở (cho pilot P0)
+
+- `STRENGTH_RANGE` đang là [0, 1] cho mọi loại (`STRENGTH_CALIBRATED = False`). Cần hiệu chỉnh để ResNet-50 tham chiếu đạt AUC 0.80–0.90 trên từng loại.
+- Ngưỡng QC (`QC_MIN_AREA`) và chỉ số lớp BiSeNet (`PARSING_CLASSES`) cần kiểm lại trên frame FF++ thật.
+- Trên mặt tổng hợp, ô eyes/nose/mouth/boundary hay làm skin rơi vào nhãn `ignore` (0.05 ≤ o_r < 0.3). Cần đo tỉ lệ này trên FF++ bằng EDA.
+- Chưa có probe shortcut (classifier thống kê toàn ảnh, probe chỉ nhìn dải biên) và classifier tách loại artifact. Đây là thí nghiệm pilot, không thuộc preprocessing.

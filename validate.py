@@ -1,0 +1,158 @@
+"""P4 — Kiểm tra. Mẫu không đạt thì LOẠI, không sửa tay.
+
+Gồm: schema, ảnh–nhãn, artifact có thật (PSNR trong mask), khớp giữa các tầng (L4/L5/L6 parse ngược),
+vệ sinh split (identity rời nhau, quét leakage text), trùng lặp, và xuất ảnh overlay cho kiểm tra người.
+"""
+from __future__ import annotations
+
+import json
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from . import config as C
+from .companno import manipulated, mentions_cell, qa_mentions_cell, verify
+from .storage import load_png
+
+L1_VALUES = {"pristine", "ignore", *C.ALL_TYPES}
+
+
+def psnr_in_mask(a: np.ndarray, b: np.ndarray, mask: np.ndarray) -> float:
+    if not mask.any():
+        return float("inf")
+    d = (a.astype(np.float64) - b.astype(np.float64))[mask]
+    mse = float((d ** 2).mean())
+    return float("inf") if mse == 0 else 10 * np.log10(255.0 ** 2 / mse)
+
+
+def check_row(row: dict, fake_img=None, real_img=None, mask_bin=None, size: int = C.IMG_SIZE) -> list[str]:
+    """Trả về danh sách lỗi (rỗng = đạt). Ảnh/mask truyền vào nếu có để kiểm tra PSNR."""
+    err = []
+    # schema
+    for k in ("id", "source", "L0", "L1", "L2", "L3", "split_tag"):
+        if k not in row or row[k] is None and k != "L3":
+            err.append(f"schema:missing_{k}")
+    if err:
+        return err
+    if set(row["L1"]) != set(C.REGIONS):
+        err.append("schema:L1_regions")
+    if not set(row["L1"].values()) <= L1_VALUES:
+        err.append("schema:L1_values")
+    fake = row["L0"] == "fake"
+    # ảnh–nhãn
+    if fake:
+        rec = row["recipe"]
+        if row["L1"].get(rec["region"]) != rec["artifact"]:
+            err.append("label:target_not_labeled")               # o_r của vùng đích < 0.3
+        if row["L3"]["o_r"][rec["region"]] < C.O_R_POS:
+            err.append("label:o_r_target")
+        if row["split_tag"]["pair"] != C.cell_name(rec["region"], rec["artifact"]):
+            err.append("label:pair_mismatch")
+        if not row["L2"]["mask"] or row["L2"]["bbox_all"] is None:
+            err.append("label:empty_mask")
+        for r, bb in row["L2"]["bbox"].items():
+            if bb is None or not (0 <= bb[0] < bb[2] <= size and 0 <= bb[1] < bb[3] <= size):
+                err.append(f"label:bbox_{r}")
+    else:
+        if row["recipe"] is not None or any(v != "pristine" for v in row["L1"].values()):
+            err.append("label:real_not_pristine")
+        if row["L2"]["mask"]:
+            err.append("label:real_has_mask")
+    # artifact có thật (không áp cho A0: theo thiết kế gần như không đổi nội dung)
+    if fake and fake_img is not None and real_img is not None and mask_bin is not None \
+            and row["recipe"]["artifact"] != C.CONTROL:
+        p = psnr_in_mask(fake_img, real_img, mask_bin)
+        if p >= C.PSNR_MAX_IN_MASK:
+            err.append(f"artifact:psnr={p:.1f}")
+    # giữa các tầng
+    if row.get("L4"):
+        ok, why = verify(row["L4"], row["L0"], row["L1"], row["L3"])
+        if not ok:
+            err.append(f"text:L4_{why}")
+    for t in row.get("L5") or []:
+        ok, why = verify(t, row["L0"], row["L1"], row["L3"])
+        if not ok:
+            err.append(f"text:L5_{why}")
+    man = {r for r, _ in manipulated(row["L1"])}
+    for q in row.get("L6") or []:
+        if q["type"] == "neg":
+            r = next((r for r in C.REGIONS if mentions_region(q["q"], r)), None)
+            if r is None or r in man or q["a"] != "No.":
+                err.append("text:L6_neg")
+        if q["type"] == "pos" and q["a"] != "Yes.":
+            err.append("text:L6_pos")
+    return err
+
+
+def mentions_region(text: str, region: str) -> bool:
+    from .companno import _norm, _terms
+    return region in _terms(_norm(text))[0]
+
+
+def check_split_hygiene(rows_by_subset: dict[str, list[dict]], splits) -> dict:
+    """Identity rời nhau giữa train/val/test; mọi text train của từng split không nhắc ô unseen."""
+    ids = {s: {r["source"]["identity"] for r in rows} for s, rows in rows_by_subset.items()}
+    subs = list(ids)
+    overlap = {f"{a}&{b}": sorted(ids[a] & ids[b])[:10] for i, a in enumerate(subs) for b in subs[i + 1:]
+               if ids[a] & ids[b]}
+    leaks = defaultdict(int)
+    from .companno import train_text_for_split
+    for sp in splits:
+        unseen = sp.unseen_cells()
+        for row in rows_by_subset.get("train_pool", []):
+            ann = {"L4": row.get("L4") or "", "L5": row.get("L5") or [], "L6": row.get("L6") or []}
+            kept = train_text_for_split(ann, row["split_tag"]["pair"], sp)
+            if kept is None:
+                continue
+            texts = ([kept["L4"]] if kept["L4"] else []) + kept["L5"]
+            if any(mentions_cell(t, r, a) for t in texts for r, a in unseen) or \
+                    any(qa_mentions_cell(q, r, a) for q in kept["L6"] for r, a in unseen):
+                leaks[sp.name] += 1          # phải luôn bằng 0: bộ lọc train_text_for_split bị lỗi
+    return {"identity_overlap": overlap, "text_leaks_after_filter": dict(leaks)}
+
+
+def check_duplicates(rows: list[dict], max_frames_per_video: int = 32) -> dict:
+    img = Counter(r.get("image_sha") for r in rows if r.get("image_sha"))
+    txt = Counter(r["L4"] for r in rows if r.get("L4") and r["L0"] == "fake")
+    frames = defaultdict(set)
+    for r in rows:
+        frames[r["source"]["video"]].add(r["source"]["frame"])
+    return {"dup_images": sum(c - 1 for c in img.values() if c > 1),
+            "dup_L4_max": max(txt.values(), default=0),
+            "videos_over_limit": sorted(v for v, f in frames.items() if len(f) > max_frames_per_video)}
+
+
+def human_check_overlays(rows: list[dict], root: Path, out_dir: Path, n: int = C.HUMAN_CHECK_N, seed: int = 0):
+    """Vẽ contour mask + nhãn lên BẢN SAO ảnh để người kiểm tra (chỉ mẫu có lưu pixel)."""
+    rows = [r for r in rows if r.get("image")]
+    rng = np.random.default_rng(seed)
+    pick = rng.choice(len(rows), size=min(n, len(rows)), replace=False) if rows else []
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for i in pick:
+        r = rows[int(i)]
+        img = cv2.cvtColor(load_png(root / r["image"]), cv2.COLOR_RGB2BGR).copy()
+        if r["L2"]["mask"]:
+            m = load_png(root / r["L2"]["mask"])
+            cs, _ = cv2.findContours((m > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            cv2.drawContours(img, cs, -1, (0, 255, 0), 1)
+        lab = " ".join(f"{k[:2]}:{v}" for k, v in r["L1"].items() if v != "pristine") or "real"
+        cv2.putText(img, lab, (4, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1, cv2.LINE_AA)
+        if r.get("L4"):
+            cv2.putText(img, r["L4"][:60], (4, img.shape[0] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.3,
+                        (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.imwrite(str(out_dir / f"{r['id']}.png"), img)
+    return len(pick)
+
+
+def summarize(errors: dict[str, list[str]]) -> dict:
+    n = len(errors)
+    bad = {k: v for k, v in errors.items() if v}
+    reasons = Counter(e.split("=")[0] for v in bad.values() for e in v)
+    return {"n": n, "rejected": len(bad), "reject_rate": round(len(bad) / max(n, 1), 4),
+            "reasons": dict(reasons.most_common())}
+
+
+def dump(report: dict, path: Path):
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
