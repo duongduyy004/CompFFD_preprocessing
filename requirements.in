@@ -1,5 +1,5 @@
-# Gói dùng trực tiếp (đã pin). Sửa file này rồi sinh lại lock bằng lệnh ghi ở đầu requirements.txt /
-# requirements-linux.txt. torch lấy từ index cu132 của PyTorch (CUDA 13.2, hỗ trợ RTX 5060 / Blackwell).
+# Direct dependencies (pinned). Edit this file, then regenerate the locks with the command at the top of
+# requirements.txt / requirements-linux.txt. torch comes from the PyTorch cu132 index (CUDA 13.2, RTX 5060 / Blackwell).
 --extra-index-url https://download.pytorch.org/whl/cu132
 numpy==2.5.4
 scipy==1.18.1

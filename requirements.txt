@@ -1,22 +1,23 @@
-# Lock đầy đủ cho WINDOWS (máy train), x86_64, Python 3.12, GPU NVIDIA (RTX 5060 / Blackwell sm_120).
-# torch 2.15.0+cu132 (CUDA 13.2, DLL đi kèm wheel); onnxruntime-gpu 1.31.1 build cho CUDA 13, lấy DLL CUDA/cuDNN
-# từ các gói nvidia-* bên dưới. Cần driver NVIDIA hỗ trợ CUDA 13.
-# Sinh ngày 2026-11-04 từ requirements.in bằng:
+# ASCII only: pip on Windows may decode this file with the locale codepage (cp1252).
+# Full lock for WINDOWS (train machine), x86_64, Python 3.12, NVIDIA GPU (RTX 5060 / Blackwell sm_120).
+# torch 2.15.0+cu132 (CUDA 13.2, DLLs bundled in the wheel); onnxruntime-gpu 1.31.1 built for CUDA 13, takes
+# CUDA/cuDNN DLLs from the nvidia-* packages below. Requires an NVIDIA driver that supports CUDA 13.
+# Generated 2026-11-04 from requirements.in with:
 #   uv pip compile requirements.in -o requirements.txt --python-platform x86_64-pc-windows-msvc --python-version 3.12 --index-strategy unsafe-best-match --emit-index-url --no-emit-package onnxruntime
 #
-# CÀI (PowerShell, một lượt):
-#   py install 3.12                      # Python install manager; hoặc cài 3.12 từ python.org
+# INSTALL (PowerShell, one shot):
+#   py install 3.12                      # Python install manager; or install 3.12 from python.org
 #   py -3.12 -m venv .venv
 #   .venv\Scripts\activate
 #   pip install --no-deps -r requirements.txt
 #   python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-#   python -c "import onnxruntime as o; o.preload_dlls(); print(o.get_available_providers())"   # có CUDAExecutionProvider
+#   python -c "import onnxruntime as o; o.preload_dlls(); print(o.get_available_providers())"   # must list CUDAExecutionProvider
 #
-# Vì sao Python 3.12 (không dùng 3.15 đang cài): onnxruntime-gpu 1.31.1 chưa có wheel cp315.
-# Vì sao --no-deps: insightface khai báo "onnxruntime" (bản CPU), cài kèm sẽ đè onnxruntime-gpu. File này đã bỏ
-# bản CPU và liệt kê đủ mọi gói khác.
-# dlib-bin: wheel dựng sẵn của dlib (import dlib như thường), không cần Visual Studio Build Tools / CMake.
-# Linux/WSL2: dùng requirements-linux.txt. Server LLM (vLLM) không chạy native Windows: xem requirements-llm.txt.
+# Why Python 3.12: wheels in this lock (onnxruntime-gpu, torch, dlib-bin, ...) are cp312.
+# Why --no-deps: insightface depends on "onnxruntime" (CPU build), which would overwrite onnxruntime-gpu. This file
+# omits the CPU build and lists every other package.
+# dlib-bin: prebuilt dlib wheel (still "import dlib"), no Visual Studio Build Tools / CMake needed.
+# Linux/WSL2: use requirements-linux.txt. The LLM server (vLLM) does not run natively on Windows: see requirements-llm.txt.
 
 --index-url https://pypi.org/simple
 --extra-index-url https://download.pytorch.org/whl/cu132

@@ -1,12 +1,12 @@
-# Lock đầy đủ cho LINUX / WSL2, x86_64, Python 3.12, GPU NVIDIA (CUDA 13.2). Cùng nguồn requirements.in với
-# bản Windows (requirements.txt). Sinh ngày 2026-11-04 bằng:
+# Full lock for LINUX / WSL2, x86_64, Python 3.12, NVIDIA GPU (CUDA 13.2). Same requirements.in source as the
+# Windows lock (requirements.txt). Generated 2026-11-04 with:
 #   uv pip compile requirements.in -o requirements-linux.txt --python-platform x86_64-manylinux_2_28 --python-version 3.12 --index-strategy unsafe-best-match --emit-index-url --no-emit-package onnxruntime
 #
-# CÀI:
+# INSTALL:
 #   python3.12 -m venv .venv && source .venv/bin/activate
 #   pip install --no-deps -r requirements-linux.txt
-#   python -c "import onnxruntime as o; o.preload_dlls(); print(o.get_available_providers())"   # có CUDAExecutionProvider
-# --no-deps: xem giải thích trong requirements.txt.
+#   python -c "import onnxruntime as o; o.preload_dlls(); print(o.get_available_providers())"   # must list CUDAExecutionProvider
+# --no-deps: see requirements.txt.
 
 --index-url https://pypi.org/simple
 --extra-index-url https://download.pytorch.org/whl/cu132
