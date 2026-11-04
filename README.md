@@ -45,10 +45,28 @@ py -m preprocessing.cli validate
 
 Phụ thuộc: `numpy`, `opencv-python-headless`, `scipy` (đã cài cho `py`). Không bắt buộc: `pyarrow`. Riêng P1 và A6 cần thêm `insightface`, `onnxruntime-gpu`, `dlib`, `torch`, `diffusers`.
 
+## LLM cho annotation (L5)
+
+Máy local: **RTX 5060 16 GB** (Blackwell, sm_120). Model 7–8B ở bf16 (khoảng 15 GB weights) không vừa kèm KV cache, nên phải dùng bản 4-bit hoặc model nhỏ hơn.
+
+| Lựa chọn | Model | VRAM xấp xỉ | Ghi chú |
+|---|---|---|---|
+| **Mặc định** | `Qwen/Qwen2.5-7B-Instruct-AWQ` | khoảng 5.5 GB | AWQ chính thức của Qwen, Apache-2.0 |
+| Khi MLLM được đánh giá thuộc họ Qwen | `hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4` | khoảng 6 GB | Model paraphrase phải khác họ với MLLM, để MLLM không có lợi thế quen văn phong khi đo γ_explain. Bản lượng tử do cộng đồng làm |
+| Không lượng tử | `microsoft/Phi-3.5-mini-instruct` (3.8B) | khoảng 8 GB | MIT. Nghe theo yêu cầu kém hơn, cần đo tỉ lệ giữ lại |
+| Chạy native Windows | `qwen2.5:7b` qua Ollama (Q4_K_M) | khoảng 5 GB | Endpoint `http://localhost:11434/v1`. Có thể không hỗ trợ `n=3` (chưa kiểm chứng); nếu đúng thì client phải gọi lặp |
+
+- Tránh `Qwen2.5-3B-Instruct`: theo hiểu biết hiện tại, bản này dùng Qwen Research License, không phải Apache-2.0 (chưa kiểm chứng lại).
+- vLLM chỉ chạy trong WSL2 hoặc Linux. GPU Blackwell cần CUDA 12.8+ và bản PyTorch/vLLM có hỗ trợ sm_120. Lệnh khởi động: `vllm serve Qwen/Qwen2.5-7B-Instruct-AWQ --max-model-len 2048 --gpu-memory-utilization 0.85`.
+- Ghi đúng tên bản lượng tử vào `[llm].model`, vì tên này được ghi vào dataset card và là một phần của cấu hình tái lập.
+- LLM, BiSeNet và SD inpainting (A6) chạy tuần tự, không chạy cùng lúc trên GPU.
+- Trước khi chạy toàn bộ, thử trên khoảng 1.000 câu L4 để đo tỉ lệ qua verifier. Lý do bị loại được ghi trong `L5_rejects`.
+- **Không dùng FFTG (arXiv 2502.20698) làm nguồn L5.** FFTG để MLLM nhìn ảnh rồi viết nội dung, ngược với nguyên tắc CompAnno: nội dung lấy từ recipe, LLM chỉ đọc text. Dùng FFTG cũng làm mất điểm mới N2. FFTG chỉ dùng làm ablation: chạy annotation kiểu FFTG trên một tập con CompSynth rồi chấm bằng `verify()`, để định lượng nhiễu của nhãn do MLLM viết.
+
 ## Đã chạy thử và chưa chạy thử
 
 - **Đã chạy thử, trên mặt tổng hợp:** P1 phần gộp vùng và QC; P2 với A0–A5; P3 phần template, QA, verifier và lọc leakage; P4; P5; P6 lõi numpy. Bản demo sinh đủ lưới test: 2 frame × (1 real + 25 ô + 5 ô A0). Quét leakage sau lọc trên cả 9 split cho 0 lỗi.
-- **Chưa chạy thử:** các wrapper RetinaFace, dlib, BiSeNet; A6 (SD inpainting); client LLM; wrapper torch `as_torch`. Lý do: máy chưa có FF++, checkpoint và GPU.
+- **Chưa chạy thử:** các wrapper RetinaFace, dlib, BiSeNet; A6 (SD inpainting); client LLM; wrapper torch `as_torch`. Lý do: máy chưa có FF++ và checkpoint; lúc chạy thử chưa dùng GPU (RTX 5060).
 - **Tốc độ render** (CPU local, một luồng): A0 khoảng 12 ms, A1–A3 khoảng 10–19 ms, A5 khoảng 32 ms, A4 khoảng 50–75 ms mỗi ảnh.
 
 ## Quyết định khi code, cần xác nhận
