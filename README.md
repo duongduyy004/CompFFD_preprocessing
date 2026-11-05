@@ -19,6 +19,7 @@ Code này hiện thực Mục 2 của `../compositional_generalization_proposal.
 | `paths.toml` | — | **Đường dẫn dataset, checkpoint, LLM, output**; mỗi khóa có comment đầy đủ |
 | `paths.py` | — | Đọc `paths.toml`, resolve đường dẫn tương đối |
 | `render_run.py` | P2–P5 | Render một subset bằng nhiều tiến trình CPU (A0–A5, real); A6 chạy ở tiến trình chính (GPU); kết quả không phụ thuộc số tiến trình |
+| `smoke_run.py` | P1–P5 | Chạy thử nhỏ trên FF++ thật (mặc định 10 ảnh: 4 train, 3 val, 3 test), bỏ L5; output riêng ở `output.root/smoke` |
 | `cli.py` | — | Các lệnh `paths`, `p1`, `render`, `validate`, `demo` |
 | `tests/test_pipeline.py` | — | 22 test bất biến |
 
@@ -37,6 +38,7 @@ python -m unittest tests.test_pipeline -v              # 22 test, ~4 s
 python cli.py demo                                      # MINH HỌA: P1(gộp vùng)→P6 trên 6 mặt tổng hợp → output.demo
 
 # Khi đã có FF++ và checkpoint (cần GPU):
+python smoke_run.py                                    # chạy thử P1→P5 không LLM trên 10 ảnh → output.root/smoke
 python cli.py p1                                       # → output.face_db
 python cli.py render --subset test --a6                # → output.compsynth
 python cli.py render --subset val  --a6 --include-a0

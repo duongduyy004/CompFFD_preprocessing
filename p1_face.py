@@ -302,12 +302,16 @@ def run_p1(ffpp_root: Path, ffpp_split_dir: Path, out_dir: Path, predictor_path:
       frames_per_video — số frame lấy mỗi video (ghi đè C.FRAMES_PER_VIDEO);
       max_per_subset   — {subset: n}: dừng subset khi đã có n frame ĐẠT QC; subset không có trong dict thì bỏ qua.
     """
+    import time
     from splits import ffpp_video_subsets
     subsets = ffpp_video_subsets(ffpp_split_dir)
+    t_init = time.time()
     gpu = int(device.split(":")[1]) if device.startswith("cuda:") else (0 if device.startswith("cuda") else -1)
     det = RetinaFaceDetector(ctx_id=gpu, root=insightface_root)
     lmk = Landmarker81(predictor_path)
     parser = BiSeNetParser(bisenet_repo, bisenet_ckpt, device)
+    t_init = time.time() - t_init
+    t_proc = time.time()
     vdir = real_video_dir(ffpp_root, compression)
     print(f"P1: đọc video real từ {vdir}")
     videos = index_videos(vdir)
@@ -343,6 +347,8 @@ def run_p1(ffpp_root: Path, ffpp_split_dir: Path, out_dir: Path, predictor_path:
             index.append({"frame_id": fid, **{k: meta[k] for k in ("video", "frame", "subset")},
                           "qc_pass": rec.meta["qc"]["pass"]})
     stats["qc_pass_per_subset"] = passed
+    stats["model_init_sec"] = round(t_init, 1)          # nạp RetinaFace + dlib + BiSeNet
+    stats["process_sec"] = round(time.time() - t_proc, 1)   # đọc video + xử lý frame (không gồm nạp model)
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     (out_dir / "index.json").write_text(json.dumps({"stats": stats, "frames": index}, indent=1), encoding="utf-8")
     return stats
