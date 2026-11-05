@@ -8,15 +8,20 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from config import ARTIFACTS, CELLS, CONTROL, cell_name, parse_cell
+from config import ARTIFACTS, CELLS, CONTROL, REGIONS, cell_name, parse_cell
 
 DEFAULT_SPLIT_DIR = Path(__file__).resolve().parent / "compffd_splits"     # nằm trong repo (xem SOURCE.md)
 
 
-def labeled_cells(L1: dict) -> set[str]:
-    """Mọi ô (vùng×loại A1–A6) mà nhãn L1 gán cho ảnh, gồm cả vùng bị mask tràn sang (không chỉ vùng đích).
-    A0 (đối chứng), pristine, ignore không tính."""
-    return {cell_name(r, a) for r, a in L1.items() if a in ARTIFACTS}
+def touched_cells(L1: dict, pair: str | None) -> set[str]:
+    """Mọi ô (vùng×loại A1–A6) mà artifact của ảnh chạm tới: vùng có nhãn A_k VÀ vùng 'ignore'
+    (0.05 ≤ o_r < 0.3 — có artifact, chỉ là ít; loại của nó là loại của recipe). Gồm cả vùng do mask tràn sang.
+    A0 (đối chứng), pristine không tính."""
+    art = parse_cell(pair)[1] if pair else None
+    out = {cell_name(r, a) for r, a in L1.items() if a in ARTIFACTS}
+    if art in ARTIFACTS:
+        out |= {cell_name(r, art) for r in REGIONS if L1.get(r) == "ignore"}
+    return out
 
 
 @dataclass(frozen=True)
@@ -37,11 +42,11 @@ class CompSplit:
             return "unseen"
         raise KeyError(f"ô {pair} không có trong split {self.name}")
 
-    def train_ok(self, L1: dict) -> bool:
-        """Được dùng để train (hoặc chọn hyperparameter trên val) ở split này: KHÔNG ô nào trong nhãn L1 là
-        unseen. Kiểm tra trên L1 chứ không chỉ trên `pair`, vì mask của ô seen có thể tràn sang vùng khác và gán
-        nhãn một ô unseen (ví dụ eyes×A2 tràn sang skin → skin×A2)."""
-        return not (labeled_cells(L1) & self.unseen)
+    def train_ok(self, L1: dict, pair: str | None) -> bool:
+        """Được dùng để train (hoặc chọn hyperparameter trên val) ở split này: artifact KHÔNG chạm ô unseen nào,
+        kể cả ở vùng 'ignore'. Kiểm tra trên L1 chứ không chỉ trên `pair`, vì mask của ô seen có thể tràn sang
+        vùng khác (ví dụ eyes×A2 tràn sang skin → skin×A2)."""
+        return not (touched_cells(L1, pair) & self.unseen)
 
     def seen_cells(self) -> list[tuple[str, str]]:
         return [c for c in CELLS if cell_name(*c) in self.seen]

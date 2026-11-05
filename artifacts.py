@@ -258,11 +258,16 @@ class SDInpainter:
     """Stable Diffusion inpainting qua diffusers. CHƯA CHẠY THỬ (cần GPU)."""
 
     def __init__(self, model_id: str = "stable-diffusion-v1-5/stable-diffusion-inpainting",
-                 device: str = "cuda", prompt: str = "a natural human face"):
+                 device: str = "cuda", prompt: str = "a natural human face", revision: str | None = None,
+                 fp16_variant: bool = True):
         import torch
         from diffusers import StableDiffusionInpaintPipeline
-        self.torch, self.device, self.prompt, self.model_id = torch, device, prompt, model_id
-        self.pipe = StableDiffusionInpaintPipeline.from_pretrained(model_id, torch_dtype=torch.float16).to(device)
+        self.torch, self.device, self.prompt, self.model_id, self.revision = torch, device, prompt, model_id, revision
+        kw = {"variant": "fp16"} if fp16_variant else {}    # chỉ tải trọng số fp16 (~2,1 GB), không tải bản fp32
+        # Tắt safety checker: bộ lọc NSFW có thể nhận nhầm ảnh mặt và trả ảnh đen, làm hỏng ô A6.
+        self.pipe = StableDiffusionInpaintPipeline.from_pretrained(
+            model_id, revision=revision, torch_dtype=torch.float16, safety_checker=None,
+            requires_safety_checker=False, **kw).to(device)
         self.pipe.set_progress_bar_config(disable=True)
 
     def __call__(self, img: np.ndarray, mask: np.ndarray, strength: float, seed: int) -> np.ndarray:
@@ -272,9 +277,7 @@ class SDInpainter:
         out = self.pipe(prompt=self.prompt, image=Image.fromarray(img).resize((512, 512)),
                         mask_image=Image.fromarray((mask * 255).astype(np.uint8)).resize((512, 512)),
                         strength=float(strength), generator=g, num_inference_steps=30).images[0]
-        out = np.asarray(out.resize((w, h), Image.BICUBIC), np.float32)
-        # Ngoài mask: giữ nguyên pixel gốc, không để dấu vết VAE decode + resize 336→512→336 lọt ra
-        return np.where(mask[..., None] > 0, out, img.astype(np.float32))
+        return np.asarray(out.resize((w, h), Image.BICUBIC), np.float32)   # a6_inpaint giữ pixel gốc ngoài mask
 
 
 INPAINTER: Callable[[np.ndarray, np.ndarray, float, int], np.ndarray] | None = None
@@ -290,9 +293,11 @@ def a6_inpaint(img, ctx, s, rng):
     sup = ctx.support if ctx.support is not None else ctx.region_mask
     m = cv2.dilate(sup.astype(np.uint8), np.ones((3, 3), np.uint8))
     out = INPAINTER(img, m, strength, seed)
-    out = np.where(m[..., None] > 0, out, img.astype(np.float32))     # cả với INPAINTER tùy biến
+    # Ngoài mask SD: giữ nguyên pixel gốc (SD decode + resize 336→512→336 đổi cả ảnh); áp cho mọi INPAINTER
+    out = np.where(m[..., None] > 0, out, img.astype(np.float32))
     return ArtifactOut(out, {"denoise": round(strength, 4), "sd_seed": seed, "prompt": "a natural human face",
-                             "model": getattr(INPAINTER, "model_id", "custom")})
+                             "model": getattr(INPAINTER, "model_id", "custom"),
+                             "revision": getattr(INPAINTER, "revision", None)})
 
 
 ARTIFACT_FNS = {"A0": a0_seam_only, "A1": a1_blend, "A2": a2_color, "A3": a3_resample,

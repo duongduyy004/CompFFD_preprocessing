@@ -44,7 +44,8 @@ def cmd_render(args):
     # L5 chạy song song với render: mẫu đạt P4 được đẩy vào pool, render tiếp tục với mẫu kế tiếp.
     l5pool = L5Pool(llm, args.llm_concurrency) if llm is not None else None
     if args.a6 and artifacts.INPAINTER is None:          # đã gắn sẵn (ví dụ trong test) thì dùng lại
-        artifacts.INPAINTER = artifacts.SDInpainter(model_id=args.sd_model, device=args.device)
+        artifacts.INPAINTER = artifacts.SDInpainter(model_id=args.sd_model, device=args.device,
+                                                    revision=args.sd_revision or None)
     fids = load_face_db(Path(args.face_db), FACE_SUBSET[args.subset])
     if args.limit:
         fids = fids[: args.limit]
@@ -89,9 +90,13 @@ def cmd_validate(args):
     dump(rep, root / "p4_global.json")
     print(json.dumps(rep, ensure_ascii=False, indent=1))
     ok = hygiene_ok(rep["hygiene"])
-    if "train_pool" not in by:
-        print("CẢNH BÁO: chưa có manifest train_pool → kiểm tra leakage nhãn/text train chưa chạy trên dữ liệu train")
-    print("SPLIT HYGIENE:", "OK" if ok else "LỖI")
+    if not ok:
+        print("SPLIT HYGIENE: LỖI")
+        raise SystemExit(1)
+    if "train_pool" not in by:      # không có dữ liệu train → chưa kiểm được leakage nhãn/text train: không báo OK
+        print("SPLIT HYGIENE: CHƯA ĐỦ (chưa có manifest train_pool; chỉ kiểm được identity và val)")
+        raise SystemExit(2)
+    print("SPLIT HYGIENE: OK")
     return rep
 
 
@@ -164,6 +169,7 @@ FROM_PATHS = {
                "llm_concurrency": ("llm", "concurrency", "value"),
                "llm_revision": ("llm", "revision", "value"),
                "sd_model": ("models", "sd_inpaint_model", "value"),
+               "sd_revision": ("models", "sd_inpaint_revision", "value"),
                "base_seed": ("run", "base_seed", "value"),
                "device": ("run", "device", "value"),
                "workers": ("run", "render_workers", "value")},
@@ -229,6 +235,7 @@ def main(argv=None):
     p.add_argument("--out", help="thư mục dataset CompSynth")
     p.add_argument("--a6", action="store_true", help="render cả ô A6 (cần GPU + diffusers)")
     p.add_argument("--sd-model", help="model SD inpainting cho A6")
+    p.add_argument("--sd-revision", help="commit Hugging Face của model SD (mặc định [models].sd_inpaint_revision)")
     p.add_argument("--include-a0", action="store_true", help="thêm cột A0 cho val (test luôn có)")
     p.add_argument("--per-frame", type=int, default=12, help="train_pool: số recipe mỗi frame")
     p.add_argument("--pool-real", action="store_true", help="train_pool: thêm mẫu real cho mỗi frame")

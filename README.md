@@ -20,7 +20,7 @@ Code này hiện thực Mục 2 của `../compositional_generalization_proposal.
 | `paths.py` | — | Đọc `paths.toml`, resolve đường dẫn tương đối |
 | `render_run.py` | P2–P5 | Render một subset bằng nhiều tiến trình CPU (A0–A5, real); A6 chạy ở tiến trình chính (GPU); kết quả không phụ thuộc số tiến trình |
 | `cli.py` | — | Các lệnh `paths`, `p1`, `render`, `validate`, `demo` |
-| `tests/test_pipeline.py` | — | 18 test bất biến |
+| `tests/test_pipeline.py` | — | 22 test bất biến |
 
 ## Chạy
 
@@ -33,7 +33,7 @@ python cli.py paths      # in đường dẫn đã resolve, đánh dấu [có] /
 **Bước 2: chạy.** Mọi lệnh chạy từ thư mục gốc repo (`./`). Cờ dòng lệnh ghi đè giá trị trong file; `--paths <file>` dùng file cấu hình khác.
 
 ```bash
-python -m unittest tests.test_pipeline -v              # 18 test, ~3 s
+python -m unittest tests.test_pipeline -v              # 22 test, ~4 s
 python cli.py demo                                      # MINH HỌA: P1(gộp vùng)→P6 trên 6 mặt tổng hợp → output.demo
 
 # Khi đã có FF++ và checkpoint (cần GPU):
@@ -52,20 +52,22 @@ py -3.12 -m venv .venv
 .venv\Scripts\activate
 pip install --no-deps -r requirements.txt
 python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-python -c "import onnxruntime as o; o.preload_dlls(); print(o.get_available_providers())"   # phải có CUDAExecutionProvider
+python -c "import torch, onnxruntime as o; o.preload_dlls(); print(o.get_available_providers())"   # nên có CUDAExecutionProvider
 ```
 
 | File | Dùng cho |
 |---|---|
 | `requirements.in` | Các gói dùng trực tiếp, đã pin version. Sửa file này khi muốn đổi version |
-| `requirements.txt` | Lock **Windows**: 66 gói, torch `2.15.0+cu132` (CUDA 13.2, hỗ trợ RTX 5060) |
-| `requirements-linux.txt` | Lock Linux/WSL2: 78 gói, cùng nguồn `requirements.in` |
+| `requirements.txt` | Lock **Windows**: 60 gói, tải ~2,5 GB. torch `2.14.1+cu132` + torchvision `0.29.1+cu132` (CUDA 13.2, hỗ trợ RTX 5060). Không có gói `nvidia-*` |
+| `requirements-linux.txt` | Lock Linux/WSL2: 78 gói, cùng nguồn `requirements.in` (trên Linux torch tự kéo các gói `nvidia-*`) |
 | `requirements-llm.in` / `requirements-llm.txt` | vLLM để sinh L5. **Chỉ chạy trong WSL2, venv riêng** |
 
 - Hai lock được sinh bằng `uv pip compile`; lệnh sinh ghi ở đầu mỗi file. Cả hai đã dry-run cài thành công trên đúng platform; chưa cài thật.
-- **Phải dùng `--no-deps`.** `insightface` khai báo phụ thuộc `onnxruntime` bản CPU; nếu để pip tự cài, bản CPU sẽ đè lên `onnxruntime-gpu`. Hai lock đã bỏ bản CPU và liệt kê đủ các gói còn lại. P1 kiểm tra điều này khi khởi động và báo lỗi nếu thiếu `CUDAExecutionProvider`.
+- **Phải dùng `--no-deps`.** `insightface` khai báo phụ thuộc `onnxruntime` bản CPU; nếu để pip tự cài, bản CPU sẽ đè lên `onnxruntime-gpu`. Hai lock đã bỏ bản CPU và liệt kê đủ các gói còn lại.
 - **dlib:** dùng `dlib-bin`, là wheel dựng sẵn, vẫn `import dlib` như bình thường. Không cần Visual Studio Build Tools hay CMake.
-- **CUDA cho onnxruntime:** lấy từ các gói `nvidia-*` trong lock. P1 gọi `onnxruntime.preload_dlls()` trước khi nạp RetinaFace. Driver NVIDIA phải hỗ trợ CUDA 13.
+- **CUDA cho onnxruntime (Windows):** dùng lại DLL CUDA/cuDNN đi kèm wheel torch, không tải thêm 7 gói `nvidia-*` (~1,17 GB). Điều kiện: torch và onnxruntime-gpu cùng CUDA 13, và `import torch` trước `onnxruntime` (cơ chế có sẵn, ghi trong docstring `onnxruntime.preload_dlls`); P1 tự làm việc này. Nếu onnxruntime vẫn không dùng được CUDA, RetinaFace chạy trên CPU (kết quả như nhau, chậm hơn; tốc độ chưa đo), P1 in cảnh báo và ghi `detector_provider` vào `face_db/index.json`. Chưa chạy thử trên máy train. Driver NVIDIA phải hỗ trợ CUDA 13.
+- **torchvision:** `model.py` của BiSeNet import torchvision, nên lock có `torchvision 0.29.1+cu132`. Bản này phát hành cùng torch 2.14.1, nên torch được hạ từ 2.15.0 xuống 2.14.1.
+- **SD inpainting (A6):** chỉ tải trọng số fp16 (`variant="fp16"`), pin `[models].sd_inpaint_revision`, tắt safety checker (có thể trả ảnh đen cho ảnh mặt). Unet + text encoder + VAE bản fp16 khoảng 2,1 GB; nếu diffusers vẫn tải safety checker dù đã tắt thì thêm 0,6 GB (chưa kiểm chứng).
 - **Train trên Windows với `DataLoader(num_workers > 0)`:** đặt vòng train trong `if __name__ == "__main__":`, và gọi `ds.set_epoch(e)` trước khi tạo iterator ở mỗi epoch (`as_torch` trả về `TorchWrap`, pickle được).
 - **LLM cho L5:** dùng vLLM trong WSL2 trên chính máy train. Xem mục "LLM cho annotation (L5)" bên dưới.
 - Chỉ chạy unit test hoặc `demo` (không cần GPU) thì chỉ cần `numpy`, `scipy`, `opencv-python`, và `pyarrow` (tùy chọn).
@@ -119,12 +121,12 @@ Sau đó chạy `render` trên Windows như bình thường. `paths.toml` đã �
 
 Các mục dưới đây chưa có trong đề cương. Nếu giữ, cần ghi vào nhật ký thay đổi của đề cương.
 
-1. **Vùng bảo vệ** (`PROTECT_REGIONS`). Khi render ô (r, a), M được nhân với (1 − mask mềm của các vùng eyes/nose/mouth/boundary khác r). Lý do: chạy demo không có bước này thì mask skin sau dilate + blur phủ kín mắt, mũi, miệng và boundary (o_r ≈ 1). Khi đó mọi ô skin×A_k thành sửa toàn mặt, phá ý nghĩa của lưới. Quy tắc chỉ phụ thuộc vùng, không phụ thuộc loại, nên ràng buộc 1 vẫn giữ. Hệ quả cần đo ở pilot: ô skin có thêm seam cố định quanh mắt, mũi, miệng.
+1. **Vùng bảo vệ** (`PROTECT_REGIONS`, từ v1.1 gồm cả skin). Khi render ô (r, a), M được nhân với (1 − mask mềm của mọi vùng khác r). v1.0 không bảo vệ skin; review đo trên mặt tổng hợp (MINH HỌA) thấy mask của eyes/nose/mouth/boundary tràn sang skin ở 53–70% mẫu, tức A_k hiện trên skin, có thể là ô unseen. Hệ quả của v1.1 cần đo ở pilot: ô ngoài skin có seam theo biên vùng. Lý do: chạy demo không có bước này thì mask skin sau dilate + blur phủ kín mắt, mũi, miệng và boundary (o_r ≈ 1). Khi đó mọi ô skin×A_k thành sửa toàn mặt, phá ý nghĩa của lưới. Quy tắc chỉ phụ thuộc vùng, không phụ thuộc loại, nên ràng buộc 1 vẫn giữ. Hệ quả cần đo ở pilot: ô skin có thêm seam cố định quanh mắt, mũi, miệng.
 2. **Chặn σ theo độ dày vùng:** σ thực dùng = min(σ_m, 0.5 × độ dày vùng). σ_m vẫn bốc từ U(1, 15) chung cho mọi loại. Lý do: boundary chỉ dày 6–12 px; với σ = 15 rồi chuẩn hóa theo max, mask loang ra gần cả mặt.
 3. **Bốc lại xác định ở val/test.** Mẫu không đạt P4 (o_r của vùng đích < 0.3, hoặc PSNR ≥ 45 dB) được render lại với tag `subset#k`, tối đa 5 lần. Số lần thử ghi vào `L3.attempt`. Lý do: loại hẳn mẫu sẽ làm thủng lưới ghép cặp theo frame. Cái giá: bước PSNR hơi thiên về mẫu mạnh hơn, nên cần báo cáo tỉ lệ bốc lại theo từng ô.
 4. **Few-shot paraphrase dạng khuyết** (`[ARTIFACT] on the [REGION]`). Đề cương ghi "few-shot chỉ lấy từ tổ hợp seen". Nhưng pool annotation dùng chung cho cả 9 split, và ô nào cũng unseen ở 3 split. Vì vậy không có ví dụ lexical nào an toàn cho mọi split.
 5. **Leakage xử lý ở lúc nạp.** Annotation sinh một lần, không phụ thuộc split. `train_text_for_split` bỏ ảnh của ô unseen và bỏ mọi câu hoặc QA nhắc tới ô unseen, ví dụ lựa chọn sai trong câu contrast. `validate` kiểm lại bước lọc này trên cả 9 split.
-8. **Lọc leakage trên nhãn, không chỉ trên ô đích** (sửa sau review 04/11/2026). Mask của ô seen có thể tràn sang vùng khác (skin không được bảo vệ) và gán nhãn một ô unseen, ví dụ eyes×A2 tràn sang skin thành skin×A2. Mẫu như vậy bị bỏ ở train online (bốc lại), ở pool A6, ở text MLLM và ở `CompFFDEval(cells="seen")`. `validate` đếm số mẫu bị bỏ theo split (`label_spill_dropped`) và kiểm bằng cách tra thẳng L1 (`label_leaks_after_filter` phải bằng 0). Hệ quả cần đo ở pilot: ô hay tràn (ví dụ ô eyes, mouth sang skin) bị bỏ nhiều hơn ở những split mà ô skin cùng loại là unseen, nên phân bố σ_m của ô đó trong train nghiêng về σ nhỏ.
+8. **Lọc leakage trên mọi vùng artifact chạm tới, không chỉ trên ô đích** (sửa sau review 04/11/2026). Mẫu bị bỏ nếu một vùng có nhãn A_k **hoặc `ignore`** (0.05 ≤ o_r < 0.3, loại = loại của recipe) thuộc ô unseen (`CompSplit.train_ok(L1, pair)`). Áp ở train online, pool A6, text MLLM và `CompFFDEval(cells="seen")`. Với mục 1 (bảo vệ cả skin), trường hợp này hầu như không còn xảy ra; bộ lọc giữ làm lưới an toàn. Train online chọn ô **một lần** rồi chỉ bốc lại frame + recipe của ô đó, nên fake vẫn chia đều các ô seen. `validate` tính lại các ô bị chạm từ số đo o_r trong L3 (đường khác với L1 mà bộ lọc đọc), kiểm text L4/L5 bằng verifier và QA L6 bằng regex từ điển đồng nghĩa; lỗi thì exit 1, chưa có `train_pool` thì exit 2.
 9. **A6 inpaint đúng vùng M > 0** (sửa sau review). Trước đây SD chỉ inpaint vùng đích nới 4 px, trong khi M rộng hơn tới khoảng 3σ_m; dải giữa hai mask mang dấu vết VAE và resize 336→512→336 (giống A3). Nay M được dựng trước artifact, mask SD = vùng M > `SUPPORT_EPS` (nới 1 px), và ngoài mask SD giữ nguyên pixel gốc.
 10. **A1: alpha nằm trong I'** (sửa sau review). Trước đây ảnh được ghép bằng M·alpha còn nhãn tính trên M. Nay I' = alpha·nguồn + (1 − alpha)·I, ghép bằng M như mọi loại; ảnh fake không đổi (cùng công thức), nhưng `Sample.M` giờ trùng với mask tính nhãn.
 11. **A5 không dùng warp lật tam giác** (sửa sau review). Nếu sau 5 lần giảm d vẫn lật thì báo `ArtifactFailed`; render (val/test) và train online bốc lại recipe. `disp_px` ghi đúng d đã dùng.

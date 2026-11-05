@@ -465,7 +465,7 @@ def train_text_for_split(ann: dict, pair: str | None, split, L1: dict) -> dict |
     Trả về None nếu ảnh không dùng được."""
     if pair is not None and split.status(pair) != "seen":
         return None
-    if not split.train_ok(L1):
+    if not split.train_ok(L1, pair):
         return None
     unseen = split.unseen_cells()
     leak = lambda t: any(mentions_cell(t, r, a) for r, a in unseen)

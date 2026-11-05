@@ -8,7 +8,7 @@ Các khoảng cường độ trong STRENGTH_RANGE là GIÁ TRỊ KHỞI ĐIỂM,
 """
 from __future__ import annotations
 
-COMPSYNTH_VERSION = "1.0-dev"
+COMPSYNTH_VERSION = "1.1-dev"     # 1.1: bảo vệ cả skin, mask SD của A6 = vùng M > 0, A5 không warp lật, A1 alpha trong I'
 
 # ---------------------------------------------------------------- lưới tổ hợp
 REGIONS = ["eyes", "nose", "mouth", "skin", "boundary"]          # thứ tự cố định: chỉ số 1..5 trong region_map
@@ -77,8 +77,10 @@ SIGMA_M = (1.0, 15.0)             # σ_m ~ U(1, 15), CÙNG phân phối cho mọ
 SIGMA_MAX_PER_THICKNESS = 0.5     # σ thực dùng = min(σ_m, 0.5 × độ dày vùng); chỉ phụ thuộc vùng
 # Vùng được bảo vệ khi render ô (r, a): M ← M ⊙ (1 − blur(∪ vùng bảo vệ ≠ r)). Không có bước này thì mask
 # skin sau dilate + blur phủ kín mắt/mũi/miệng/boundary và ô skin×A_k thành sửa toàn mặt (thấy ở demo).
-# skin không được bảo vệ: vùng lớn, phần tràn sang nhỏ và đã đo bằng o_r. Chỉ phụ thuộc vùng, không theo loại.
-PROTECT_REGIONS = ["eyes", "nose", "mouth", "boundary"]
+# skin CŨNG được bảo vệ (từ v1.1): trước đó mask của eyes/nose/mouth/boundary tràn sang skin ở 53–70% mẫu
+# (đo trên mặt tổng hợp, MINH HỌA) → artifact cùng loại hiện trên skin, có thể là ô unseen của split.
+# Mọi vùng ≠ r đều được bảo vệ, nên M chỉ ra ngoài vùng đích ở phần nền (ngoài 5 vùng). Chỉ phụ thuộc vùng.
+PROTECT_REGIONS = ["eyes", "nose", "mouth", "skin", "boundary"]
 PROTECT_SIGMA = 1.0
 # Ngưỡng "M > 0" khi lấy vùng hỗ trợ của mask (A6 inpaint đúng vùng này). M ≤ 0.5/255 → mọi pixel đổi < 0.5
 # mức xám, làm tròn về giá trị gốc, nên phần ngoài vùng này giữ nguyên ảnh real.

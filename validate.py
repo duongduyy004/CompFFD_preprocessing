@@ -6,6 +6,7 @@ vệ sinh split (identity rời nhau, quét leakage text), trùng lặp, và xu�
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -13,7 +14,7 @@ import cv2
 import numpy as np
 
 import config as C
-from companno import manipulated, mentions_cell, qa_mentions_cell, verify
+from companno import ARTIFACT_SYN, REGION_SYN, manipulated, mentions_cell, qa_mentions_cell, verify
 from storage import load_png
 
 L1_VALUES = {"pristine", "ignore", *C.ALL_TYPES}
@@ -91,14 +92,39 @@ def mentions_region(text: str, region: str) -> bool:
     return region in _terms(_norm(text))[0]
 
 
+def _syn_re(phrases) -> re.Pattern:
+    return re.compile(r"\b(" + "|".join(re.escape(x) for x in sorted(phrases, key=len, reverse=True)) + r")\b")
+
+
+# Quét QA bằng regex dựng thẳng từ từ điển đồng nghĩa (không qua _norm/_terms của companno), để kiểm
+# qa_mentions_cell bằng một cài đặt khác. Tiêu chí giống bộ lọc: QA nhắc cả vùng lẫn loại của một ô unseen.
+_REGION_RE = {r: _syn_re(v) for r, v in REGION_SYN.items()}
+_ART_RE = {a: _syn_re(v) for a, v in ARTIFACT_SYN.items()}
+
+
+def _qa_hits_cell(qa: dict, region: str, artifact: str) -> bool:
+    t = f"{qa['q']} {qa['a']}".lower()
+    return bool(_REGION_RE[region].search(t)) and bool(_ART_RE[artifact].search(t))
+
+
+def _touched_from_or(row: dict, thr: float = C.O_R_NEG) -> set[tuple[str, str]]:
+    """Ô mà artifact chạm tới, tính từ số đo o_r trong L3 (không đọc nhãn L1 như CompSplit.train_ok)."""
+    art = (row.get("recipe") or {}).get("artifact")
+    if art not in C.ARTIFACTS:
+        return set()
+    return {(r, art) for r, o in (row.get("L3") or {}).get("o_r", {}).items() if o >= thr}
+
+
 def check_split_hygiene(rows_by_subset: dict[str, list[dict]], splits) -> dict:
     """Identity rời nhau giữa train/val/test; với từng split, dữ liệu được phép dùng để train/chọn
-    hyperparameter (train_pool, val phần seen) không chứa ô unseen — ở NHÃN lẫn ở TEXT.
+    hyperparameter (train_pool, val phần seen) không chạm ô unseen — ở NHÃN lẫn ở TEXT.
 
-    Mỗi kiểm tra đi đường khác với bộ lọc mà nó kiểm:
-      - nhãn: tra thẳng L1 từng vùng với danh sách ô unseen (bộ lọc dùng CompSplit.train_ok);
-      - text: parse ngược bằng verifier (parse_text: các cặp vùng–loại được khẳng định), ngoài ra chạy lại
-        mentions_cell/qa_mentions_cell như bộ lọc (bắt lỗi ở phần ghép lọc, không bắt lỗi của chính hàm).
+    Mỗi kiểm tra đi đường khác với bộ lọc nó kiểm:
+      - nhãn: bộ lọc (CompSplit.train_ok) đọc L1 gồm cả vùng 'ignore'; ở đây tính lại từ số đo o_r trong L3
+        (o_r ≥ O_R_NEG) với loại của recipe;
+      - text L4/L5: parse ngược bằng verifier (parse_text); bộ lọc dùng mentions_cell;
+      - QA L6: regex dựng thẳng từ từ điển đồng nghĩa; bộ lọc dùng qa_mentions_cell.
+    Thêm *_after_filter chạy lại đúng hàm của bộ lọc (bắt lỗi ở phần ghép lọc, không bắt lỗi của chính hàm).
     """
     from companno import parse_text, train_text_for_split
     ids = {s: {r["source"]["identity"] for r in rows} for s, rows in rows_by_subset.items()}
@@ -106,47 +132,55 @@ def check_split_hygiene(rows_by_subset: dict[str, list[dict]], splits) -> dict:
     overlap = {f"{a}&{b}": sorted(ids[a] & ids[b])[:10] for i, a in enumerate(subs) for b in subs[i + 1:]
                if ids[a] & ids[b]}
     checked = {s: len(rows_by_subset.get(s, [])) for s in ("train_pool", "val")}
-    label_leaks, label_spill, text_leaks, parse_leaks = (defaultdict(int) for _ in range(4))
+    label_leaks, label_spill, text_leaks, parse_leaks, qa_leaks = (defaultdict(int) for _ in range(5))
     examples = []
+
+    def ex(**kw):
+        if len(examples) < 10:
+            examples.append(kw)
+
     for sp in splits:
         unseen = sp.unseen_cells()
-        unseen_names = {f"{r}{C.CELL_SEP}{a}" for r, a in unseen}
+        unseen_set = set(unseen)
         for sub in ("train_pool", "val"):
             for row in rows_by_subset.get(sub, []):
                 pair = row["split_tag"]["pair"]
                 if pair is not None and sp.status(pair) != "seen":
                     continue                      # ô đích unseen/A0: không dùng để train/chọn ở split này
-                hit = [f"{r}{C.CELL_SEP}{v}" for r, v in row["L1"].items()
-                       if f"{r}{C.CELL_SEP}{v}" in unseen_names]
+                admitted = sp.train_ok(row["L1"], pair)
+                hit = sorted(_touched_from_or(row) & unseen_set)
                 if hit:
-                    label_spill[f"{sp.name}/{sub}"] += 1        # mask tràn sang ô unseen: phải bị bộ lọc bỏ
-                    if sp.train_ok(row["L1"]):
+                    label_spill[f"{sp.name}/{sub}"] += 1        # artifact chạm ô unseen: bộ lọc phải bỏ
+                    if admitted:
                         label_leaks[f"{sp.name}/{sub}"] += 1    # phải luôn = 0
-                        if len(examples) < 10:
-                            examples.append({"split": sp.name, "id": row["id"], "unseen_labels": hit})
-                if sub != "train_pool":
+                        ex(split=sp.name, id=row["id"], unseen_touched=hit)
+                if sub != "train_pool" or not admitted:
                     continue
                 ann = {"L4": row.get("L4") or "", "L5": row.get("L5") or [], "L6": row.get("L6") or []}
                 kept = train_text_for_split(ann, pair, sp, row["L1"])
                 if kept is None:
                     continue
                 texts = ([kept["L4"]] if kept["L4"] else []) + kept["L5"]
-                if any(mentions_cell(t, r, a) for t in texts for r, a in unseen) or                         any(qa_mentions_cell(q, r, a) for q in kept["L6"] for r, a in unseen):
+                if (any(mentions_cell(t, r, a) for t in texts for r, a in unseen)
+                        or any(qa_mentions_cell(q, r, a) for q in kept["L6"] for r, a in unseen)):
                     text_leaks[sp.name] += 1
-                bad = [p for t in texts for p in parse_text(t).pairs if p in set(unseen)]
+                bad = sorted({p for t in texts for p in parse_text(t).pairs} & unseen_set)
                 if bad:
                     parse_leaks[sp.name] += 1
-                    if len(examples) < 10:
-                        examples.append({"split": sp.name, "id": row["id"], "unseen_in_text": sorted(set(bad))})
+                    ex(split=sp.name, id=row["id"], unseen_in_text=bad)
+                bad_qa = sorted({(r, a) for q in kept["L6"] for r, a in unseen if _qa_hits_cell(q, r, a)})
+                if bad_qa:
+                    qa_leaks[sp.name] += 1
+                    ex(split=sp.name, id=row["id"], unseen_in_qa=bad_qa)
     return {"n_splits": len(splits), "checked_rows": checked, "identity_overlap": overlap,
             "label_leaks_after_filter": dict(label_leaks), "label_spill_dropped": dict(label_spill),
             "text_leaks_after_filter": dict(text_leaks), "text_parse_leaks": dict(parse_leaks),
-            "examples": examples}
+            "qa_regex_leaks": dict(qa_leaks), "examples": examples}
 
 
 def hygiene_ok(h: dict) -> bool:
-    return h["n_splits"] > 0 and not (h["identity_overlap"] or h["label_leaks_after_filter"]
-                                      or h["text_leaks_after_filter"] or h["text_parse_leaks"])
+    return not (h["identity_overlap"] or h["label_leaks_after_filter"] or h["text_leaks_after_filter"]
+                or h["text_parse_leaks"] or h["qa_regex_leaks"])
 
 
 def check_duplicates(rows: list[dict], max_frames_per_video: int = 32) -> dict:

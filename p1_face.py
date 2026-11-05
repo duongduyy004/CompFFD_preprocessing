@@ -165,16 +165,27 @@ class RetinaFaceDetector:
     """RetinaFace qua insightface (det_10g trong gói buffalo_l). Trả về mặt có điểm cao nhất."""
 
     def __init__(self, ctx_id: int = 0, det_size: int = 640, root: Path | None = None):
+        # Lock Windows không có các gói nvidia-*: onnxruntime-gpu dùng lại DLL CUDA/cuDNN đi kèm torch.
+        # Phải import torch TRƯỚC onnxruntime (xem docstring onnxruntime.preload_dlls).
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            pass
         import onnxruntime
-        if hasattr(onnxruntime, "preload_dlls"):            # nạp DLL CUDA/cuDNN từ các gói nvidia-* (cần trên Windows)
-            onnxruntime.preload_dlls()
-        if ctx_id >= 0 and "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
-            raise RuntimeError("onnxruntime không có CUDAExecutionProvider: kiểm tra đã cài onnxruntime-gpu "
-                               "(không phải onnxruntime CPU) bằng `pip install --no-deps -r requirements.txt`")
+        if ctx_id >= 0 and hasattr(onnxruntime, "preload_dlls"):
+            onnxruntime.preload_dlls()      # đã import torch → bỏ qua; không thì tìm ở nvidia-* / PATH
+        want_gpu = ctx_id >= 0 and "CUDAExecutionProvider" in onnxruntime.get_available_providers()
+        providers = (["CUDAExecutionProvider"] if want_gpu else []) + ["CPUExecutionProvider"]
         from insightface.app import FaceAnalysis
         kw = {"root": str(root)} if root else {}           # None → mặc định ~/.insightface
-        self.app = FaceAnalysis(name="buffalo_l", allowed_modules=["detection"], **kw)
-        self.app.prepare(ctx_id=ctx_id, det_size=(det_size, det_size))
+        self.app = FaceAnalysis(name="buffalo_l", allowed_modules=["detection"], providers=providers, **kw)
+        self.app.prepare(ctx_id=ctx_id if want_gpu else -1, det_size=(det_size, det_size))
+        # Provider thực dùng (CUDA nạp DLL lỗi thì onnxruntime tự lùi về CPU): ghi vào stats của P1
+        self.provider = self.app.models["detection"].session.get_providers()[0]
+        if ctx_id >= 0 and self.provider != "CUDAExecutionProvider":
+            print("CẢNH BÁO: RetinaFace chạy trên CPU (onnxruntime không dùng được CUDA). Kết quả như nhau, chỉ "
+                  "chậm hơn. Kiểm tra: python -c \"import torch, onnxruntime as o; o.preload_dlls(); "
+                  "print(o.get_available_providers())\"", flush=True)
 
     def __call__(self, rgb: np.ndarray):
         faces = self.app.get(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
@@ -283,8 +294,14 @@ def index_videos(vdir: Path) -> dict[str, Path]:
 
 def run_p1(ffpp_root: Path, ffpp_split_dir: Path, out_dir: Path, predictor_path: Path,
            bisenet_repo: Path, bisenet_ckpt: Path, compression: str = "c23", device: str = "cuda",
-           insightface_root: Path | None = None) -> dict:
-    """Chạy P1 trên toàn bộ video real FF++. Chỉ dùng video REAL; video fake của các phương pháp không dùng."""
+           insightface_root: Path | None = None, frames_per_video: int | None = None,
+           max_per_subset: dict[str, int] | None = None) -> dict:
+    """Chạy P1 trên video real FF++. Chỉ dùng video REAL; video fake của các phương pháp không dùng.
+
+    Mặc định chạy toàn bộ (C.FRAMES_PER_VIDEO frame mỗi video). Chạy thử nhỏ:
+      frames_per_video — số frame lấy mỗi video (ghi đè C.FRAMES_PER_VIDEO);
+      max_per_subset   — {subset: n}: dừng subset khi đã có n frame ĐẠT QC; subset không có trong dict thì bỏ qua.
+    """
     from splits import ffpp_video_subsets
     subsets = ffpp_video_subsets(ffpp_split_dir)
     gpu = int(device.split(":")[1]) if device.startswith("cuda:") else (0 if device.startswith("cuda") else -1)
@@ -297,12 +314,21 @@ def run_p1(ffpp_root: Path, ffpp_split_dir: Path, out_dir: Path, predictor_path:
     missing = sorted(v for v in subsets if v not in videos)
     if missing:
         print(f"CẢNH BÁO: {len(missing)}/{len(subsets)} video trong split không có ở {vdir}, ví dụ {missing[:5]}")
-    stats = {"frames": 0, "no_face": 0, "qc_fail": 0, "missing_video": len(missing)}
+    stats = {"frames": 0, "no_face": 0, "qc_fail": 0, "missing_video": len(missing),
+             "detector_provider": getattr(det, "provider", None)}
     index = []
+    passed = {s: 0 for s in ("train", "val", "test")}
+
+    def full(subset):
+        return max_per_subset is not None and passed[subset] >= max_per_subset.get(subset, 0)
     for vid, subset in sorted(subsets.items()):
-        if vid not in videos:
+        if vid not in videos or full(subset):
             continue
-        for fidx, rgb in read_frames(videos[vid], C.FRAMES_PER_VIDEO[subset]):
+        if max_per_subset is not None and all(full(s) for s in passed):
+            break
+        for fidx, rgb in read_frames(videos[vid], frames_per_video or C.FRAMES_PER_VIDEO[subset]):
+            if full(subset):
+                break
             fid = f"ff_{vid}_f{fidx:03d}"
             meta = {"dataset": "FF++", "compression": compression, "video": vid, "frame": fidx,
                     "identity": vid, "subset": subset}
@@ -313,8 +339,11 @@ def run_p1(ffpp_root: Path, ffpp_split_dir: Path, out_dir: Path, predictor_path:
                 continue
             rec.save(out_dir)          # lưu cả frame trượt QC để EDA; loader bỏ qua qc.pass = False
             stats["qc_fail"] += int(not rec.meta["qc"]["pass"])
+            passed[subset] += int(rec.meta["qc"]["pass"])
             index.append({"frame_id": fid, **{k: meta[k] for k in ("video", "frame", "subset")},
                           "qc_pass": rec.meta["qc"]["pass"]})
+    stats["qc_pass_per_subset"] = passed
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
     (out_dir / "index.json").write_text(json.dumps({"stats": stats, "frames": index}, indent=1), encoding="utf-8")
     return stats
 

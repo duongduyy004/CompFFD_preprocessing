@@ -105,8 +105,8 @@ class TestCompAnno(unittest.TestCase):
         self.assertIsNone(train_text_for_split(ann, C.cell_name(r, a), sp, L1))   # ảnh ô unseen: bỏ hẳn
         ur, ua = next(c for c in sp.unseen_cells() if c[0] != seen_r)
         spill = {**L1, ur: ua}                   # ô đích seen nhưng mask tràn → nhãn có ô unseen
-        self.assertTrue(sp.train_ok(L1))
-        self.assertFalse(sp.train_ok(spill))
+        self.assertTrue(sp.train_ok(L1, C.cell_name(seen_r, seen_a)))
+        self.assertFalse(sp.train_ok(spill, C.cell_name(seen_r, seen_a)))
         self.assertIsNone(train_text_for_split(ann, C.cell_name(seen_r, seen_a), sp, spill))
 
 
@@ -159,18 +159,89 @@ class TestReviewFixes(unittest.TestCase):
                     self.assertNotIn(C.cell_name(r, C.ARTIFACTS[y - 1]), self.sp.unseen, o["pair"])
         self.assertGreater(n_fake, 0)
 
+    def _seen_unseen_same_type(self):
+        """(ô seen, ô unseen) cùng loại, khác vùng — ca mask tràn gây leakage."""
+        return next(((sr, a), (ur, a)) for sr, a in self.sp.seen_cells() for ur, b in self.sp.unseen_cells()
+                    if a == b and ur != sr)
+
+    def _row(self, L1, o_r, seen_cell, L6=()):
+        return {"id": "x", "L0": "fake", "L1": L1, "split_tag": {"pair": C.cell_name(*seen_cell)},
+                "recipe": {"artifact": seen_cell[1]}, "L3": {"o_r": o_r},
+                "source": {"identity": "001"}, "L4": "", "L5": [], "L6": list(L6)}
+
+    def test_ignore_region_counts_as_touch(self):
+        (sr, a), (ur, _) = self._seen_unseen_same_type()
+        L1 = {q: "pristine" for q in C.REGIONS}
+        L1.update({sr: a, ur: "ignore"})               # 0.05 ≤ o_r < 0.3: có artifact trên ô unseen
+        self.assertFalse(self.sp.train_ok(L1, C.cell_name(sr, a)))
+        L1[ur] = "pristine"
+        self.assertTrue(self.sp.train_ok(L1, C.cell_name(sr, a)))
+
     def test_hygiene_counts_label_spill(self):
         from validate import check_split_hygiene, hygiene_ok
-        sr, sa = self.sp.seen_cells()[0]
-        ur, ua = next(c for c in self.sp.unseen_cells() if c[0] != sr)
+        (sr, a), (ur, _) = self._seen_unseen_same_type()
+        o_r = {q: 0.0 for q in C.REGIONS}
+        o_r.update({sr: 0.8, ur: 0.1})
         L1 = {q: "pristine" for q in C.REGIONS}
-        L1.update({sr: sa, ur: ua})
-        row = {"id": "x", "L0": "fake", "L1": L1, "split_tag": {"pair": C.cell_name(sr, sa)},
-               "source": {"identity": "001"}, "L4": "", "L5": [], "L6": []}
-        h = check_split_hygiene({"train_pool": [row]}, [self.sp])
+        L1.update({sr: a, ur: "ignore"})
+        h = check_split_hygiene({"train_pool": [self._row(L1, o_r, (sr, a))]}, [self.sp])
         self.assertEqual(h["label_spill_dropped"], {"S-bal-01/train_pool": 1})
         self.assertEqual(h["label_leaks_after_filter"], {})
         self.assertTrue(hygiene_ok(h))
+        # L1 lệch với o_r (bộ lọc đọc L1 nên cho qua) → kiểm tra theo o_r phải bắt được
+        L1[ur] = "pristine"
+        h = check_split_hygiene({"train_pool": [self._row(L1, o_r, (sr, a))]}, [self.sp])
+        self.assertEqual(h["label_leaks_after_filter"], {"S-bal-01/train_pool": 1})
+        self.assertFalse(hygiene_ok(h))
+
+    def test_hygiene_qa_regex_independent(self):
+        import validate
+        from validate import check_split_hygiene
+        (sr, a), (ur, ua) = self._seen_unseen_same_type()
+        L1 = {q: "pristine" for q in C.REGIONS}
+        L1[sr] = a
+        o_r = {q: (0.8 if q == sr else 0.0) for q in C.REGIONS}
+        from companno import ARTIFACT_SYN, REGION_SYN
+        qa = {"type": "contrast", "q": f"Is there {ARTIFACT_SYN[ua][1]} on the {REGION_SYN[ur][1]}?", "a": "no"}
+        prev = validate.qa_mentions_cell
+        validate.qa_mentions_cell = lambda q, r, x: False          # giả lập bộ lọc QA bị lỗi
+        import companno
+        prev_c = companno.qa_mentions_cell
+        companno.qa_mentions_cell = validate.qa_mentions_cell
+        try:
+            h = check_split_hygiene({"train_pool": [self._row(L1, o_r, (sr, a), [qa])]}, [self.sp])
+        finally:
+            validate.qa_mentions_cell, companno.qa_mentions_cell = prev, prev_c
+        self.assertEqual(h["qa_regex_leaks"], {"S-bal-01": 1})
+
+    def test_protect_keeps_mask_off_other_regions(self):
+        for r in ("eyes", "nose", "mouth", "boundary"):
+            for art in ("A1", "A2", "A3", "A4"):
+                s = render(self.face, fixed_recipe(self.face.frame_id, r, art, "test"))
+                for q in C.REGIONS:
+                    if q != r:
+                        self.assertLess(s.L3["o_r"][q], C.O_R_NEG, (r, art, q, s.L3["o_r"]))
+
+    def test_retry_keeps_cell(self):
+        import tempfile
+        from pathlib import Path
+        from loader import CompFFDTrain
+        with tempfile.TemporaryDirectory() as d:
+            synthetic_face(300, subset="train").save(Path(d))
+            fids = [p.stem for p in Path(d).glob("*.npz")]
+            tr = CompFFDTrain(Path(d), fids, self.sp, seed=3, epoch_len=30)
+            cells, orig = [], tr._draw
+
+            def spy(rng, cell):
+                cells.append(cell)
+                if len(cells) % 3:                     # 2/3 lần bốc bị coi là hỏng → phải bốc lại CÙNG ô
+                    raise __import__("artifacts").ArtifactFailed("giả lập")
+                return orig(rng, cell)
+            for i in range(len(tr)):
+                n0 = len(cells)
+                tr._draw = spy
+                tr[i]
+                self.assertEqual(len(set(cells[n0:])), 1, cells[n0:])
 
     def test_eval_cells_required_and_filtered(self):
         from loader import CompFFDEval

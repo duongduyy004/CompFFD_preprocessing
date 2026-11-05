@@ -79,8 +79,14 @@ bisenet_ckpt = ""
 insightface_root = ""
 
 # Model Stable Diffusion inpainting cho A6: id trên Hugging Face hoặc đường dẫn thư mục local.
-# Chỉ dùng khi render có cờ --a6 (cần GPU). Đổi model thì phải tăng COMPSYNTH_VERSION trong config.py.
+# Chỉ dùng khi render có cờ --a6 (cần GPU). Chỉ tải trọng số fp16 (variant "fp16", ~2,1 GB); safety checker tắt
+# (bộ lọc NSFW có thể trả ảnh đen cho ảnh mặt). Đổi model thì phải tăng COMPSYNTH_VERSION trong config.py.
+# License của model: creativeml-openrail-m.
 sd_inpaint_model = "stable-diffusion-v1-5/stable-diffusion-inpainting"
+
+# Commit Hugging Face của model SD (pin để tái lập; lấy ngày 04/11/2026). Để trống = bản mới nhất (không nên).
+# Đổi revision thì phải tăng COMPSYNTH_VERSION. Model là thư mục local thì để trống. Cờ dòng lệnh: --sd-revision.
+sd_inpaint_revision = "8a4288a76071f7280aedbdb3253bdb9e9d5d84bb"
 
 # Thư mục cache của Hugging Face (đặt biến môi trường HF_HOME trước khi tải model).
 # Để trống = mặc định (~/.cache/huggingface). Nên trỏ sang ổ có nhiều dung lượng.

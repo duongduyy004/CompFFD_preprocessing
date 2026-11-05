@@ -1,8 +1,10 @@
 # ASCII only: pip on Windows may decode this file with the locale codepage (cp1252).
 # Full lock for WINDOWS (train machine), x86_64, Python 3.12, NVIDIA GPU (RTX 5060 / Blackwell sm_120).
-# torch 2.15.0+cu132 (CUDA 13.2, DLLs bundled in the wheel); onnxruntime-gpu 1.31.1 built for CUDA 13, takes
-# CUDA/cuDNN DLLs from the nvidia-* packages below. Requires an NVIDIA driver that supports CUDA 13.
-# Generated 2026-11-04 from requirements.in with:
+# torch 2.14.1+cu132 + torchvision 0.29.1+cu132 (CUDA 13.2; CUDA/cuDNN DLLs bundled in the torch wheel, ~2.0 GB).
+# onnxruntime-gpu 1.31.1 (CUDA 13) has NO nvidia-* packages here: it reuses the CUDA/cuDNN DLLs of torch
+# (import torch before onnxruntime; documented in onnxruntime.preload_dlls). Saves ~1.17 GB of downloads.
+# Requires an NVIDIA driver that supports CUDA 13.
+# Generated 2026-11-05 from requirements.in with:
 #   uv pip compile requirements.in -o requirements.txt --python-platform x86_64-pc-windows-msvc --python-version 3.12 --index-strategy unsafe-best-match --emit-index-url --no-emit-package onnxruntime
 #
 # INSTALL (PowerShell, one shot):
@@ -11,7 +13,7 @@
 #   .venv\Scripts\activate
 #   pip install --no-deps -r requirements.txt
 #   python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-#   python -c "import onnxruntime as o; o.preload_dlls(); print(o.get_available_providers())"   # must list CUDAExecutionProvider
+#   python -c "import torch, onnxruntime as o; o.preload_dlls(); print(o.get_available_providers())"   # must list CUDAExecutionProvider
 #
 # Why Python 3.12: wheels in this lock (onnxruntime-gpu, torch, dlib-bin, ...) are cp312.
 # Why --no-deps: insightface depends on "onnxruntime" (CPU build), which would overwrite onnxruntime-gpu. This file
@@ -42,7 +44,7 @@ diffusers==0.42.1
     # via -r requirements.in
 dlib-bin==20.0.1.post1
     # via -r requirements.in
-filelock==4.2.8
+filelock==4.2.9
     # via
     #   diffusers
     #   huggingface-hub
@@ -113,23 +115,8 @@ numpy==2.5.4
     #   scikit-image
     #   scipy
     #   tifffile
+    #   torchvision
     #   transformers
-nvidia-cublas==13.8.0.4
-    # via nvidia-cudnn-cu13
-nvidia-cuda-nvrtc==13.4.92
-    # via
-    #   nvidia-cublas
-    #   onnxruntime-gpu
-nvidia-cuda-runtime==13.4.92
-    # via onnxruntime-gpu
-nvidia-cudnn-cu13==9.27.0.42
-    # via onnxruntime-gpu
-nvidia-cufft==12.4.0.43
-    # via onnxruntime-gpu
-nvidia-curand==10.4.4.72
-    # via onnxruntime-gpu
-nvidia-nvjitlink==13.4.92
-    # via nvidia-cufft
 onnx==1.23.2
     # via insightface
 onnxruntime-gpu==1.31.1
@@ -153,6 +140,7 @@ pillow==13.0.0
     #   diffusers
     #   imageio
     #   scikit-image
+    #   torchvision
 protobuf==7.36.2
     # via
     #   onnx
@@ -201,10 +189,13 @@ tifffile==2026.10.15
     # via scikit-image
 tokenizers==0.23.3
     # via transformers
-torch==2.15.0+cu132
+torch==2.14.1+cu132
     # via
     #   -r requirements.in
     #   accelerate
+    #   torchvision
+torchvision==0.29.1+cu132
+    # via -r requirements.in
 tqdm==4.70.1
     # via
     #   huggingface-hub
