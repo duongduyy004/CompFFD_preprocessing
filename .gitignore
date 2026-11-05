@@ -2,7 +2,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
-
+.venv/*
 # Output của `python cli.py demo` và các lệnh render/validate (tái tạo được từ code + recipe)
 _demo_out/
 data/
