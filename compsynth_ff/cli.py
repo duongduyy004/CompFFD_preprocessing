@@ -1,0 +1,153 @@
+"""CLI: python -m compsynth_ff.cli {extract,select,render,qc,text,smoke} --config config.yaml
+
+Trạng thái: chưa chạy thử trên FF++.
+Thứ tự: smoke → extract → select → (xem select/report.md, overlay) → render --subset val/test → qc.
+"""
+from __future__ import annotations
+
+import argparse
+import functools
+import shutil
+import sys
+from pathlib import Path
+
+from .config import load_config
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="compsynth_ff")
+    ap.add_argument("cmd", choices=["extract", "select", "render", "qc", "text", "smoke"])
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--skip-failed", action="store_true")
+    ap.add_argument("--subset", choices=["val", "test"])
+    ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--cpu", action="store_true", help="cho phép chạy model trên CPU (chậm)")
+    ap.add_argument("--paraphrase", action="store_true")
+    ap.add_argument("--endpoint", default="http://localhost:8000")
+    ap.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct-AWQ")
+    ap.add_argument("--n-targets", type=int, default=3)
+    return ap
+
+
+def _die(msg: str) -> None:
+    print(f"LỖI: {msg}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def _preflight(cfg, args) -> str:
+    from .video import check_ffmpeg
+
+    try:
+        check_ffmpeg()
+    except RuntimeError as e:
+        _die(str(e))
+    device = "cpu"
+    if not args.cpu:
+        try:
+            import torch
+        except ImportError:
+            _die("Không có torch; cài torch CUDA hoặc dùng --cpu")
+        if not torch.cuda.is_available():
+            _die("Không thấy CUDA; kiểm tra driver/torch hoặc dùng --cpu")
+        device = "cuda"
+    out = Path(cfg.out_root)
+    out.mkdir(parents=True, exist_ok=True)
+    free_gb = shutil.disk_usage(out).free / 1e9
+    if free_gb < 70:
+        print(f"CẢNH BÁO: ổ chứa out_root chỉ còn {free_gb:.0f} GB (< 70 GB)", file=sys.stderr)
+    return device
+
+
+def _models(device: str):
+    from .align import RetinaFaceDetector
+    from .parsing import BiSeNetParser
+
+    return functools.partial(RetinaFaceDetector, device=device), functools.partial(BiSeNetParser, device=device)
+
+
+def _smoke(cfg, targets, out: Path) -> None:
+    import cv2
+    import numpy as np
+
+    from .align import EYE_DIST_336
+    from .extract import target_dir
+    from .io_utils import read_png, write_png
+    from .overlay import draw_regions
+    from .regions import build_regions
+
+    for t in targets:
+        d = target_dir(cfg, t.tid)
+        for p in sorted((d / "parse").glob("*_real.png"))[:2]:
+            f = p.name.split("_")[0]
+            img = read_png(d / "crops" / f"{f}_real.png", cv2.IMREAD_COLOR)
+            pr = read_png(p, cv2.IMREAD_UNCHANGED)
+            panels = [draw_regions(img, build_regions(pr, pr, EYE_DIST_336, 0.15, cfg).labels)]
+            for m in cfg.methods:
+                q = d / "de" / f"{f}_{m}.png"
+                if q.exists():
+                    de = read_png(q, cv2.IMREAD_UNCHANGED)
+                    panels.append(cv2.applyColorMap(np.clip(de.astype(np.int32) * 4, 0, 255).astype(np.uint8),
+                                                    cv2.COLORMAP_JET))
+            write_png(out / f"{t.tid}_{f}.png", np.hstack(panels))
+    print(f"Overlay smoke: {out}")
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = load_config(Path(args.config))
+    from . import runinfo
+
+    if args.cmd in ("extract", "smoke"):
+        device = _preflight(cfg, args)
+        from .extract import run_extract
+        from .pairs import discover_targets
+
+        ts = discover_targets(cfg)
+        if args.cmd == "smoke":
+            ts = [t for t in ts if t.subset == "val"][: args.n_targets]
+        det, par = _models(device)
+        runinfo.write(cfg, args.cmd)
+        res = run_extract(cfg, ts, det, par, workers=args.workers, force=args.force, skip_failed=args.skip_failed)
+        print(res.status.value_counts().to_string())
+        if args.cmd == "smoke":
+            _smoke(cfg, ts, Path(cfg.out_root) / "smoke" / "overlays")
+        return 0 if not (res.status == "failed").any() else 1
+    if args.cmd == "select":
+        from .select_cells import SelectionError, run_select
+
+        runinfo.write(cfg, "select")
+        try:
+            v = run_select(cfg)
+        except SelectionError as e:
+            _die(str(e))
+        print(f"Ô hợp lệ: {len(v.valid)}; rỗng: {len(v.empty)}. Xem {Path(cfg.out_root) / 'select/report.md'}")
+        return 0
+    if args.cmd == "render":
+        if not args.subset:
+            build_parser().error("render cần --subset val|test")
+        from .render_eval import render_subset
+
+        runinfo.write(cfg, "render")
+        print(render_subset(cfg, args.subset))
+        return 0
+    if args.cmd == "qc":
+        from .qc import run_qc
+
+        runinfo.write(cfg, "qc")
+        print(run_qc(cfg, fast=args.fast))
+        return 0
+    if args.cmd == "text":
+        if not (args.paraphrase and args.subset):
+            build_parser().error("text cần --paraphrase và --subset")
+        from .paraphrase import paraphrase_manifest
+
+        print(paraphrase_manifest(Path(cfg.out_root) / "eval" / args.subset / "manifest.parquet", args.endpoint,
+                                  args.model))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

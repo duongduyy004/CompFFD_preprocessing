@@ -1,2 +1,0 @@
-# SEPARATE environment for the LLM server (vLLM pins torch==2.14.0, transformers<5.21: conflicts with requirements.txt)
-vllm==0.33.0

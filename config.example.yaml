@@ -1,0 +1,41 @@
+# Cấu hình CompSynth-FF. Sao thành config.yaml rồi sửa đường dẫn.
+# Mọi ngưỡng là điểm khởi đầu; chỉ được chỉnh trên FF++ val.
+data_root: "F:/DeepFakeData/FaceForensics++_C23"
+out_root: "F:/DeepFakeData/compsynth_ff"
+splits_dir: "D:/deepfake-llm/CompFFD/preprocessing/ffpp_splits"
+
+methods: [DF, F2F, FS, NT, FSh]
+real_dir: original
+
+# extract (P0–P3)
+crop_size: 336
+n_candidates: 48
+n_keep: 32
+min_keep: 16
+min_face_px: 80
+max_yaw_deg: 60
+second_face_ratio: 0.25
+crf: 23
+de_scale: 4
+de_blur_sigma: 1.0
+bg_dilate_frac: 0.10
+
+# select (P4)
+tau_percentile: 99
+o_r_min: 0.3
+region_lost_max: 0.5
+nose_min_frac: 0.01
+boundary_c_grid: [0.10, 0.15, 0.20]
+r4_contour_out: 0.20
+r4_frame_frac: 0.30
+min_valid_per_axis: 3
+min_holdable: 15
+bg_misalign_factor: 3.0
+
+# render (P5–P6)
+n_val_render: 8
+u_range: [0.01, 0.12]
+jpeg_q: [75, 95]
+ignore_spill_frac: 0.05
+seed: 20261109
+n_squares: 1

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "compsynth-ff"
+version = "0.1.0"
+description = "CompSynth-FF preprocessing: ghép bộ phận mặt từ fake FF++ vào frame real (chưa chạy thử trên FF++)."
+requires-python = ">=3.11"
+dependencies = [
+  "numpy", "opencv-python-headless", "scipy", "pandas", "pyarrow", "pyyaml", "scikit-learn",
+]
+
+[project.optional-dependencies]
+gpu = ["torch", "torchvision", "facexlib"]
+dev = ["pytest"]
+
+[tool.setuptools]
+packages = ["compsynth_ff"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gpu: cần model thật + GPU + FF++ (chạy với --run-gpu)"]

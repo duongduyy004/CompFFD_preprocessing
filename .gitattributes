@@ -1,2 +1,0 @@
-# Script bash chạy trong WSL phải giữ xuống dòng LF; CRLF làm bash báo lỗi khi chạy
-*.sh text eol=lf

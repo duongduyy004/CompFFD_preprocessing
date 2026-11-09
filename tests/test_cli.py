@@ -1,0 +1,68 @@
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from compsynth_ff import cli, video
+from compsynth_ff.cli import build_parser, main
+from compsynth_ff.paraphrase import verify_paraphrase
+from compsynth_ff.runinfo import write as write_runinfo
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.yaml"
+
+
+def _cfg_file(tmp_path):
+    p = tmp_path / "c.yaml"
+    txt = EXAMPLE.read_text(encoding="utf-8").replace("F:/DeepFakeData/compsynth_ff", (tmp_path / "out").as_posix())
+    p.write_text(txt, encoding="utf-8")
+    return p
+
+
+def test_cli_parses_all_commands():
+    for cmd in ["extract", "select", "render", "qc", "text", "smoke"]:
+        assert build_parser().parse_args([cmd, "--config", "x.yaml"]).cmd == cmd
+
+
+def test_extract_stops_without_ffmpeg(monkeypatch, tmp_path):
+    monkeypatch.setattr(video.shutil, "which", lambda _: None)
+    with pytest.raises(SystemExit) as e:
+        main(["extract", "--config", str(_cfg_file(tmp_path))])
+    assert e.value.code != 0
+
+
+def test_render_requires_subset(tmp_path):
+    with pytest.raises(SystemExit):
+        main(["render", "--config", str(_cfg_file(tmp_path))])
+
+
+def test_verifier():
+    assert verify_paraphrase("The mouth looks re-enacted.", "mouth", "reenact")
+    assert verify_paraphrase("The eyes seem to belong to another identity.", "eyes", "swap")
+    assert not verify_paraphrase("Something is off.", "mouth", "reenact")
+    assert not verify_paraphrase("The nose was re-enacted.", "mouth", "reenact")
+
+
+def test_runinfo(tmp_path):
+    from compsynth_ff.config import load_config
+
+    cfg = load_config(_cfg_file(tmp_path))
+    p = write_runinfo(cfg, "extract")
+    j = json.loads(p.read_text(encoding="utf-8"))
+    assert j["stages"]["extract"]["config_hash"] and "numpy" in j["stages"]["extract"]["versions"]
+
+
+@pytest.mark.gpu
+def test_real_models_one_frame():
+    root = os.environ.get("FFPP_ROOT")
+    if not root:
+        pytest.skip("đặt FFPP_ROOT")
+    from compsynth_ff.align import RetinaFaceDetector
+    from compsynth_ff.parsing import BiSeNetParser
+    from compsynth_ff.video import read_frames
+
+    img = read_frames(Path(root) / "original" / "000.mp4", [0])[0]
+    dets = RetinaFaceDetector().detect(img)
+    assert len(dets) >= 1
+    lab = BiSeNetParser().parse([img])[0]
+    assert (lab == 1).any() and (lab == 10).any()
