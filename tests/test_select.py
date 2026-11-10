@@ -1,4 +1,6 @@
+import dataclasses
 import json
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -6,63 +8,16 @@ import pytest
 
 from conftest import fake_reenc, make_cfg
 from synth import FakeDetector, FakeParser
-from compsynth_ff.config import Config
+from compsynth_ff.config import Config, legacy_select_hash, load_config, stage_hash
 from compsynth_ff.extract import run_extract
 from compsynth_ff.guards import LeakageError
 from compsynth_ff.mdtable import to_md
 from compsynth_ff.overlay import draw_regions
 from compsynth_ff.pairs import discover_targets
-from compsynth_ff.select_cells import SelectionError, compute_tau, decide_and_check, decide_cells, run_select
+from compsynth_ff import select_cells
+from compsynth_ff.select_cells import AdoptError, adopt_legacy, compute_tau, run_select
 
 CFG = Config(data_root=".", out_root=".", splits_dir=".")
-REG = ("eyes", "nose", "mouth", "skin", "boundary")
-MET = ("DF", "F2F", "FS", "NT", "FSh")
-
-
-def cells_df(o_r: dict, contour_out=None, default=0.8, n=10):
-    contour_out = contour_out or {}
-    rows = []
-    for r in REG:
-        for m in MET:
-            for f in range(n):
-                rows.append(dict(tid=f"{f:03d}", subset="val", frame_idx=f, method=m, region=r,
-                                 o_r=o_r.get((r, m), default), area_px=500, lost=False,
-                                 contour_out_frac=contour_out.get(m, 0.0), geo_iou=1.0))
-    return pd.DataFrame(rows)
-
-
-def test_decide_cells_rules():
-    df = cells_df({("mouth", "NT"): 0.9, ("eyes", "NT"): 0.35, ("nose", "NT"): 0.1, ("boundary", "FSh"): 0.8},
-                  contour_out={"FSh": 0.5})
-    v = decide_cells(df, CFG)
-    assert ("nose", "NT") in v.empty and ("eyes", "NT") in v.valid
-    assert v.flags["eyes|NT"] == ["rerender_only"] and "mouth|NT" not in v.flags
-    assert ("boundary", "FSh") in v.r4_excluded and ("boundary", "FSh") in v.empty
-    assert v.median_o_r["nose|NT"] == pytest.approx(0.1)
-
-
-def test_lost_rows_ignored_in_median():
-    df = cells_df({})
-    df.loc[(df.region == "eyes") & (df.method == "DF") & (df.frame_idx < 6), ["o_r", "lost"]] = [0.0, True]
-    assert ("eyes", "DF") in decide_cells(df, CFG).valid
-
-
-def test_geo_mismatch_rows_ignored_in_median():
-    df = cells_df({})
-    sel = (df.region == "eyes") & (df.method == "DF") & (df.frame_idx < 6)
-    df.loc[sel, ["o_r", "geo_iou"]] = [0.0, 0.2]
-    assert ("eyes", "DF") in decide_cells(df, CFG).valid
-    df.loc[(df.region == "nose") & (df.method == "FS"), "geo_iou"] = 0.1  # mọi frame lệch → ô rỗng
-    assert ("nose", "FS") in decide_cells(df, CFG).empty
-
-
-def test_pick_c_not_always_largest():
-    from compsynth_ff.select_cells import pick_c
-
-    assert pick_c({0.10: 0.80, 0.15: 0.95, 0.20: 1.00}) == 0.15
-    assert pick_c({0.10: 0.95, 0.15: 0.97, 0.20: 1.00}) == 0.10
-    assert pick_c({0.10: 0.50, 0.15: 0.70, 0.20: 1.00}) == 0.20
-    assert pick_c({0.10: 0.0, 0.15: 0.0, 0.20: 0.0}) == 0.10
 
 
 def test_misaligned_includes_reenc():
@@ -77,27 +32,11 @@ def test_misaligned_includes_reenc():
     assert set(zip(bad.tid, bad.method)) == {("001", "reenc")}
 
 
-def test_decide_rejects_non_val():
-    df = cells_df({})
-    df.loc[0, "subset"] = "train"
-    with pytest.raises(LeakageError):
-        decide_cells(df, CFG)
-
-
 def test_tau_rejects_non_val():
     fr = pd.DataFrame({"subset": ["val", "train"], "src": ["DF", "DF"], "keep": [True, True],
                        "bg_de_hist": [[1] * 64, [1] * 64]})
     with pytest.raises(LeakageError):
         compute_tau(fr, CFG)
-
-
-def test_too_few_holdable_raises():
-    o = {(r, m): 0.0 for r in REG for m in MET}
-    for c in [("eyes", "DF"), ("nose", "DF"), ("mouth", "DF"), ("skin", "DF"), ("eyes", "FS"), ("nose", "FS"),
-              ("mouth", "FS"), ("skin", "FS"), ("eyes", "F2F"), ("nose", "F2F"), ("mouth", "F2F"), ("skin", "F2F")]:
-        o[c] = 0.9
-    with pytest.raises(SelectionError, match="dừng"):
-        decide_and_check(cells_df(o), CFG)
 
 
 def test_mdtable_and_overlay():
@@ -117,47 +56,101 @@ def selected(synth_root, tmp_path_factory):
     return cfg, run_select(cfg)
 
 
-def test_select_e2e_synth(selected):
-    cfg, v = selected
+def test_select_outputs_no_splits(selected):
+    cfg, res = selected
     out = cfg.out_root
-    assert (out / "splits/FF-01.json").exists() and (out / "select/report.md").exists()
-    assert ("mouth", "NT") in v.valid and ("eyes", "NT") in v.empty
-    mis = json.loads((out / "select/misaligned.json").read_text(encoding="utf-8"))
-    assert ["003", "FS"] in mis
-    tau = json.loads((out / "select/tau.json").read_text(encoding="utf-8"))["tau"]
-    assert tau > 0
-    assert list((out / "select/overlays").glob("*.png"))
+    assert res["reused"] is False and res["c"] == 0.20 and res["tau"] > 0
+    assert not (out / "splits").exists() and not (out / "select/valid_cells.json").exists()
+    assert json.loads((out / "select/boundary_c.json").read_text(encoding="utf-8"))["c"] == 0.20
+    assert ["003", "FS"] in json.loads((out / "select/misaligned.json").read_text(encoding="utf-8"))
+    rep = (out / "select/report.md").read_text(encoding="utf-8")
+    for b in ("B1", "B2", "B3", "B4", "B5"):
+        assert f"## {b}." in rep, b
+    b4 = rep[rep.index("## B4."):rep.index("## B5.")]
+    for m in cfg.methods:
+        assert f"| {m} |" in b4, m
     cells = pd.read_parquet(out / "select/cells.parquet")
-    assert set(cells.subset) == {"train", "val", "test"}
-    assert cells.geo_iou.between(0, 1).all() and (cells.geo_iou > 0.5).any()
-    assert "geo_iou" in (out / "select/report.md").read_text(encoding="utf-8")
+    assert set(cells.subset) == {"train", "val", "test"} and (cells.config_hash == stage_hash(cfg, "select")).all()
+    assert list((out / "select/overlays").glob("*.png"))
 
 
-def test_select_reports_phases(selected, capsys):
-    cfg, _ = selected
-    run_select(cfg)
-    err = capsys.readouterr().err
-    for s in ("lệch hàng", "τ", "chọn c", "tính ô", "overlay"):
-        assert s in err, s
-
-
-def test_selection_stop_still_writes_report(selected, tmp_path):
-    import dataclasses
-    import shutil
-
-    cfg, _ = selected
+def _copy(cfg, tmp_path):
     out = tmp_path / "out"
     shutil.copytree(cfg.out_root, out)
-    for p in ("select/report.md", "select/valid_cells.json"):
-        (out / p).unlink()
-    cfg2 = dataclasses.replace(cfg, out_root=out, min_holdable=99)
-    with pytest.raises(SelectionError, match="dừng"):
-        run_select(cfg2)
-    rep = (out / "select/report.md").read_text(encoding="utf-8")
-    assert "DỪNG" in rep and "holdable" in rep
-    vc = json.loads((out / "select/valid_cells.json").read_text(encoding="utf-8"))
-    assert vc["stopped"] is True and vc["n_holdable"] < 99
-    from compsynth_ff.render_eval import render_subset
+    return dataclasses.replace(cfg, out_root=out)
 
-    with pytest.raises(SelectionError):  # không render từ một select đã dừng
-        render_subset(cfg2, "val")
+
+def test_second_run_reuses_cells(selected, tmp_path, monkeypatch):
+    cfg = _copy(selected[0], tmp_path)
+
+    def boom(*a, **k):
+        raise AssertionError("không được tính lại cells")
+
+    monkeypatch.setattr(select_cells, "compute_cells", boom)
+    assert run_select(cfg)["reused"] is True
+    with pytest.raises(AssertionError, match="tính lại"):
+        run_select(cfg, force=True)
+
+
+def test_geo_change_keeps_select_hash(selected, tmp_path, monkeypatch):
+    cfg = dataclasses.replace(_copy(selected[0], tmp_path), geo_iou_min=0.6)
+    monkeypatch.setattr(select_cells, "compute_cells", lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+    assert run_select(cfg)["reused"] is True
+
+
+def _yaml(cfg, tmp_path, extra=""):
+    p = tmp_path / "config.yaml"
+    p.write_text(f'data_root: "{cfg.data_root.as_posix()}"\nout_root: "{cfg.out_root.as_posix()}"\n'
+                 f'splits_dir: "{cfg.splits_dir.as_posix()}"\n{extra}', encoding="utf-8")
+    return p
+
+
+def _make_legacy(cfg, cfg_file, c=0.2):
+    sel = cfg.out_root / "select"
+    cells = pd.read_parquet(sel / "cells.parquet")
+    cells["config_hash"] = legacy_select_hash(cfg_file)
+    cells.to_parquet(sel / "cells.parquet", index=False)
+    (sel / "boundary_c.json").write_text(json.dumps({"c": c, "scores": {}}), encoding="utf-8")
+
+
+def test_adopt_legacy_ok_and_mismatch(selected, tmp_path):
+    cfg = _copy(selected[0], tmp_path)
+    good = _yaml(cfg, tmp_path)
+    assert load_config(good).boundary_c == 0.20
+    _make_legacy(cfg, good)
+    adopt_legacy(cfg, good)
+    cells = pd.read_parquet(cfg.out_root / "select/cells.parquet")
+    assert (cells.config_hash == stage_hash(cfg, "select")).all()
+
+    _make_legacy(cfg, good)
+    (tmp_path / "b").mkdir()
+    bad = _yaml(cfg, tmp_path / "b", "o_r_min: 0.25\n")
+    with pytest.raises(AdoptError, match="hash"):
+        adopt_legacy(cfg, bad)
+    _make_legacy(cfg, good, c=0.15)
+    with pytest.raises(AdoptError, match="boundary_c"):
+        adopt_legacy(cfg, good)
+
+
+def test_adopt_legacy_missing_column_or_file(selected, tmp_path):
+    cfg = _copy(selected[0], tmp_path)
+    good = _yaml(cfg, tmp_path)
+    _make_legacy(cfg, good)
+    p = cfg.out_root / "select/cells.parquet"
+    cells = pd.read_parquet(p).drop(columns=["geo_iou"])
+    cells.to_parquet(p, index=False)
+    before = p.read_bytes()
+    with pytest.raises(AdoptError, match="geo_iou"):
+        adopt_legacy(cfg, good)
+    assert p.read_bytes() == before
+    p.unlink()
+    with pytest.raises(AdoptError, match="cells.parquet"):
+        adopt_legacy(cfg, good)
+
+
+def test_select_reports_phases(selected, tmp_path, capsys):
+    cfg = _copy(selected[0], tmp_path)
+    run_select(cfg, force=True)
+    err = capsys.readouterr().err
+    for s in ("lệch hàng", "τ", "tính ô", "overlay"):
+        assert s in err, s

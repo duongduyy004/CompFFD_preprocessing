@@ -28,6 +28,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--endpoint", default="http://localhost:8000")
     ap.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct-AWQ")
     ap.add_argument("--n-targets", type=int, default=3)
+    ap.add_argument("--adopt-legacy", action="store_true",
+                    help="select: nhận cells.parquet tính bằng hash select cũ (10/11) nếu config không đổi")
     ap.add_argument("--no-progress", action="store_true", help="tắt thanh tiến trình (stderr)")
     return ap
 
@@ -118,14 +120,17 @@ def main(argv=None) -> int:
             _smoke(cfg, ts, Path(cfg.out_root) / "smoke" / "overlays")
         return 0 if not (res.status == "failed").any() else 1
     if args.cmd == "select":
-        from .select_cells import SelectionError, run_select
+        from .select_cells import AdoptError, SelectionError, adopt_legacy, run_select
 
         runinfo.write(cfg, "select")
         try:
-            v = run_select(cfg)
-        except SelectionError as e:
+            if args.adopt_legacy:
+                adopt_legacy(cfg, Path(args.config))
+            r = run_select(cfg, force=args.force)
+        except (SelectionError, AdoptError) as e:
             _die(str(e))
-        print(f"Ô hợp lệ: {len(v.valid)}; rỗng: {len(v.empty)}. Xem {Path(cfg.out_root) / 'select/report.md'}")
+        print(f"τ = {r['tau']:.3f}; c = {r['c']}; cells {'dùng lại' if r['reused'] else 'tính mới'}. "
+              f"Xem {Path(cfg.out_root) / 'select/report.md'}")
         return 0
     if args.cmd == "render":
         if not args.subset:

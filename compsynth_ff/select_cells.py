@@ -1,11 +1,12 @@
-"""P4: chỉnh τ và c trên val, tính o_r cho mọi mẫu, chọn ô hợp lệ (R1, R3, R4), sinh split.
+"""P4 (spec augmentation 11/11 §3): cặp lệch hàng, τ trên val, số đo cho mọi mẫu (cells.parquet), báo cáo.
 
 Trạng thái: chưa chạy thử trên FF++.
-Chỉ dòng subset == "val" được dùng để chỉnh (guards.assert_val_only).
+Chỉ dòng subset == "val" được dùng để chỉnh (guards.assert_val_only). c cố định = cfg.boundary_c.
+Dùng lại cells.parquet khi hash select khớp; `adopt_legacy` nhận file tính bằng định nghĩa hash cũ (commit 2f46860).
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+import json
 from pathlib import Path
 
 import cv2
@@ -13,7 +14,8 @@ import numpy as np
 import pandas as pd
 
 from .align import EYE_DIST_336
-from .config import Config, stage_hash
+from .composite import item_seed
+from .config import Config, legacy_select_hash, stage_hash
 from .diff import decode_de, dm_mask, o_r, tau_from_hist
 from .extract import target_dir
 from .guards import assert_val_only
@@ -22,30 +24,19 @@ from .mdtable import to_md
 from .overlay import draw_regions
 from . import progress
 from .regions import REGIONS, build_regions, contour_out_frac, face_hull, geo_iou, region_mask
-from .splits import build, write_splits
+from .sampler import SAMPLE_REGIONS, CellIndex, build_m0, sample_plan
 
 
 class SelectionError(Exception):
-    """Luật đặt trước yêu cầu dừng (ví dụ < 15 ô giữ lại được)."""
+    """Không đủ dữ liệu đầu vào cho select (ví dụ chưa có frames.parquet)."""
+
+
+class AdoptError(RuntimeError):
+    """Không nhận được cells.parquet cũ (thiếu file/cột, hash hoặc c không khớp)."""
 
 
 class StaleArtifactError(Exception):
     """Artifact của select được tạo với config khác config hiện tại; chạy lại select (hoặc --force)."""
-
-
-@dataclass
-class ValidCells:
-    valid: list
-    empty: list
-    flags: dict = field(default_factory=dict)
-    r4_excluded: list = field(default_factory=list)
-    median_o_r: dict = field(default_factory=dict)
-
-    def to_json(self) -> dict:
-        d = asdict(self)
-        for k in ("valid", "empty", "r4_excluded"):
-            d[k] = [list(c) for c in d[k]]
-        return d
 
 
 def load_frames(cfg: Config) -> pd.DataFrame:
@@ -107,41 +98,6 @@ def _samples_iter(cfg: Config, fk: pd.DataFrame, pb):
             yield tid, sub, int(f), m, pr, pf, de
 
 
-def choose_c(cfg: Config, tau: float, frames_val: pd.DataFrame) -> tuple:
-    assert_val_only(frames_val, "choose_c")
-    k = np.ones((3, 3), np.uint8)
-    num = {c: 0 for c in cfg.boundary_c_grid}
-    den = 0
-    for _, _, _, _, pr, pf, de in _samples(cfg, frames_val, "select: chọn c (val)"):
-        dm = dm_mask(de, tau, cfg.de_scale)
-        edge = dm & ~cv2.erode(dm.astype(np.uint8), k).astype(bool)
-        n = int(edge.sum())
-        if n == 0:
-            continue
-        den += n
-        for c in cfg.boundary_c_grid:
-            band = region_mask(build_regions(pr, pf, EYE_DIST_336, c, cfg).labels, "boundary")
-            num[c] += int((edge & band).sum())
-    recall = {c: (num[c] / den if den else 0.0) for c in cfg.boundary_c_grid}
-    return pick_c(recall), {str(c): v for c, v in recall.items()}
-
-
-C_RECALL_FRAC = 0.90
-
-
-def pick_c(recall: dict) -> float:
-    """c nhỏ nhất có recall cạnh D_m trong dải ≥ 90% recall của c lớn nhất.
-
-    Dải lồng nhau theo c nên "tối đa recall" luôn chọn c lớn nhất (suy biến; sửa sau review cuối 09/11).
-    """
-    cs = sorted(recall)
-    top = recall[cs[-1]]
-    for c in cs:
-        if recall[c] >= C_RECALL_FRAC * top:
-            return float(c)
-    return float(cs[-1])
-
-
 def compute_cells(cfg: Config, tau: float, c: float, frames: pd.DataFrame, b2: dict | None = None) -> pd.DataFrame:
     rows = []
     for tid, sub, f, m, pr, pf, de in _samples(cfg, frames, "select: tính ô"):
@@ -163,131 +119,157 @@ def compute_cells(cfg: Config, tau: float, c: float, frames: pd.DataFrame, b2: d
     return pd.DataFrame(rows)
 
 
-def decide_cells(cells_val: pd.DataFrame, cfg: Config) -> ValidCells:
-    assert_val_only(cells_val, "decide_cells")
-    ok = cells_val[~cells_val.lost & (cells_val.geo_iou >= cfg.geo_iou_min)]  # frame lệch hình học không tính
-    med = ok.groupby(["region", "method"]).o_r.median()
-    valid, empty, flags, r4, medd = [], [], {}, [], {}
-    for r in REGIONS:
-        for m in cfg.methods:
-            v = float(med.get((r, m), 0.0))
-            medd[f"{r}|{m}"] = v
-            good = v >= cfg.o_r_min
-            if good and r == "boundary":
-                cm = cells_val[(cells_val.region == "boundary") & (cells_val.method == m)]
-                frac = float((cm.contour_out_frac > cfg.r4_contour_out).mean()) if len(cm) else 0.0
-                if frac > cfg.r4_frame_frac:
-                    r4.append((r, m))
-                    good = False
-            if good:
-                valid.append((r, m))
-                if m == "NT" and r != "mouth":
-                    flags[f"{r}|{m}"] = ["rerender_only"]
-            else:
-                empty.append((r, m))
-    return ValidCells(valid=valid, empty=empty, flags=flags, r4_excluded=r4, median_o_r=medd)
+REQUIRED_COLS = ("o_r", "area_px", "lost", "geo_iou", "config_hash")
 
 
-def decide_and_check(cells_val: pd.DataFrame, cfg: Config) -> ValidCells:
-    v = decide_cells(cells_val, cfg)
-    _, meta = build(cfg.seed, cfg.n_squares, v.empty)
-    if meta["n_holdable"] < cfg.min_holdable:
-        raise SelectionError(f"Chỉ {meta['n_holdable']} ô giữ lại được (< {cfg.min_holdable}); "
-                             "dừng nhánh FF++ theo luật đặt trước.")
-    return v
+def _usable(fr_frame: pd.DataFrame, tid, mis: set, cfg) -> list:
+    return [m for m in cfg.methods if m in set(fr_frame.src) and (tid, m) not in mis]
 
 
-def _report(cfg, out, tau, c, c_scores, mis, cells_val, v, b2, meta=None, stopped=False) -> str:
-    lines = ["# Báo cáo select (P4)", ""]
-    if stopped:
-        lines += [f"> **DỪNG:** chỉ {meta['n_holdable']} ô holdable (< min_holdable = {cfg.min_holdable}). "
-                  "Không ghi split; render/train sẽ từ chối chạy.", ""]
-    lines += [f"- τ = {tau:.3f} ΔE (phân vị {cfg.tau_percentile} nền, val)",
-              f"- c = {c} (điểm B4: {c_scores})", f"- Ô hợp lệ: {len(v.valid)}; ô rỗng: {len(v.empty)}; "
-              f"loại theo R4: {v.r4_excluded}"]
-    if meta is not None:
-        lines += [f"- Ô holdable: {meta['n_holdable']}; method luôn seen: {meta['always_seen_methods']}; "
-                  f"vùng luôn seen: {meta['always_seen_regions']}"]
-    grid = pd.Series(v.median_o_r).rename_axis("cell").reset_index(name="o_r")
-    grid[["region", "method"]] = grid.cell.str.split("|", expand=True)
-    g = grid.pivot(index="region", columns="method", values="o_r").reindex(index=list(REGIONS),
-                                                                             columns=list(cfg.methods)).round(2)
-    lines += ["", f"## B0. Median o_r theo ô (ô hợp lệ khi ≥ {cfg.o_r_min})", "", to_md(g.reset_index()), ""]
-    if not cells_val.empty:
-        ok = cells_val[~cells_val.lost]
-        b1 = ok.groupby(["method", "region"]).agg(o_r_mean=("o_r", "mean"), area_px=("area_px", "mean")).reset_index()
-        lines += ["## B1. Độ phủ D_m theo (method, vùng)", "", to_md(b1), ""]
-        q = ok.groupby(["region", "method"]).o_r.quantile([0.25, 0.5, 0.75]).unstack().reset_index()
-        q.columns = ["region", "method", "q25", "median", "q75"]
-        lines += ["## B3. o_r (median, IQR)", "", to_md(q), ""]
-        b5 = cells_val.drop_duplicates(["tid", "frame_idx", "method"]).groupby("method").dm_out_hull_frac.mean()
-        lines += ["## B5. Tỉ lệ D_m ngoài hull", "", to_md(b5.reset_index()), ""]
-        nl = cells_val[~cells_val.lost]
-        g = nl.groupby(["region", "method"]).geo_iou.agg(
-            q25=lambda x: x.quantile(0.25), median="median",
-            drop_frac=lambda x: float((x < cfg.geo_iou_min).mean())).reset_index()
-        lines += [f"## B8. Khớp hình học geo_iou (ngưỡng {cfg.geo_iou_min}; drop_frac = tỉ lệ frame bị loại)", "",
-                  to_md(g), ""]
-    lines += ["## B2. Ảnh ΔE trung bình theo method", ""] + [f"- `select/b2_mean_de_{m}.png`" for m in sorted(b2)] + [""]
-    lines += ["## B4. Chọn c", "", to_md(pd.DataFrame({"c": list(c_scores), "edge_in_band": list(c_scores.values())})), ""]
-    lines += ["## B6. Cặp (video, method) lệch hàng", "", to_md(mis) if len(mis) else "(không có)", ""]
-    lines += ["## B7. Overlay kiểm tay", "", "- `select/overlays/*.png`", ""]
+def b1_table(cells_val: pd.DataFrame) -> pd.DataFrame:
+    c = cells_val[cells_val.region.isin(SAMPLE_REGIONS) & ~cells_val.lost]
+    c = c.assign(a_r=c.o_r * c.area_px)
+    g = c.groupby(["region", "method"]).a_r
+    return pd.DataFrame({"q25": g.quantile(0.25), "median": g.median(),
+                         "q75": g.quantile(0.75)}).round(0).reset_index()
+
+
+def b2_table(cells_val: pd.DataFrame, cfg) -> pd.DataFrame:
+    c = cells_val[cells_val.region.isin(SAMPLE_REGIONS)]
+    rows = []
+    for (r, m), x in c.groupby(["region", "method"]):
+        nl = x[~x.lost]
+        rows.append(dict(region=r, method=m, lost_frac=round(float(x.lost.mean()), 3),
+                         geo_drop_frac=round(float((nl.geo_iou < cfg.geo_iou_min).mean()) if len(nl) else 0.0, 3)))
+    return pd.DataFrame(rows)
+
+
+def simulate_plans(cfg, index: CellIndex, frames: pd.DataFrame, mis: set, tag: str) -> pd.DataFrame:
+    """Chạy sample_plan một lần cho mỗi (frame, method usable); dùng cho B4 (val) và Q9 (train)."""
+    fk = frames[frames.keep & frames.src.isin(cfg.methods)]
+    rows = []
+    for (tid, f), g in fk.groupby(["tid", "frame_idx"]):
+        us = _usable(g, tid, mis, cfg)
+        for m in us:
+            p = sample_plan(index, tid, f, us, np.random.default_rng(item_seed(tid, int(f), m, tag)), cfg,
+                            method=m)
+            rows.append(dict(tid=tid, frame_idx=int(f), method=m, none=p is None,
+                             k=len(p.regions) if p else 0,
+                             m0_frac=p.area / cfg.crop_size ** 2 if p else np.nan))
+    return pd.DataFrame(rows, columns=["tid", "frame_idx", "method", "none", "k", "m0_frac"])
+
+
+def b4_table(sim: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for m, x in sim.groupby("method"):
+        ok = x[~x.none]
+        d = dict(method=m, n=len(x), none_frac=round(float(x.none.mean()), 3))
+        for k in (1, 2, 3):
+            d[f"k{k}"] = round(float((ok.k == k).mean()) if len(ok) else 0.0, 3)
+        d["m0_frac_median"] = round(float(ok.m0_frac.median()) if len(ok) else float("nan"), 4)
+        rows.append(d)
+    return pd.DataFrame(rows)
+
+
+def _report(cfg, tau, c, mis, cells_val, sim, reused) -> str:
+    src = "dùng lại (hash khớp)" if reused else "tính mới"
+    lines = ["# Báo cáo select (P4, spec augmentation 11/11)", "",
+             f"- τ = {tau:.3f} ΔE (phân vị {cfg.tau_percentile} nền, val); c = {c} (cố định)",
+             f"- cells.parquet: {src}; hash select {stage_hash(cfg, 'select')}",
+             f"- Bốc mẫu: geo_iou_min={cfg.geo_iou_min}, min_mask_frac={cfg.min_mask_frac}, "
+             f"k={list(cfg.k_choices)}, max_tries={cfg.max_tries}", ""]
+    lines += ["## B1. Diện tích artifact a_r = o_r × diện tích vùng (px, val, frame không mất vùng)", "",
+              to_md(b1_table(cells_val)), ""]
+    lines += [f"## B2. Tỉ lệ frame mất vùng và lệch hình học (geo_iou < {cfg.geo_iou_min}), val", "",
+              to_md(b2_table(cells_val, cfg)), ""]
+    lines += ["## B3. Cặp (video, method) lệch hàng", "", to_md(mis) if len(mis) else "(không có)", ""]
+    lines += ["## B4. Mô phỏng sample_plan trên val (none_frac = tỉ lệ phải dùng fake gốc thay thế)", "",
+              to_md(b4_table(sim)) if len(sim) else "(không có mẫu)", ""]
+    lines += ["## B5. Overlay kiểm tay", "", "- `select/overlays/*.png` (viền trắng = M₀ của một mẫu bốc)", ""]
     return "\n".join(lines)
 
 
-def run_select(cfg: Config) -> ValidCells:
-    out = Path(cfg.out_root)
-    sel = out / "select"
-    frames = load_frames(cfg)
-    progress.phase("select", "kiểm cặp (video, method) lệch hàng")
-    mis = misaligned_pairs(frames, cfg)
-    write_json_atomic([[t, m] for t, m in zip(mis.tid, mis.method)], sel / "misaligned.json")
-    fr = _drop_pairs(frames, mis)
-    fr_val = fr[fr.subset == "val"]
-    progress.phase("select", "tính τ trên val")
-    tau = compute_tau(fr_val, cfg)
-    write_json_atomic({"tau": tau, "percentile": cfg.tau_percentile}, sel / "tau.json")
-    progress.phase("select", f"τ = {tau:.3f}; chọn c trên val")
-    c, c_scores = choose_c(cfg, tau, fr_val)
-    write_json_atomic({"c": c, "scores": c_scores}, sel / "boundary_c.json")
-    b2: dict = {}
-    progress.phase("select", f"c = {c}; tính ô cho mọi mẫu (train/val/test)")
-    cells = compute_cells(cfg, tau, c, fr, b2=b2)
-    cells["config_hash"] = stage_hash(cfg, "select")
-    write_parquet_atomic(cells, sel / "cells.parquet")
-    cells_val = cells[cells.subset == "val"]
-    v = decide_cells(cells_val.drop(columns=["config_hash"]), cfg)
-    splits, meta = build(cfg.seed, cfg.n_squares, v.empty)
-    stopped = meta["n_holdable"] < cfg.min_holdable
-    # ghi quyết định + báo cáo CẢ KHI dừng (để chẩn đoán); render/train từ chối đọc khi stopped
-    write_json_atomic({**v.to_json(), "n_holdable": meta["n_holdable"], "holdable": meta["holdable"],
-                       "always_seen_methods": meta["always_seen_methods"],
-                       "always_seen_regions": meta["always_seen_regions"], "stopped": stopped},
-                      sel / "valid_cells.json")
-    if not stopped:
-        write_splits(splits, meta, out / "splits")
-    for m, (acc, n) in b2.items():
-        img = acc / max(n, 1)
-        write_png(sel / f"b2_mean_de_{m}.png", np.clip(img / max(img.max(), 1e-6) * 255, 0, 255).astype(np.uint8))
-    progress.phase("select", "vẽ overlay kiểm tay")
-    _overlays(cfg, fr_val, tau, c, sel / "overlays")
-    (sel / "report.md").write_text(_report(cfg, out, tau, c, c_scores, mis, cells_val, v, b2, meta, stopped),
-                                   encoding="utf-8")
-    if stopped:
-        raise SelectionError(f"Chỉ {meta['n_holdable']} ô giữ lại được (< {cfg.min_holdable}); dừng nhánh FF++ "
-                             f"theo luật đặt trước. Xem {sel / 'report.md'}")
-    return v
-
-
-def _overlays(cfg, fr_val, tau, c, odir: Path, n_videos: int = 20) -> None:
+def _overlays(cfg, fr_val, index, mis, tau, c, odir: Path, n_videos: int = 20) -> None:
     real = fr_val[(fr_val.src == "real") & fr_val.keep]
     for tid in sorted(real.tid.unique())[:n_videos]:
         f = int(real[real.tid == tid].frame_idx.min())
         d = target_dir(cfg, tid)
         img = read_png(d / "crops" / f"{f:05d}_real.png", cv2.IMREAD_COLOR)
         pr = read_png(d / "parse" / f"{f:05d}_real.png", cv2.IMREAD_UNCHANGED)
-        for m in fr_val[(fr_val.tid == tid) & (fr_val.frame_idx == f) & fr_val.src.isin(cfg.methods)].src:
+        g = fr_val[(fr_val.tid == tid) & (fr_val.frame_idx == f) & fr_val.keep]
+        us = _usable(g, tid, mis, cfg)
+        for m in us:
+            p = sample_plan(index, tid, f, us, np.random.default_rng(item_seed(tid, f, m, "b5")), cfg, method=m)
             pf = read_png(d / "parse" / f"{f:05d}_{m}.png", cv2.IMREAD_UNCHANGED)
             de = read_png(d / "de" / f"{f:05d}_{m}.png", cv2.IMREAD_UNCHANGED)
             labels = build_regions(pr, pf, EYE_DIST_336, c, cfg).labels
-            write_png(odir / f"{tid}_{f:05d}_{m}.png", draw_regions(img, labels, dm_mask(de, tau, cfg.de_scale)))
+            m0 = build_m0(pr, pf, de, p.regions, tau, c, cfg) if p else None
+            write_png(odir / f"{tid}_{f:05d}_{m}.png", draw_regions(img, labels, m0))
+
+
+def _reusable(cfg, sel: Path) -> bool:
+    if not all((sel / n).exists() for n in ("cells.parquet", "tau.json", "misaligned.json")):
+        return False
+    h = pd.read_parquet(sel / "cells.parquet", columns=["config_hash"]).config_hash
+    return bool(len(h)) and bool((h == stage_hash(cfg, "select")).all())
+
+
+def run_select(cfg: Config, force: bool = False) -> dict:
+    sel = Path(cfg.out_root) / "select"
+    frames = load_frames(cfg)
+    c = float(cfg.boundary_c)
+    reused = (not force) and _reusable(cfg, sel)
+    if reused:
+        progress.phase("select", "dùng lại cells.parquet, tau.json, misaligned.json (hash select khớp)")
+        tau = json.loads((sel / "tau.json").read_text(encoding="utf-8"))["tau"]
+        mis = pd.DataFrame(json.loads((sel / "misaligned.json").read_text(encoding="utf-8")),
+                           columns=["tid", "method"])
+        cells = pd.read_parquet(sel / "cells.parquet")
+    else:
+        progress.phase("select", "kiểm cặp (video, method) lệch hàng")
+        mis = misaligned_pairs(frames, cfg)
+        write_json_atomic([[t, m] for t, m in zip(mis.tid, mis.method)], sel / "misaligned.json")
+        fr_ok = _drop_pairs(frames, mis)
+        progress.phase("select", "tính τ trên val")
+        tau = compute_tau(fr_ok[fr_ok.subset == "val"], cfg)
+        write_json_atomic({"tau": tau, "percentile": cfg.tau_percentile}, sel / "tau.json")
+        progress.phase("select", f"τ = {tau:.3f}; c = {c}; tính ô cho mọi mẫu (train/val/test)")
+        cells = compute_cells(cfg, tau, c, fr_ok)
+        cells["config_hash"] = stage_hash(cfg, "select")
+        write_parquet_atomic(cells, sel / "cells.parquet")
+    write_json_atomic({"c": c}, sel / "boundary_c.json")
+    misset = set(zip(mis.tid, mis.method))
+    cells_val = cells[cells.subset == "val"]
+    index = CellIndex.from_cells(cells_val, cfg)
+    fr_val = frames[frames.subset == "val"]
+    progress.phase("select", "mô phỏng bốc mẫu trên val (B4)")
+    sim = simulate_plans(cfg, index, fr_val, misset, "b4")
+    progress.phase("select", "vẽ overlay kiểm tay")
+    _overlays(cfg, fr_val, index, misset, tau, c, sel / "overlays")
+    (sel / "report.md").write_text(_report(cfg, tau, c, mis, cells_val, sim, reused), encoding="utf-8")
+    return {"tau": float(tau), "c": c, "reused": reused}
+
+
+def adopt_legacy(cfg: Config, config_path: Path) -> None:
+    """Nhận cells.parquet tính bằng định nghĩa hash select cũ (commit 2f46860), nếu số đo chắc chắn trùng config."""
+    sel = Path(cfg.out_root) / "select"
+    p = sel / "cells.parquet"
+    for need in (p, sel / "tau.json", sel / "misaligned.json"):
+        if not need.exists():
+            raise AdoptError(f"Không thấy {need.name} ở {sel}; không có gì để nhận")
+    cells = pd.read_parquet(p)
+    miss = [k for k in REQUIRED_COLS if k not in cells.columns]
+    if miss:
+        raise AdoptError(f"cells.parquet thiếu cột {miss}; cần chạy lại select --force")
+    old = legacy_select_hash(config_path)
+    stored = sorted(set(cells.config_hash))
+    if stored != [old]:
+        raise AdoptError(f"hash trong cells.parquet {stored} ≠ hash kiểu cũ {old} tính từ {config_path}: config "
+                         "đã đổi kể từ lần select đó; chạy lại select --force")
+    bc = sel / "boundary_c.json"
+    c_old = json.loads(bc.read_text(encoding="utf-8")).get("c") if bc.exists() else None
+    if c_old is None or abs(float(c_old) - float(cfg.boundary_c)) > 1e-9:
+        raise AdoptError(f"boundary_c trong config ({cfg.boundary_c}) ≠ c của lần select cũ ({c_old})")
+    cells["config_hash"] = stage_hash(cfg, "select")
+    write_parquet_atomic(cells, p)
+    write_json_atomic({"c": float(cfg.boundary_c)}, bc)

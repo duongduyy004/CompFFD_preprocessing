@@ -24,25 +24,20 @@ from .guards import assert_subset
 from .io_utils import atomic_write_bytes, read_png, write_parquet_atomic
 from .labels import PLURAL, REGION_NAME, XID_SENTENCE, region_labels, template_text
 from .regions import REGIONS, build_regions, geo_iou, region_mask
-from .select_cells import SelectionError, StaleArtifactError, load_frames
+from .select_cells import StaleArtifactError, load_frames
 from .video import keep_evenly
 
 
 def _load_select(cfg: Config) -> dict:
     sel = Path(cfg.out_root) / "select"
     rd = lambda n: json.loads((sel / n).read_text(encoding="utf-8"))  # noqa: E731
-    vc = rd("valid_cells.json")
-    if vc.get("stopped"):
-        raise SelectionError("select đã dừng (quá ít ô holdable); xem select/report.md trước khi render/train")
     cells = pd.read_parquet(sel / "cells.parquet")
     want = stage_hash(cfg, "select")
     if len(cells) and not (cells.config_hash == want).all():
         raise StaleArtifactError(f"select/ được tạo với config khác (hash {cells.config_hash.iloc[0]} ≠ {want}); "
-                                 "chạy lại select trước khi render/train")
+                                 "chạy lại select (hoặc select --adopt-legacy) trước khi render/train")
     return {"tau": rd("tau.json")["tau"], "c": rd("boundary_c.json")["c"],
-            "valid": [tuple(x) for x in vc["valid"]], "flags": vc.get("flags", {}),
-            "misaligned": {tuple(x) for x in rd("misaligned.json")},
-            "cells": cells}
+            "misaligned": {tuple(x) for x in rd("misaligned.json")}, "cells": cells}
 
 
 def render_subset(cfg: Config, subset: str) -> Path:
