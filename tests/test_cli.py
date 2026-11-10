@@ -52,17 +52,29 @@ def test_runinfo(tmp_path):
     assert j["stages"]["extract"]["config_hash"] and "numpy" in j["stages"]["extract"]["versions"]
 
 
+def test_runinfo_smoke_uses_extract_hash(tmp_path):
+    from compsynth_ff.config import load_config, stage_hash
+
+    cfg = load_config(_cfg_file(tmp_path))
+    j = json.loads(write_runinfo(cfg, "smoke").read_text(encoding="utf-8"))
+    assert j["stages"]["smoke"]["config_hash"] == stage_hash(cfg, "extract")  # smoke chạy extract
+
+
 @pytest.mark.gpu
 def test_real_models_one_frame():
     root = os.environ.get("FFPP_ROOT")
     if not root:
         pytest.skip("đặt FFPP_ROOT")
-    from compsynth_ff.align import RetinaFaceDetector
+    from compsynth_ff.align import RetinaFaceDetector, similarity_to_template, warp
     from compsynth_ff.parsing import BiSeNetParser
     from compsynth_ff.video import read_frames
 
     img = read_frames(Path(root) / "original" / "000.mp4", [0])[0]
     dets = RetinaFaceDetector().detect(img)
     assert len(dets) >= 1
-    lab = BiSeNetParser().parse([img])[0]
-    assert (lab == 1).any() and (lab == 10).any()
+    # BiSeNet chạy trên crop đã căn (như extract), không chạy trên nguyên frame
+    main = max(dets, key=lambda d: (d.box[2] - d.box[0]) * (d.box[3] - d.box[1]))
+    crop = warp(img, similarity_to_template(main.kps), 336)
+    lab = BiSeNetParser().parse([crop])[0]
+    assert lab.shape == (336, 336)
+    assert (lab == 1).mean() > 0.05 and (lab == 10).mean() > 0.005  # skin, nose

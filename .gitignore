@@ -22,6 +22,7 @@ config.yaml
 # Dữ liệu và output pipeline (không commit; ffpp_splits/ vẫn được theo dõi)
 out/
 outputs/
+result/
 *.mp4
 *.parquet
 

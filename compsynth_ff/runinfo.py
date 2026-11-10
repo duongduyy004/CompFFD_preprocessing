@@ -45,7 +45,7 @@ def _gpu() -> str:
 def write(cfg: Config, stage: str) -> Path:
     p = Path(cfg.out_root) / "run_info.json"
     info = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {"stages": {}}
-    hs = stage if stage in ("extract", "select", "render") else "render"
+    hs = {"smoke": "extract"}.get(stage, stage if stage in ("extract", "select", "render") else "render")
     info["stages"][stage] = {
         "time": _dt.datetime.now().isoformat(timespec="seconds"), "python": platform.python_version(),
         "versions": {m: _ver(m) for m in ("numpy", "cv2", "pandas", "torch", "facexlib", "sklearn")},
