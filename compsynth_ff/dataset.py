@@ -1,11 +1,10 @@
 """P8: dữ liệu cho train/eval. Lõi numpy (test được không cần torch) + wrapper torch mỏng.
 
 Trạng thái: chưa chạy thử trên FF++.
-- TrainCore / TrainDataset: real:fake = 1:1; fake ghép online từ ô được phép (ô seen của split, hoặc mọi ô hợp lệ
-  khi split_path=None — arm augmentation của detector); ô gán bằng permuted block trong từng video; rho > 0 thay
-  real bằng A0-FF (điều kiện I1). Chỉ video train chính thức.
-- EvalCore / EvalDataset: đọc ảnh đã render (val/test). Ảnh tách khỏi targets. xid=True đọc đối chứng XID.
-- FFppRawCore / FFppRawDataset: crop real + 5 fake gốc FF++ theo frame keep (train/val/test); targets có frame_idx, video_id.
+- TrainCore / TrainDataset (spec augmentation 11/11 §4.1): real:fake = 1:1; mục fake = ảnh ghép do sampler bốc
+  (cùng logic với render và detector), hoặc fake gốc khi không bốc được mask (fallback). Chỉ video train chính thức.
+- EvalCore / EvalDataset: đọc ảnh đã render (val/test); dừng khi manifest được render với config khác.
+- FFppRawCore / FFppRawDataset: crop real + 5 fake gốc FF++ theo frame keep (train/val/test).
 """
 from __future__ import annotations
 
@@ -16,18 +15,19 @@ import cv2
 import numpy as np
 
 from .align import EYE_DIST_336
-from .composite import composite, item_seed, jpeg, pick_borrowed_method, sample_sigma_q
-from .config import Config
-from .diff import dm_mask
+from .composite import composite, item_seed, jpeg, sample_sigma_q
+from .config import Config, stage_hash
 from .extract import target_dir
-from .guards import LeakageError, assert_seen, assert_subset
+from .guards import assert_subset
 from .io_utils import read_png
 from .labels import L1_CODE, region_labels
-from .regions import REGIONS, build_regions, region_mask
+from .regions import REGIONS, build_regions
 from .render_eval import _load_select
-from .select_cells import load_frames
+from .sampler import CellIndex, MaskSample, build_m0, sample_plan
+from .select_cells import StaleArtifactError, load_frames
 
-L0_CODE = {"real": 0, "fake": 1, "a0ff": 0, "xid": 1}  # xid: dương tính của AUC(real vs XID)
+L0_CODE = {"real": 0, "fake": 1}
+MAX_FRAME_TRIES = 30
 
 
 def _l1_array(l1: dict) -> np.ndarray:
@@ -35,135 +35,110 @@ def _l1_array(l1: dict) -> np.ndarray:
 
 
 class TrainCore:
-    """Public contract (dùng lại bởi detector): thuộc tính `real_frames` (list (tid, frame_idx) real, đã sort) và
-    `allowed` (set (region, method) được phép); phương thức usable, cell_ok, cell_masks, read_crop."""
+    """Public contract (detector dùng): real_frames, usable, read_crop, sample_mask, compose."""
 
-    def __init__(self, cfg: Config, split_path: Path | None = None, rho: float = 0.0, epoch: int = 0):
-        self.cfg, self.rho = cfg, float(rho)
+    def __init__(self, cfg: Config, epoch: int = 0):
+        self.cfg = cfg
         S = _load_select(cfg)
         self.tau, self.c, self.mis = S["tau"], S["c"], S["misaligned"]
-        valid = set(S["valid"])
-        if split_path is not None:
-            sp = json.loads(Path(split_path).read_text(encoding="utf-8"))
-            seen = {tuple(x) for x in sp["seen"]}
-            unseen = {tuple(x) for x in sp["unseen"]}
-            if seen & unseen:
-                raise LeakageError(f"Split {split_path}: ô vừa seen vừa unseen {sorted(seen & unseen)}")
-            self.allowed = seen & valid
-        else:
-            self.allowed = valid
         fr = load_frames(cfg)
         fr = fr[(fr.subset == "train") & fr.keep]
         for s in fr.subset.unique():
             assert_subset(s, {"train"}, "TrainCore")
         cells = S["cells"]
-        self.cells = cells[cells.subset == "train"].set_index(["tid", "frame_idx", "method", "region"])
+        self.index = CellIndex.from_cells(cells[cells.subset == "train"], cfg)
         self.present = {(t, int(f)): sorted(set(g.src) & set(cfg.methods))
                         for (t, f), g in fr.groupby(["tid", "frame_idx"])}
         self.real_frames = sorted((t, int(f)) for t, f in fr[fr.src == "real"][["tid", "frame_idx"]].itertuples(index=False))
-        self.set_epoch(epoch)
-
-    def usable(self, tid, f):
-        return [m for m in self.present.get((tid, f), []) if (tid, m) not in self.mis]
-
-    def cell_ok(self, tid, f, m, r):
-        try:
-            c = self.cells.loc[(tid, f, m, r)]
-        except KeyError:
-            return False
-        return (not bool(c.lost)) and float(c.o_r) >= self.cfg.o_r_min and float(c.geo_iou) >= self.cfg.geo_iou_min
+        self.epoch = int(epoch)
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
-        by_vid: dict = {}
-        for t, f in self.real_frames:
-            by_vid.setdefault(t, []).append(f)
-        assign = []
-        for t in sorted(by_vid):
-            rng = np.random.default_rng(item_seed(t, "assign", str(self.epoch)))
-            block = sorted(self.allowed)
-            block = [block[i] for i in rng.permutation(len(block))]
-            p = 0
-            for f in by_vid[t]:
-                us = set(self.usable(t, f))
-                for k in range(len(block)):
-                    r, m = block[(p + k) % len(block)]
-                    if m in us and self.cell_ok(t, f, m, r):
-                        assert_seen((r, m), self.allowed)
-                        assign.append((t, f, r, m))
-                        p = (p + k + 1) % len(block)
-                        break
-        if not assign:
-            raise LeakageError("Không có mẫu fake nào hợp lệ cho tập ô được phép")
-        self.fake_slots = assign
 
     def __len__(self) -> int:
         return 2 * len(self.real_frames)
 
-    def _imgs(self, tid, f, src):
-        d = target_dir(self.cfg, tid)
-        return (read_png(d / "crops" / f"{f:05d}_{src}.png", cv2.IMREAD_COLOR),
-                read_png(d / "parse" / f"{f:05d}_{src}.png", cv2.IMREAD_UNCHANGED) if src != "reenc" else None,
-                read_png(d / "de" / f"{f:05d}_{src}.png", cv2.IMREAD_UNCHANGED) if src not in ("real",) else None)
+    def usable(self, tid, f) -> list:
+        return [m for m in self.present.get((tid, f), []) if (tid, m) not in self.mis]
+
+    def _png(self, tid, f, sub, src, flag):
+        return read_png(target_dir(self.cfg, tid) / sub / f"{f:05d}_{src}.png", flag)
 
     def read_crop(self, tid, f, src) -> np.ndarray:
         """Crop BGR uint8 của (tid, frame f, nguồn src: 'real' | method | 'reenc')."""
-        return self._imgs(tid, f, src)[0]
+        return self._png(tid, f, "crops", src, cv2.IMREAD_COLOR)
 
-    def cell_masks(self, tid, f, r, m):
-        """(region_mask(labels, r), dm_mask(de, tau, de_scale)) bool, cỡ crop, cho ô (r, m) của frame (tid, f)."""
-        _, pr, _ = self._imgs(tid, f, "real")
-        _, pf, de = self._imgs(tid, f, m)
-        labels = build_regions(pr, pf, EYE_DIST_336, self.c, self.cfg).labels
-        return region_mask(labels, r), dm_mask(de, self.tau, self.cfg.de_scale)
+    def read_parse(self, tid, f, src) -> np.ndarray:
+        return self._png(tid, f, "parse", src, cv2.IMREAD_UNCHANGED)
 
-    def _compose(self, tid, f, r, m, src_name, label, rng):
-        real, pr, _ = self._imgs(tid, f, "real")
-        _, pf, de = self._imgs(tid, f, m)
-        src = self._imgs(tid, f, src_name)[0]
+    def read_de(self, tid, f, m) -> np.ndarray:
+        return self._png(tid, f, "de", m, cv2.IMREAD_UNCHANGED)
+
+    def sample_mask(self, tid, f, rng: np.random.Generator, method: str | None = None) -> MaskSample | None:
+        plan = sample_plan(self.index, tid, f, self.usable(tid, f), rng, self.cfg, method=method)
+        if plan is None:
+            return None
+        m0 = build_m0(self.read_parse(tid, f, "real"), self.read_parse(tid, f, plan.method),
+                      self.read_de(tid, f, plan.method), plan.regions, self.tau, self.c, self.cfg)
+        return MaskSample(plan.method, plan.regions, m0, float(m0.sum()) / m0.size)
+
+    def compose(self, tid, f, ms: MaskSample, rng: np.random.Generator) -> tuple:
+        """(ảnh ghép BGR uint8 đã JPEG, M float). σ, q bốc từ rng trước khi ghép."""
         sigma, q = sample_sigma_q(rng, EYE_DIST_336, self.cfg)
-        labels = build_regions(pr, pf, EYE_DIST_336, self.c, self.cfg).labels
-        rm, dm = self.cell_masks(tid, f, r, m)
-        img, M = composite(real, src, rm, dm, sigma, q)
-        return img, M, region_labels(labels, M, r, label, self.cfg)
+        return composite(self.read_crop(tid, f, "real"), self.read_crop(tid, f, ms.method), ms.M0, ms.M0, sigma, q)
+
+    def _fake_frame(self, k: int, rng) -> tuple:
+        t, f = self.real_frames[k]
+        for _ in range(MAX_FRAME_TRIES):
+            if self.usable(t, f):
+                return t, f
+            t, f = self.real_frames[int(rng.integers(0, len(self.real_frames)))]
+        raise RuntimeError(f"Không tìm được frame train có method dùng được sau {MAX_FRAME_TRIES} lần")
 
     def __getitem__(self, i: int) -> dict:
         k = i // 2
-        if i % 2 == 1:
-            t, f, r, m = self.fake_slots[k % len(self.fake_slots)]
-            rng = np.random.default_rng(item_seed(t, f, f"{r}|{m}", "train", str(self.epoch), str(i)))
-            img, M, l1 = self._compose(t, f, r, m, m, m, rng)
-            return {"image": img, "targets": {"L0": 1, "L1": _l1_array(l1), "mask": M, "cell": f"{r}|{m}", "borrowed": ""}}
-        t, f = self.real_frames[k]
-        rng = np.random.default_rng(item_seed(t, f, "real", "train", str(self.epoch), str(i)))
-        if self.rho > 0 and rng.random() < self.rho and (t, "reenc") not in self.mis:
-            us = self.usable(t, f)
-            for _ in range(30):
-                r = REGIONS[int(rng.integers(0, len(REGIONS)))]
-                if not us:
-                    break
-                bm = pick_borrowed_method(rng, us)
-                if (r, bm) in self.allowed and self.cell_ok(t, f, bm, r):  # không mượn hình dạng mask của ô unseen
-                    img, M, l1 = self._compose(t, f, r, bm, "reenc", "a0ff", rng)
-                    return {"image": img, "targets": {"L0": 0, "L1": _l1_array(l1), "mask": M, "cell": "a0ff",
-                                                      "borrowed": f"{r}|{bm}"}}
-        real, pr, _ = self._imgs(t, f, "real")
-        _, q = sample_sigma_q(rng, EYE_DIST_336, self.cfg)
-        lab = build_regions(pr, pr, EYE_DIST_336, self.c, self.cfg).labels
-        z = np.zeros(real.shape[:2], np.float32)
-        l1 = region_labels(lab, z, None, "pristine", self.cfg)
-        return {"image": jpeg(real, q), "targets": {"L0": 0, "L1": _l1_array(l1), "mask": z, "cell": "real", "borrowed": ""}}
+        if i % 2 == 0:
+            t, f = self.real_frames[k]
+            rng = np.random.default_rng(item_seed(t, f, "real", "train", str(self.epoch), str(i)))
+            real, pr = self.read_crop(t, f, "real"), self.read_parse(t, f, "real")
+            _, q = sample_sigma_q(rng, EYE_DIST_336, self.cfg)
+            z = np.zeros(real.shape[:2], np.float32)
+            lab = build_regions(pr, pr, EYE_DIST_336, self.c, self.cfg).labels
+            l1 = region_labels(lab, z, (), "pristine", self.cfg)
+            return {"image": jpeg(real, q), "targets": {"L0": 0, "L1": _l1_array(l1), "mask": z, "method": "",
+                                                        "regions": "", "fallback": False}}
+        t0, f0 = self.real_frames[k]
+        rng = np.random.default_rng(item_seed(t0, f0, "fake", "train", str(self.epoch), str(i)))
+        t, f = self._fake_frame(k, rng)
+        us = self.usable(t, f)
+        m = str(us[int(rng.integers(0, len(us)))])
+        ms = self.sample_mask(t, f, rng, method=m)
+        if ms is None:
+            _, q = sample_sigma_q(rng, EYE_DIST_336, self.cfg)
+            src = self.read_crop(t, f, m)
+            l1 = {r: "ignore" for r in REGIONS}
+            return {"image": jpeg(src, q), "targets": {"L0": 1, "L1": _l1_array(l1),
+                                                       "mask": np.zeros(src.shape[:2], np.float32), "method": m,
+                                                       "regions": "", "fallback": True}}
+        img, M = self.compose(t, f, ms, rng)
+        lab = build_regions(self.read_parse(t, f, "real"), self.read_parse(t, f, m), EYE_DIST_336, self.c,
+                            self.cfg).labels
+        l1 = region_labels(lab, M, ms.regions, m, self.cfg)
+        return {"image": img, "targets": {"L0": 1, "L1": _l1_array(l1), "mask": M, "method": m,
+                                          "regions": "+".join(ms.regions), "fallback": False}}
 
 
 class EvalCore:
-    def __init__(self, cfg: Config, subset: str, xid: bool = False):
-        """xid=True: đọc đối chứng ghép chéo danh tính (manifest_xid.parquet) thay cho manifest chính."""
+    def __init__(self, cfg: Config, subset: str):
         assert_subset(subset, {"val", "test"}, "EvalDataset")
         import pandas as pd
 
         self.cfg = cfg
-        name = "manifest_xid.parquet" if xid else "manifest.parquet"
-        self.man = pd.read_parquet(Path(cfg.out_root) / "eval" / subset / name)
+        self.man = pd.read_parquet(Path(cfg.out_root) / "eval" / subset / "manifest.parquet")
+        want = stage_hash(cfg, "render")
+        if len(self.man) and not (self.man.config_hash == want).all():
+            raise StaleArtifactError(f"eval/{subset} được render với config khác (hash "
+                                     f"{self.man.config_hash.iloc[0]} ≠ {want}); chạy lại render --subset {subset}")
 
     def __len__(self) -> int:
         return len(self.man)

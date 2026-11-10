@@ -1,3 +1,4 @@
+import dataclasses
 import json
 
 import numpy as np
@@ -5,12 +6,14 @@ import pytest
 
 from conftest import fake_reenc, make_cfg
 from synth import FakeDetector, FakeParser
+import compsynth_ff.dataset as D
 from compsynth_ff.dataset import EvalCore, FFppRawCore, TrainCore
 from compsynth_ff.extract import run_extract
 from compsynth_ff.guards import LeakageError
 from compsynth_ff.pairs import discover_targets
 from compsynth_ff.render_eval import render_subset
-from compsynth_ff.select_cells import run_select
+from compsynth_ff.sampler import CellIndex, build_m0, sample_plan
+from compsynth_ff.select_cells import StaleArtifactError, run_select
 
 
 @pytest.fixture(scope="module")
@@ -22,75 +25,97 @@ def ready_cfg(synth_root, tmp_path_factory):
     return cfg
 
 
-def _split(cfg, name="FF-01"):
-    return cfg.out_root / "splits" / f"{name}.json"
+def test_traincore_balance_keys_train_only(ready_cfg):
+    from compsynth_ff.select_cells import load_frames
 
-
-def _seen(cfg, name="FF-01"):
-    j = json.loads(_split(cfg, name).read_text(encoding="utf-8"))
-    return {f"{r}|{m}" for r, m in j["seen"]}
-
-
-def test_only_seen_cells_and_balance(ready_cfg):
-    ds = TrainCore(ready_cfg, _split(ready_cfg))
-    items = [ds[i] for i in range(len(ds))]
-    cells = {it["targets"]["cell"] for it in items[1::2]}
-    assert cells and cells <= _seen(ready_cfg)
-    assert sum(it["targets"]["L0"] for it in items) == len(ds) // 2
+    ds = TrainCore(ready_cfg)
+    fr = load_frames(ready_cfg)
+    train = set(fr[fr.subset == "train"].tid)
+    assert {t for t, _ in ds.real_frames} <= train
+    items = [ds[i] for i in range(min(len(ds), 40))]
+    assert sum(it["targets"]["L0"] for it in items) == len(items) // 2
+    assert len({tuple(sorted(it["targets"])) for it in items}) == 1
+    assert set(items[0]["targets"]) == {"L0", "L1", "mask", "method", "regions", "fallback"}
     it = items[1]
-    assert it["image"].shape == (336, 336, 3) and it["image"].dtype == np.uint8
-    assert it["targets"]["L1"].shape == (5,) and it["targets"]["mask"].shape == (336, 336)
+    assert it["image"].shape == (336, 336, 3) and it["image"].dtype == np.uint8 and it["targets"]["L1"].shape == (5,)
 
 
-def test_augmentation_mode_uses_all_valid(ready_cfg):
-    valid = {f"{r}|{m}" for r, m in json.loads((ready_cfg.out_root / "select/valid_cells.json").read_text())["valid"]}
-    ds = TrainCore(ready_cfg, None)
-    cells = {ds[i]["targets"]["cell"] for i in range(1, len(ds), 2)}
-    assert cells <= valid and not cells <= _seen(ready_cfg)
+def test_sample_mask_matches_table(ready_cfg):
+    ds = TrainCore(ready_cfg)
+    hits = 0
+    for t, f in ds.real_frames[:20]:
+        us = ds.usable(t, f)
+        if not us:
+            continue
+        ms = ds.sample_mask(t, f, np.random.default_rng(3))
+        plan = sample_plan(ds.index, t, f, us, np.random.default_rng(3), ready_cfg)
+        assert (ms is None) == (plan is None)
+        if ms is None:
+            continue
+        hits += 1
+        assert (ms.method, ms.regions) == (plan.method, plan.regions)
+        assert int(ms.M0.sum()) == plan.area and ms.m0_frac == pytest.approx(plan.area / 336 ** 2)
+        assert (ms.M0 == build_m0(ds.read_parse(t, f, "real"), ds.read_parse(t, f, ms.method),
+                                  ds.read_de(t, f, ms.method), ms.regions, ds.tau, ds.c, ready_cfg)).all()
+    assert hits > 0
 
 
-def test_epoch_changes_assignment_deterministically(ready_cfg):
-    a = TrainCore(ready_cfg, _split(ready_cfg), epoch=0)
-    b = TrainCore(ready_cfg, _split(ready_cfg), epoch=0)
-    assert [a[i]["targets"]["cell"] for i in range(1, 21, 2)] == [b[i]["targets"]["cell"] for i in range(1, 21, 2)]
-    b.set_epoch(1)
-    assert [a[i]["targets"]["cell"] for i in range(1, 61, 2)] != [b[i]["targets"]["cell"] for i in range(1, 61, 2)]
+def test_fallback_when_no_mask(ready_cfg, monkeypatch):
+    ds = TrainCore(ready_cfg)
+    monkeypatch.setattr(D, "sample_plan", lambda *a, **k: None)
+    seen = []
+    real_jpeg = D.jpeg
+    monkeypatch.setattr(D, "jpeg", lambda img, q: (seen.append(img.copy()), real_jpeg(img, q))[1])
+    it = ds[1]
+    t, f = ds.real_frames[0]
+    assert it["targets"]["fallback"] is True and it["targets"]["L0"] == 1
+    assert it["targets"]["method"] in ds.usable(t, f) and it["targets"]["regions"] == ""
+    assert np.array_equal(seen[-1], ds.read_crop(t, f, it["targets"]["method"]))
 
 
-def test_rho_replaces_reals(ready_cfg):
-    ds = TrainCore(ready_cfg, _split(ready_cfg), rho=0.5)
-    k = [ds[i]["targets"]["cell"] == "a0ff" for i in range(0, len(ds), 2)]
-    assert 0.3 < np.mean(k) < 0.7
-    assert all(ds[i]["targets"]["L0"] == 0 for i in range(0, len(ds), 2))
-
-
-def test_a0ff_borrows_only_allowed_cells(ready_cfg):
-    ds = TrainCore(ready_cfg, _split(ready_cfg), rho=1.0)
-    bor = [ds[i]["targets"].get("borrowed") for i in range(0, len(ds), 2)]
-    bor = [b for b in bor if b]
-    assert bor and set(bor) <= _seen(ready_cfg)
+def test_frame_with_no_usable_method_resamples(ready_cfg, monkeypatch):
+    ds = TrainCore(ready_cfg)
+    t0, f0 = ds.real_frames[0]
+    orig = ds.usable
+    monkeypatch.setattr(ds, "usable", lambda t, f: [] if (t, f) == (t0, f0) else orig(t, f))
+    assert ds[1]["targets"]["L0"] == 1
+    monkeypatch.setattr(ds, "usable", lambda t, f: [])
+    with pytest.raises(RuntimeError):
+        ds[1]
 
 
 def test_stale_select_artifacts_raise(ready_cfg):
-    import dataclasses
-
-    from compsynth_ff.render_eval import render_subset
-    from compsynth_ff.select_cells import StaleArtifactError
-
-    cfg2 = dataclasses.replace(ready_cfg, o_r_min=0.4)
+    cfg2 = dataclasses.replace(ready_cfg, boundary_c=0.15)
     with pytest.raises(StaleArtifactError):
-        TrainCore(cfg2, _split(ready_cfg))
+        TrainCore(cfg2)
     with pytest.raises(StaleArtifactError):
         render_subset(cfg2, "val")
 
 
-def test_split_with_overlap_raises(ready_cfg, tmp_path):
-    j = json.loads(_split(ready_cfg).read_text(encoding="utf-8"))
-    j["seen"] = j["seen"] + j["unseen"][:1]
-    p = tmp_path / "bad.json"
-    p.write_text(json.dumps(j), encoding="utf-8")
-    with pytest.raises(LeakageError):
-        TrainCore(ready_cfg, p)
+def test_eval_core_stale_manifest(ready_cfg, tmp_path):
+    import shutil
+
+    import pandas as pd
+
+    out = tmp_path / "out"
+    shutil.copytree(ready_cfg.out_root, out)
+    cfg = dataclasses.replace(ready_cfg, out_root=out)
+    mp = out / "eval/val/manifest.parquet"
+    man = pd.read_parquet(mp)
+    man["config_hash"] = "deadbeef0000"
+    man.to_parquet(mp, index=False)
+    with pytest.raises(StaleArtifactError):
+        EvalCore(cfg, "val")
+
+
+def test_torch_wrappers(ready_cfg):
+    torch = pytest.importorskip("torch")
+    from compsynth_ff.dataset import EvalDataset, TrainDataset
+
+    x = TrainDataset(ready_cfg)[1]
+    assert x["image"].shape == (3, 336, 336) and x["image"].dtype == torch.float32 and 0 <= x["image"].min()
+    assert x["targets"]["L1"].dtype == torch.long
+    assert EvalDataset(ready_cfg, "val")[0]["image"].shape == (3, 336, 336)
 
 
 def test_eval_core(ready_cfg):
@@ -138,22 +163,6 @@ def test_ffpp_raw_core(ready_cfg):
     assert all((t["L0"] == 0) == (t["method"] == "real") for t in labs)
 
 
-def test_torch_wrappers(ready_cfg):
-    torch = pytest.importorskip("torch")
-    from compsynth_ff.dataset import EvalDataset, TrainDataset
-
-    x = TrainDataset(ready_cfg, _split(ready_cfg))[1]
-    assert x["image"].shape == (3, 336, 336) and x["image"].dtype == torch.float32 and 0 <= x["image"].min()
-    assert x["targets"]["L1"].dtype == torch.long
-    assert EvalDataset(ready_cfg, "val")[0]["image"].shape == (3, 336, 336)
-
-
-def test_train_targets_same_keys(ready_cfg):
-    ds = TrainCore(ready_cfg, _split(ready_cfg), rho=0.5)
-    keys = {tuple(sorted(ds[i]["targets"])) for i in range(0, 40)}
-    assert len(keys) == 1
-
-
 def test_ffpp_raw_core_test_subset_and_ids(ready_cfg):
     ds = FFppRawCore(ready_cfg, "test")
     assert len(ds) > 0
@@ -167,42 +176,3 @@ def test_ffpp_raw_core_test_subset_and_ids(ready_cfg):
     assert any(t["tid"] == "005" and t["method"] == "DF" for t in tg)
 
 
-def test_traincore_public_cell_api(ready_cfg):
-    from compsynth_ff.composite import composite, item_seed, sample_sigma_q
-    from compsynth_ff.align import EYE_DIST_336
-    from compsynth_ff.labels import region_labels  # noqa: F401
-
-    ds = TrainCore(ready_cfg, _split(ready_cfg))
-    t, f, r, m = ds.fake_slots[0]
-    assert ds.cell_ok(t, f, m, r) and m in ds.usable(t, f)
-    assert (r, m) in ds.allowed and (t, f) in ds.real_frames
-    rm, dm = ds.cell_masks(t, f, r, m)
-    crop = ds.read_crop(t, f, "real")
-    assert crop.shape == (336, 336, 3) and crop.dtype == np.uint8
-    assert rm.dtype == bool and dm.dtype == bool and rm.shape == dm.shape == crop.shape[:2]
-    assert not ds.cell_ok(t, f, m, "no_such_region")
-    # đường _compose == composite dựng từ cell_masks
-    rng = np.random.default_rng(item_seed("x"))
-    img, M, _ = ds._compose(t, f, r, m, m, m, np.random.default_rng(item_seed("x")))
-    sigma, q = sample_sigma_q(rng, EYE_DIST_336, ds.cfg)
-    img2, M2 = composite(crop, ds.read_crop(t, f, m), rm, dm, sigma, q)
-    assert (img == img2).all() and (M == M2).all()
-
-
-def test_traincore_cell_ok_rejects_geo_mismatch(ready_cfg):
-    ds = TrainCore(ready_cfg, _split(ready_cfg))
-    t, f, r, m = ds.fake_slots[0]
-    assert ds.cell_ok(t, f, m, r)
-    ds.cells.loc[(t, f, m, r), "geo_iou"] = ready_cfg.geo_iou_min - 0.01
-    assert not ds.cell_ok(t, f, m, r)
-
-
-def test_eval_core_xid(ready_cfg):
-    from compsynth_ff.labels import L1_CODE
-
-    ev = EvalCore(ready_cfg, "val", xid=True)
-    assert len(ev) > 0
-    it, m = ev[0], ev.meta(0)
-    assert m["kind"] == "xid" and it["targets"]["L0"] == 1
-    assert it["targets"]["L1"][["eyes", "nose", "mouth", "skin", "boundary"].index(m["region"])] == L1_CODE["xid"]
-    assert all(EvalCore(ready_cfg, "val").meta(i)["kind"] != "xid" for i in range(3))
