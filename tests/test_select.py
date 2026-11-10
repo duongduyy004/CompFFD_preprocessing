@@ -124,9 +124,9 @@ def test_adopt_legacy_ok_and_mismatch(selected, tmp_path):
 
     _make_legacy(cfg, good)
     (tmp_path / "b").mkdir()
-    bad = _yaml(cfg, tmp_path / "b", "o_r_min: 0.25\n")
-    with pytest.raises(AdoptError, match="hash"):
-        adopt_legacy(cfg, bad)
+    bad = _yaml(cfg, tmp_path / "b", "tau_percentile: 98\n")  # trường ĐO khác → không nhận
+    with pytest.raises(AdoptError, match="trường đo"):
+        adopt_legacy(dataclasses.replace(cfg, tau_percentile=98.0), bad)
     _make_legacy(cfg, good, c=0.15)
     with pytest.raises(AdoptError, match="boundary_c"):
         adopt_legacy(cfg, good)
@@ -154,3 +154,41 @@ def test_select_reports_phases(selected, tmp_path, capsys):
     err = capsys.readouterr().err
     for s in ("lệch hàng", "τ", "tính ô", "overlay"):
         assert s in err, s
+
+
+def test_adopt_legacy_idempotent(selected, tmp_path):
+    """Final I1: adopt thành công rồi chạy lại cùng lệnh không được báo lỗi/khuyên --force."""
+    cfg = _copy(selected[0], tmp_path)
+    good = _yaml(cfg, tmp_path)
+    _make_legacy(cfg, good)
+    adopt_legacy(cfg, good)
+    adopt_legacy(cfg, good)
+    cells = pd.read_parquet(cfg.out_root / "select/cells.parquet")
+    assert (cells.config_hash == stage_hash(cfg, "select")).all()
+
+
+def test_run_select_refuses_mismatched_cells(selected, tmp_path, monkeypatch):
+    """Final I1: cells.parquet có hash khác (vd file 10/11 chưa adopt) → dừng, gợi ý --adopt-legacy/--force,
+    không tự tính lại 3,5 giờ và không ghi đè tau/misaligned."""
+    cfg = _copy(selected[0], tmp_path)
+    good = _yaml(cfg, tmp_path)
+    _make_legacy(cfg, good)
+    tau_before = (cfg.out_root / "select/tau.json").read_bytes()
+    monkeypatch.setattr(select_cells, "compute_cells", lambda *a, **k: (_ for _ in ()).throw(AssertionError("tính lại")))
+    with pytest.raises(select_cells.SelectionError, match="--adopt-legacy"):
+        run_select(cfg)
+    assert (cfg.out_root / "select/tau.json").read_bytes() == tau_before
+
+
+def test_adopt_tolerates_decision_field_change(selected, tmp_path):
+    """Final I2: config đã đổi trường KHÔNG ảnh hưởng số đo (o_r_min, geo_iou_min) sau lần select cũ → vẫn nhận,
+    cảnh báo nêu tên trường."""
+    cfg = _copy(selected[0], tmp_path)
+    good = _yaml(cfg, tmp_path)
+    _make_legacy(cfg, good)
+    (tmp_path / "c").mkdir()
+    changed = _yaml(cfg, tmp_path / "c", "o_r_min: 0.25\ngeo_iou_min: 0.6\n")
+    with pytest.warns(UserWarning, match="o_r_min"):
+        adopt_legacy(dataclasses.replace(cfg, geo_iou_min=0.6), changed)
+    cells = pd.read_parquet(cfg.out_root / "select/cells.parquet")
+    assert (cells.config_hash == stage_hash(cfg, "select")).all()

@@ -78,6 +78,10 @@ _STAGE_FIELDS["render"] = _STAGE_FIELDS["select"] + [
 LEGACY_SELECT_FIELDS = tuple(_STAGE_FIELDS["extract"]) + (
     "tau_percentile", "o_r_min", "region_lost_max", "nose_min_frac", "boundary_c_grid", "r4_contour_out",
     "r4_frame_frac", "min_valid_per_axis", "min_holdable", "bg_misalign_factor", "geo_iou_min", "seed", "n_squares")
+# Trường của hash cũ KHÔNG làm đổi số đo trong cells.parquet (chỉ là ngưỡng quyết định/split; c kiểm riêng qua
+# boundary_c.json). Đổi chúng sau lần select 10/11 không làm cells sai → adopt vẫn nhận (Final I2).
+LEGACY_DECISION_FIELDS = ("o_r_min", "boundary_c_grid", "r4_contour_out", "r4_frame_frac", "min_valid_per_axis",
+                          "min_holdable", "geo_iou_min", "seed", "n_squares")
 _LEGACY_DEFAULTS = {"o_r_min": 0.3, "boundary_c_grid": [0.10, 0.15, 0.20], "r4_contour_out": 0.20,
                     "r4_frame_frac": 0.30, "min_valid_per_axis": 3, "min_holdable": 15, "geo_iou_min": 0.5,
                     "n_squares": 1}
@@ -110,9 +114,30 @@ def stage_hash(cfg: Config, stage: Literal["extract", "select", "render"]) -> st
     return hashlib.sha1(s.encode("utf-8")).hexdigest()[:12]
 
 
-def legacy_select_hash(config_path: Path) -> str:
-    """Hash stage select theo định nghĩa ở commit 2f46860, tính từ giá trị thô trong YAML."""
+def _legacy_default(k: str):
+    if k in _LEGACY_DEFAULTS:
+        return _LEGACY_DEFAULTS[k]
+    return getattr(Config(data_root=Path("."), out_root=Path("."), splits_dir=Path(".")), k)
+
+
+def legacy_decision_diffs(config_path: Path) -> list:
+    """Các trường quyết định trong YAML khác giá trị mặc định cũ."""
     raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    out = []
+    for k in LEGACY_DECISION_FIELDS:
+        if k in raw:
+            v, d = raw[k], _legacy_default(k)
+            if (list(v) if isinstance(v, (list, tuple)) else v) != (list(d) if isinstance(d, (list, tuple)) else d):
+                out.append(k)
+    return out
+
+
+def legacy_select_hash(config_path: Path, reset_decision: bool = False) -> str:
+    """Hash stage select theo định nghĩa ở commit 2f46860, tính từ giá trị thô trong YAML.
+    reset_decision=True: các trường LEGACY_DECISION_FIELDS lấy giá trị mặc định cũ thay vì giá trị trong YAML."""
+    raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    if reset_decision:
+        raw = {k: v for k, v in raw.items() if k not in LEGACY_DECISION_FIELDS}
     base = Config(data_root=Path("."), out_root=Path("."), splits_dir=Path("."))
     payload = {}
     for k in LEGACY_SELECT_FIELDS:

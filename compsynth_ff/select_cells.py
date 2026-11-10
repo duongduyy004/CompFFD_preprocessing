@@ -15,7 +15,7 @@ import pandas as pd
 
 from .align import EYE_DIST_336
 from .composite import item_seed
-from .config import Config, legacy_select_hash, stage_hash
+from .config import _STAGE_FIELDS, Config, legacy_decision_diffs, legacy_select_hash, stage_hash
 from .diff import decode_de, dm_mask, o_r, tau_from_hist
 from .extract import target_dir
 from .guards import assert_val_only
@@ -219,6 +219,13 @@ def run_select(cfg: Config, force: bool = False) -> dict:
     frames = load_frames(cfg)
     c = float(cfg.boundary_c)
     reused = (not force) and _reusable(cfg, sel)
+    cp = sel / "cells.parquet"
+    if not force and not reused and cp.exists():  # Final I1: không tự tính lại (3,5 giờ) và không ghi đè tau/misaligned
+        stored = sorted(set(pd.read_parquet(cp, columns=["config_hash"]).config_hash))
+        raise SelectionError(
+            f"select/cells.parquet có hash {stored} ≠ hash select hiện tại {stage_hash(cfg, 'select')}. "
+            "Nếu là file tính bằng bản trước 11/11 và config.yaml chưa đổi tham số đo: chạy select --adopt-legacy. "
+            "Nếu đã cố ý đổi tham số đo: chạy select --force (tính lại toàn bộ).")
     if reused:
         progress.phase("select", "dùng lại cells.parquet, tau.json, misaligned.json (hash select khớp)")
         tau = json.loads((sel / "tau.json").read_text(encoding="utf-8"))["tau"]
@@ -261,11 +268,20 @@ def adopt_legacy(cfg: Config, config_path: Path) -> None:
     miss = [k for k in REQUIRED_COLS if k not in cells.columns]
     if miss:
         raise AdoptError(f"cells.parquet thiếu cột {miss}; cần chạy lại select --force")
-    old = legacy_select_hash(config_path)
     stored = sorted(set(cells.config_hash))
-    if stored != [old]:
-        raise AdoptError(f"hash trong cells.parquet {stored} ≠ hash kiểu cũ {old} tính từ {config_path}: config "
-                         "đã đổi kể từ lần select đó; chạy lại select --force")
+    if stored == [stage_hash(cfg, "select")]:  # Final I1: đã nhận ở lần trước → không làm gì
+        return
+    if stored != [legacy_select_hash(config_path)]:
+        if stored == [legacy_select_hash(config_path, reset_decision=True)]:  # Final I2
+            import warnings
+
+            warnings.warn("Nhận cells.parquet dù config.yaml đã đổi trường không ảnh hưởng số đo: "
+                          f"{legacy_decision_diffs(config_path)}", UserWarning, stacklevel=2)
+        else:
+            measure = [f for f in _STAGE_FIELDS["select"] if f != "boundary_c"]
+            raise AdoptError(f"hash trong cells.parquet {stored} không khớp hash kiểu cũ tính từ {config_path}: một "
+                             f"trong các trường đo đã đổi kể từ lần select đó ({measure}); trả lại giá trị cũ, hoặc "
+                             "chạy select --force để tính lại")
     bc = sel / "boundary_c.json"
     c_old = json.loads(bc.read_text(encoding="utf-8")).get("c") if bc.exists() else None
     if c_old is None or abs(float(c_old) - float(cfg.boundary_c)) > 1e-9:
