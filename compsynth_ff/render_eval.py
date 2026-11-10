@@ -24,7 +24,7 @@ from .guards import assert_subset
 from .io_utils import atomic_write_bytes, read_png, write_parquet_atomic
 from .labels import PLURAL, REGION_NAME, XID_SENTENCE, region_labels, template_text
 from .regions import REGIONS, build_regions, geo_iou, region_mask
-from .select_cells import StaleArtifactError, load_frames
+from .select_cells import SelectionError, StaleArtifactError, load_frames
 from .video import keep_evenly
 
 
@@ -32,6 +32,8 @@ def _load_select(cfg: Config) -> dict:
     sel = Path(cfg.out_root) / "select"
     rd = lambda n: json.loads((sel / n).read_text(encoding="utf-8"))  # noqa: E731
     vc = rd("valid_cells.json")
+    if vc.get("stopped"):
+        raise SelectionError("select đã dừng (quá ít ô holdable); xem select/report.md trước khi render/train")
     cells = pd.read_parquet(sel / "cells.parquet")
     want = stage_hash(cfg, "select")
     if len(cells) and not (cells.config_hash == want).all():

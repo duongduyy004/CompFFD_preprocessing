@@ -197,10 +197,22 @@ def decide_and_check(cells_val: pd.DataFrame, cfg: Config) -> ValidCells:
     return v
 
 
-def _report(cfg, out, tau, c, c_scores, mis, cells_val, v, b2) -> str:
-    lines = ["# Báo cáo select (P4)", "", f"- τ = {tau:.3f} ΔE (phân vị {cfg.tau_percentile} nền, val)",
-             f"- c = {c} (điểm B4: {c_scores})", f"- Ô hợp lệ: {len(v.valid)}; ô rỗng: {len(v.empty)}; "
-             f"loại theo R4: {v.r4_excluded}", ""]
+def _report(cfg, out, tau, c, c_scores, mis, cells_val, v, b2, meta=None, stopped=False) -> str:
+    lines = ["# Báo cáo select (P4)", ""]
+    if stopped:
+        lines += [f"> **DỪNG:** chỉ {meta['n_holdable']} ô holdable (< min_holdable = {cfg.min_holdable}). "
+                  "Không ghi split; render/train sẽ từ chối chạy.", ""]
+    lines += [f"- τ = {tau:.3f} ΔE (phân vị {cfg.tau_percentile} nền, val)",
+              f"- c = {c} (điểm B4: {c_scores})", f"- Ô hợp lệ: {len(v.valid)}; ô rỗng: {len(v.empty)}; "
+              f"loại theo R4: {v.r4_excluded}"]
+    if meta is not None:
+        lines += [f"- Ô holdable: {meta['n_holdable']}; method luôn seen: {meta['always_seen_methods']}; "
+                  f"vùng luôn seen: {meta['always_seen_regions']}"]
+    grid = pd.Series(v.median_o_r).rename_axis("cell").reset_index(name="o_r")
+    grid[["region", "method"]] = grid.cell.str.split("|", expand=True)
+    g = grid.pivot(index="region", columns="method", values="o_r").reindex(index=list(REGIONS),
+                                                                             columns=list(cfg.methods)).round(2)
+    lines += ["", f"## B0. Median o_r theo ô (ô hợp lệ khi ≥ {cfg.o_r_min})", "", to_md(g.reset_index()), ""]
     if not cells_val.empty:
         ok = cells_val[~cells_val.lost]
         b1 = ok.groupby(["method", "region"]).agg(o_r_mean=("o_r", "mean"), area_px=("area_px", "mean")).reset_index()
@@ -244,16 +256,26 @@ def run_select(cfg: Config) -> ValidCells:
     cells["config_hash"] = stage_hash(cfg, "select")
     write_parquet_atomic(cells, sel / "cells.parquet")
     cells_val = cells[cells.subset == "val"]
-    v = decide_and_check(cells_val.drop(columns=["config_hash"]), cfg)
-    write_json_atomic(v.to_json(), sel / "valid_cells.json")
+    v = decide_cells(cells_val.drop(columns=["config_hash"]), cfg)
     splits, meta = build(cfg.seed, cfg.n_squares, v.empty)
-    write_splits(splits, meta, out / "splits")
+    stopped = meta["n_holdable"] < cfg.min_holdable
+    # ghi quyết định + báo cáo CẢ KHI dừng (để chẩn đoán); render/train từ chối đọc khi stopped
+    write_json_atomic({**v.to_json(), "n_holdable": meta["n_holdable"], "holdable": meta["holdable"],
+                       "always_seen_methods": meta["always_seen_methods"],
+                       "always_seen_regions": meta["always_seen_regions"], "stopped": stopped},
+                      sel / "valid_cells.json")
+    if not stopped:
+        write_splits(splits, meta, out / "splits")
     for m, (acc, n) in b2.items():
         img = acc / max(n, 1)
         write_png(sel / f"b2_mean_de_{m}.png", np.clip(img / max(img.max(), 1e-6) * 255, 0, 255).astype(np.uint8))
     progress.phase("select", "vẽ overlay kiểm tay")
     _overlays(cfg, fr_val, tau, c, sel / "overlays")
-    (sel / "report.md").write_text(_report(cfg, out, tau, c, c_scores, mis, cells_val, v, b2), encoding="utf-8")
+    (sel / "report.md").write_text(_report(cfg, out, tau, c, c_scores, mis, cells_val, v, b2, meta, stopped),
+                                   encoding="utf-8")
+    if stopped:
+        raise SelectionError(f"Chỉ {meta['n_holdable']} ô giữ lại được (< {cfg.min_holdable}); dừng nhánh FF++ "
+                             f"theo luật đặt trước. Xem {sel / 'report.md'}")
     return v
 
 

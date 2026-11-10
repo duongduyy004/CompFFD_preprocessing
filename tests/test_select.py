@@ -139,3 +139,25 @@ def test_select_reports_phases(selected, capsys):
     err = capsys.readouterr().err
     for s in ("lệch hàng", "τ", "chọn c", "tính ô", "overlay"):
         assert s in err, s
+
+
+def test_selection_stop_still_writes_report(selected, tmp_path):
+    import dataclasses
+    import shutil
+
+    cfg, _ = selected
+    out = tmp_path / "out"
+    shutil.copytree(cfg.out_root, out)
+    for p in ("select/report.md", "select/valid_cells.json"):
+        (out / p).unlink()
+    cfg2 = dataclasses.replace(cfg, out_root=out, min_holdable=99)
+    with pytest.raises(SelectionError, match="dừng"):
+        run_select(cfg2)
+    rep = (out / "select/report.md").read_text(encoding="utf-8")
+    assert "DỪNG" in rep and "holdable" in rep
+    vc = json.loads((out / "select/valid_cells.json").read_text(encoding="utf-8"))
+    assert vc["stopped"] is True and vc["n_holdable"] < 99
+    from compsynth_ff.render_eval import render_subset
+
+    with pytest.raises(SelectionError):  # không render từ một select đã dừng
+        render_subset(cfg2, "val")
