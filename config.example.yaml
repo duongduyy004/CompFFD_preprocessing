@@ -20,18 +20,18 @@ de_scale: 4
 de_blur_sigma: 1.0
 bg_dilate_frac: 0.10
 
-# select (P4)
+# select (P4): chỉ các tham số làm đổi số đo trong cells.parquet
 tau_percentile: 99
-o_r_min: 0.3
 region_lost_max: 0.5
 nose_min_frac: 0.01
-boundary_c_grid: [0.10, 0.15, 0.20]
-r4_contour_out: 0.20
-r4_frame_frac: 0.30
-min_valid_per_axis: 3
-min_holdable: 15
 bg_misalign_factor: 3.0
-geo_iou_min: 0.5        # bỏ mẫu ghép lệch hình học (IoU bộ phận/hull real–nguồn); chỉnh trên val
+boundary_c: 0.20        # cố định (spec 11/11); chỉ quyết định vùng skin co vào bao nhiêu so với hull
+
+# bốc mẫu ghép (render/train); mọi ngưỡng chỉ chỉnh trên val
+geo_iou_min: 0.5        # bỏ vùng lệch hình học (IoU bộ phận/hull real–fake)
+min_mask_frac: 0.01     # M0 tối thiểu = 1% crop
+k_choices: [1, 2, 3]    # số vùng bốc mỗi mẫu
+max_tries: 30
 
 # render (P5–P6)
 n_val_render: 8
@@ -39,5 +39,3 @@ u_range: [0.01, 0.12]
 jpeg_q: [75, 95]
 ignore_spill_frac: 0.05
 seed: 20261109
-n_squares: 1
-xid_max_tries: 10       # đối chứng XID: số donor thử

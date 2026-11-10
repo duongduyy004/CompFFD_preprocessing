@@ -7,6 +7,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -36,41 +37,50 @@ class Config:
     de_scale: int = 4
     de_blur_sigma: float = 1.0
     bg_dilate_frac: float = 0.10
-    # select
+    # select (đo; spec augmentation 11/11)
     tau_percentile: float = 99.0
-    o_r_min: float = 0.3
     region_lost_max: float = 0.5
     nose_min_frac: float = 0.01
-    boundary_c_grid: tuple = (0.10, 0.15, 0.20)
-    r4_contour_out: float = 0.20
-    r4_frame_frac: float = 0.30
-    min_valid_per_axis: int = 3
-    min_holdable: int = 15
     bg_misalign_factor: float = 3.0
-    geo_iou_min: float = 0.5  # lọc khớp hình học real–nguồn ghép (nhật ký 10/11)
+    boundary_c: float = 0.20  # c cố định (lần chạy 10/11 chọn 0.20); chỉ quyết định skin co vào bao nhiêu
+    # bốc mẫu (render/train; chỉnh trên val)
+    geo_iou_min: float = 0.5
+    min_mask_frac: float = 0.01
+    k_choices: tuple = (1, 2, 3)
+    max_tries: int = 30
     # render
     n_val_render: int = 8
     u_range: tuple = (0.01, 0.12)
     jpeg_q: tuple = (75, 95)
     ignore_spill_frac: float = 0.05
     seed: int = 20261109
-    n_squares: int = 1
-    xid_max_tries: int = 10  # số donor thử cho đối chứng XID
 
 
 _PATH_FIELDS = {"data_root", "out_root", "splits_dir"}
-_TUPLE_FIELDS = {"methods", "boundary_c_grid", "u_range", "jpeg_q"}
+_TUPLE_FIELDS = {"methods", "u_range", "jpeg_q", "k_choices"}
+# Khóa của thiết kế lưới (vùng × method) đã bỏ theo spec 11/11: config cũ vẫn nạp được, chỉ cảnh báo.
+DEPRECATED_KEYS = frozenset({"o_r_min", "boundary_c_grid", "r4_contour_out", "r4_frame_frac", "min_valid_per_axis",
+                             "min_holdable", "n_squares", "xid_max_tries"})
 
 _STAGE_FIELDS = {
     "extract": ["methods", "method_dirs", "real_dir", "crop_size", "n_candidates", "n_keep", "min_keep",
                 "min_face_px", "max_yaw_deg", "second_face_ratio", "crf", "de_scale", "de_blur_sigma",
                 "bg_dilate_frac"],
 }
+# select: chỉ tham số làm đổi số đo trong cells.parquet
 _STAGE_FIELDS["select"] = _STAGE_FIELDS["extract"] + [
+    "tau_percentile", "region_lost_max", "nose_min_frac", "bg_misalign_factor", "boundary_c"]
+_STAGE_FIELDS["render"] = _STAGE_FIELDS["select"] + [
+    "n_val_render", "u_range", "jpeg_q", "ignore_spill_frac", "geo_iou_min", "min_mask_frac", "k_choices",
+    "max_tries", "seed"]
+
+# Hash select kiểu cũ (commit 2f46860), để nhận cells.parquet tính ngày 10/11 (select --adopt-legacy).
+LEGACY_SELECT_FIELDS = tuple(_STAGE_FIELDS["extract"]) + (
     "tau_percentile", "o_r_min", "region_lost_max", "nose_min_frac", "boundary_c_grid", "r4_contour_out",
-    "r4_frame_frac", "min_valid_per_axis", "min_holdable", "bg_misalign_factor", "geo_iou_min", "seed", "n_squares"]
-_STAGE_FIELDS["render"] = _STAGE_FIELDS["select"] + ["n_val_render", "u_range", "jpeg_q", "ignore_spill_frac",
-                                                        "xid_max_tries"]
+    "r4_frame_frac", "min_valid_per_axis", "min_holdable", "bg_misalign_factor", "geo_iou_min", "seed", "n_squares")
+_LEGACY_DEFAULTS = {"o_r_min": 0.3, "boundary_c_grid": [0.10, 0.15, 0.20], "r4_contour_out": 0.20,
+                    "r4_frame_frac": 0.30, "min_valid_per_axis": 3, "min_holdable": 15, "geo_iou_min": 0.5,
+                    "n_squares": 1}
 
 
 def load_config(path: Path) -> Config:
@@ -85,7 +95,10 @@ def load_config(path: Path) -> Config:
         elif f.name in _TUPLE_FIELDS:
             v = tuple(v)
         kw[f.name] = v
-    unknown = set(raw) - {f.name for f in dataclasses.fields(Config)}
+    dep = sorted(set(raw) & DEPRECATED_KEYS)
+    if dep:
+        warnings.warn(f"Khóa config đã bỏ (spec 11/11), bỏ qua: {dep}", stacklevel=2)
+    unknown = set(raw) - {f.name for f in dataclasses.fields(Config)} - DEPRECATED_KEYS
     if unknown:
         raise ValueError(f"Khóa config không hợp lệ: {sorted(unknown)}")
     return Config(**kw)
@@ -93,5 +106,24 @@ def load_config(path: Path) -> Config:
 
 def stage_hash(cfg: Config, stage: Literal["extract", "select", "render"]) -> str:
     payload = {k: getattr(cfg, k) for k in _STAGE_FIELDS[stage]}
+    s = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()[:12]
+
+
+def legacy_select_hash(config_path: Path) -> str:
+    """Hash stage select theo định nghĩa ở commit 2f46860, tính từ giá trị thô trong YAML."""
+    raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    base = Config(data_root=Path("."), out_root=Path("."), splits_dir=Path("."))
+    payload = {}
+    for k in LEGACY_SELECT_FIELDS:
+        if k in raw:
+            v = raw[k]
+        elif k in _LEGACY_DEFAULTS:
+            v = _LEGACY_DEFAULTS[k]
+        else:
+            v = getattr(base, k)
+        payload[k] = list(v) if isinstance(v, tuple) else v
+    if "methods" in raw:
+        payload["methods"] = list(raw["methods"])
     s = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha1(s.encode("utf-8")).hexdigest()[:12]
