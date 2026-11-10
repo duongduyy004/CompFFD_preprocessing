@@ -56,3 +56,9 @@ def test_qc_fast_e2e(rendered_cfg):
         assert q in t
     assert (rendered_cfg.out_root / "qc/manual_check.csv").exists()
     assert not (rendered_cfg.out_root / "eval/test").exists()  # QC không đọc/ghi test
+
+
+def test_qc_reports_progress(rendered_cfg, capsys):
+    run_qc(rendered_cfg, fast=True)
+    err = capsys.readouterr().err
+    assert "qc" in err and "5/5" in err

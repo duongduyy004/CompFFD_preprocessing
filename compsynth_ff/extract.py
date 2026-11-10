@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import shutil
 import traceback
-from concurrent.futures import ProcessPoolExecutor
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import NamedTuple
 
@@ -17,6 +18,7 @@ import pandas as pd
 from .align import choose_primary, estimate_yaw_deg, similarity_to_template, warp, warp_valid
 from .config import Config, stage_hash
 from .diff import bg_hist, decode_de, delta_e, encode_de
+from . import progress
 from .io_utils import write_json_atomic, write_parquet_atomic, write_png
 from .pairs import Target
 from .regions import background_mask, face_hull
@@ -147,9 +149,22 @@ def _run_one(args) -> ExtractResult:
 def run_extract(cfg: Config, targets: list, detector_factory, parser_factory, *, workers: int = 1,
                 reencoder=reencode_x264, force: bool = False, skip_failed: bool = False) -> pd.DataFrame:
     jobs = [(t, cfg, detector_factory, parser_factory, reencoder, force, skip_failed) for t in targets]
-    if workers <= 1:
-        res = [_run_one(j) for j in jobs]
-    else:
-        with ProcessPoolExecutor(max_workers=workers) as ex:
-            res = list(ex.map(_run_one, jobs))
+    res: list = [None] * len(jobs)
+    counts: Counter = Counter()
+    with progress.bar(total=len(jobs), desc="extract", unit="target") as pb:
+        def note(i: int, r: ExtractResult) -> None:
+            res[i] = r  # giữ thứ tự đầu vào dù worker xong không theo thứ tự
+            counts[r.status] += 1
+            pb.set_postfix_str(" ".join(f"{k}={counts[k]}" for k in ("done", "skipped", "dropped", "failed")),
+                               refresh=False)
+            pb.update(1)
+
+        if workers <= 1:
+            for i, j in enumerate(jobs):
+                note(i, _run_one(j))
+        else:
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                futs = {ex.submit(_run_one, j): i for i, j in enumerate(jobs)}
+                for fu in as_completed(futs):
+                    note(futs[fu], fu.result())
     return pd.DataFrame([r._asdict() for r in res])

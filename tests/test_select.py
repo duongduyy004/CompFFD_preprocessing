@@ -131,3 +131,11 @@ def test_select_e2e_synth(selected):
     assert set(cells.subset) == {"train", "val", "test"}
     assert cells.geo_iou.between(0, 1).all() and (cells.geo_iou > 0.5).any()
     assert "geo_iou" in (out / "select/report.md").read_text(encoding="utf-8")
+
+
+def test_select_reports_phases(selected, capsys):
+    cfg, _ = selected
+    run_select(cfg)
+    err = capsys.readouterr().err
+    for s in ("lệch hàng", "τ", "chọn c", "tính ô", "overlay"):
+        assert s in err, s

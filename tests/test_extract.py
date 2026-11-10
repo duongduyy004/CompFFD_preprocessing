@@ -120,3 +120,13 @@ def test_resume_and_hash(synth_root, tmp_path):
     r = extract_target(t, cfg2, FakeDetector(), FakeParser(), **kw)
     assert r.status == "failed" and r.reason == "config_hash_mismatch"
     assert extract_target(t, cfg2, FakeDetector(), FakeParser(), force=True, **kw).status == "done"
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_run_extract_reports_progress_and_keeps_order(synth_root, tmp_path, capsys, workers):
+    cfg = make_cfg(synth_root, tmp_path)
+    ts = [t for tid, t in sorted(_targets(cfg).items()) if tid in ("000", "001")]
+    res = run_extract(cfg, ts, FakeDetector, FakeParser, reencoder=fake_reenc, workers=workers)
+    assert list(res.tid) == ["000", "001"]
+    err = capsys.readouterr().err
+    assert "extract" in err and "2/2" in err and "done=2" in err

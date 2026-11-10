@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
+from . import progress
 from .align import EYE_DIST_336
 from .composite import composite, item_seed, jpeg_bytes, pick_borrowed_method, sample_sigma_q
 from .config import Config, stage_hash
@@ -66,7 +67,8 @@ def render_subset(cfg: Config, subset: str) -> Path:
             borrowed_method=bm, sigma=sigma, q=q, o_r=orv, flags=json.dumps(flags), l1=json.dumps(l1),
             text=json.dumps(text), config_hash=h, **extra))
 
-    for tid in sorted(fr.tid.unique()):
+    pb = progress.bar(sorted(fr.tid.unique()), desc=f"render {subset}", unit="target")
+    for tid in pb:
         ft = fr[fr.tid == tid]
         keep = sorted(ft[ft.src == "real"].frame_idx.unique())
         if subset == "val":
@@ -178,6 +180,8 @@ def render_subset(cfg: Config, subset: str) -> Path:
                 emit(tid, f, "xid", r, None, bm, img, sigma, q, orv, [], l1, text, dest=xrows,
                      donor_tid=dt, donor_frame=df_, geo_iou=g)
 
+        pb.set_postfix_str(f"ảnh={len(rows) + len(xrows)} skip={len(skipped)}", refresh=False)
+    pb.close()
     man = out / "manifest.parquet"
     write_parquet_atomic(pd.DataFrame(rows), man)
     write_parquet_atomic(pd.DataFrame(xrows), out / "manifest_xid.parquet")

@@ -125,3 +125,9 @@ def test_xid_control_manifest(selected_cfg):
     render_subset(cfg, "test")
     again = pd.read_parquet(xp)
     assert sorted(hashlib.sha1((cfg.out_root / p).read_bytes()).hexdigest() for p in again.path) == first
+
+
+def test_render_reports_progress(selected_cfg, capsys):
+    render_subset(selected_cfg, "val")
+    err = capsys.readouterr().err
+    assert "render val" in err and "ảnh=" in err

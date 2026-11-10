@@ -15,6 +15,7 @@ import pandas as pd
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
+from . import progress
 from .config import Config
 from .dataset import EvalCore, TrainCore
 from .mdtable import to_md
@@ -143,11 +144,14 @@ def q7_sheet(cfg: Config) -> QCResult:
 
 
 def run_qc(cfg: Config, fast: bool = False) -> Path:
-    res = q1_q8_tables(cfg)
-    res.insert(1, q2(cfg))
-    res.insert(2, q4(cfg, fast))
-    res[2:2] = q3_q5_q6(cfg, fast)
-    res.append(q7_sheet(cfg))
+    steps = [("Q1, Q8", lambda: q1_q8_tables(cfg)), ("Q2", lambda: [q2(cfg)]), ("Q4", lambda: [q4(cfg, fast)]),
+             ("Q3, Q5, Q6", lambda: q3_q5_q6(cfg, fast)), ("Q7", lambda: [q7_sheet(cfg)])]
+    res = []
+    with progress.bar(total=len(steps), desc="qc", unit="bước") as pb:
+        for name, fn in steps:
+            pb.set_postfix_str(name, refresh=True)
+            res += fn()
+            pb.update(1)
     order = {f"Q{i}": i for i in range(1, 9)}
     res.sort(key=lambda r: order.get(r.name, 99))
     return write_report(res, Path(cfg.out_root) / "qc")

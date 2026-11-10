@@ -28,6 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--endpoint", default="http://localhost:8000")
     ap.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct-AWQ")
     ap.add_argument("--n-targets", type=int, default=3)
+    ap.add_argument("--no-progress", action="store_true", help="tắt thanh tiến trình (stderr)")
     return ap
 
 
@@ -97,7 +98,9 @@ def _smoke(cfg, targets, out: Path) -> None:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     cfg = load_config(Path(args.config))
-    from . import runinfo
+    from . import progress, runinfo
+
+    progress.ENABLED = not args.no_progress
 
     if args.cmd in ("extract", "smoke"):
         device = _preflight(cfg, args)

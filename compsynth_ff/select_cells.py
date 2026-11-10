@@ -20,6 +20,7 @@ from .guards import assert_val_only
 from .io_utils import read_png, write_json_atomic, write_parquet_atomic, write_png
 from .mdtable import to_md
 from .overlay import draw_regions
+from . import progress
 from .regions import REGIONS, build_regions, contour_out_frac, face_hull, geo_iou, region_mask
 from .splits import build, write_splits
 
@@ -85,15 +86,24 @@ def compute_tau(frames: pd.DataFrame, cfg: Config) -> float:
     return tau_from_hist(hist, cfg.tau_percentile, cfg.de_scale)
 
 
-def _samples(cfg: Config, frames: pd.DataFrame):
+def _samples(cfg: Config, frames: pd.DataFrame, desc: str = ""):
     """Sinh (tid, subset, frame, method, parse_real, parse_fake, de_u8) cho mọi mẫu fake được giữ."""
     fk = frames[frames.src.isin(cfg.methods) & frames.keep]
+    pb = progress.bar(total=len(fk), desc=desc or "select", unit="mẫu")
+    try:
+        yield from _samples_iter(cfg, fk, pb)
+    finally:
+        pb.close()
+
+
+def _samples_iter(cfg: Config, fk: pd.DataFrame, pb):
     for (tid, sub, f), g in fk.groupby(["tid", "subset", "frame_idx"]):
         d = target_dir(cfg, tid)
         pr = read_png(d / "parse" / f"{f:05d}_real.png", cv2.IMREAD_UNCHANGED)
         for m in g.src:
             pf = read_png(d / "parse" / f"{f:05d}_{m}.png", cv2.IMREAD_UNCHANGED)
             de = read_png(d / "de" / f"{f:05d}_{m}.png", cv2.IMREAD_UNCHANGED)
+            pb.update(1)
             yield tid, sub, int(f), m, pr, pf, de
 
 
@@ -102,7 +112,7 @@ def choose_c(cfg: Config, tau: float, frames_val: pd.DataFrame) -> tuple:
     k = np.ones((3, 3), np.uint8)
     num = {c: 0 for c in cfg.boundary_c_grid}
     den = 0
-    for _, _, _, _, pr, pf, de in _samples(cfg, frames_val):
+    for _, _, _, _, pr, pf, de in _samples(cfg, frames_val, "select: chọn c (val)"):
         dm = dm_mask(de, tau, cfg.de_scale)
         edge = dm & ~cv2.erode(dm.astype(np.uint8), k).astype(bool)
         n = int(edge.sum())
@@ -134,7 +144,7 @@ def pick_c(recall: dict) -> float:
 
 def compute_cells(cfg: Config, tau: float, c: float, frames: pd.DataFrame, b2: dict | None = None) -> pd.DataFrame:
     rows = []
-    for tid, sub, f, m, pr, pf, de in _samples(cfg, frames):
+    for tid, sub, f, m, pr, pf, de in _samples(cfg, frames, "select: tính ô"):
         rm = build_regions(pr, pf, EYE_DIST_336, c, cfg)
         dm = dm_mask(de, tau, cfg.de_scale)
         hull = face_hull(pr)
@@ -217,15 +227,19 @@ def run_select(cfg: Config) -> ValidCells:
     out = Path(cfg.out_root)
     sel = out / "select"
     frames = load_frames(cfg)
+    progress.phase("select", "kiểm cặp (video, method) lệch hàng")
     mis = misaligned_pairs(frames, cfg)
     write_json_atomic([[t, m] for t, m in zip(mis.tid, mis.method)], sel / "misaligned.json")
     fr = _drop_pairs(frames, mis)
     fr_val = fr[fr.subset == "val"]
+    progress.phase("select", "tính τ trên val")
     tau = compute_tau(fr_val, cfg)
     write_json_atomic({"tau": tau, "percentile": cfg.tau_percentile}, sel / "tau.json")
+    progress.phase("select", f"τ = {tau:.3f}; chọn c trên val")
     c, c_scores = choose_c(cfg, tau, fr_val)
     write_json_atomic({"c": c, "scores": c_scores}, sel / "boundary_c.json")
     b2: dict = {}
+    progress.phase("select", f"c = {c}; tính ô cho mọi mẫu (train/val/test)")
     cells = compute_cells(cfg, tau, c, fr, b2=b2)
     cells["config_hash"] = stage_hash(cfg, "select")
     write_parquet_atomic(cells, sel / "cells.parquet")
@@ -237,6 +251,7 @@ def run_select(cfg: Config) -> ValidCells:
     for m, (acc, n) in b2.items():
         img = acc / max(n, 1)
         write_png(sel / f"b2_mean_de_{m}.png", np.clip(img / max(img.max(), 1e-6) * 255, 0, 255).astype(np.uint8))
+    progress.phase("select", "vẽ overlay kiểm tay")
     _overlays(cfg, fr_val, tau, c, sel / "overlays")
     (sel / "report.md").write_text(_report(cfg, out, tau, c, c_scores, mis, cells_val, v, b2), encoding="utf-8")
     return v

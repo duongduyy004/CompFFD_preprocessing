@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "CompSynth-FF preprocessing: ghép bộ phận mặt từ fake FF++ vào frame real (chưa chạy thử trên FF++)."
 requires-python = ">=3.11"
 dependencies = [
-  "numpy", "opencv-python-headless", "scipy", "pandas", "pyarrow", "pyyaml", "scikit-learn",
+  "numpy", "opencv-python-headless", "scipy", "pandas", "pyarrow", "pyyaml", "scikit-learn", "tqdm",
 ]
 
 [project.optional-dependencies]
