@@ -6,7 +6,6 @@ import pytest
 
 from compsynth_ff import cli, video
 from compsynth_ff.cli import build_parser, main
-from compsynth_ff.paraphrase import verify_paraphrase
 from compsynth_ff.runinfo import write as write_runinfo
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.yaml"
@@ -20,8 +19,12 @@ def _cfg_file(tmp_path):
 
 
 def test_cli_parses_all_commands():
-    for cmd in ["extract", "select", "render", "qc", "text", "smoke"]:
+    for cmd in ["extract", "select", "render", "qc", "smoke"]:
         assert build_parser().parse_args([cmd, "--config", "x.yaml"]).cmd == cmd
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["text", "--config", "x.yaml"])
+    a = build_parser().parse_args(["select", "--config", "x.yaml", "--adopt-legacy", "--force"])
+    assert a.adopt_legacy and a.force
 
 
 def test_extract_stops_without_ffmpeg(monkeypatch, tmp_path):
@@ -34,13 +37,6 @@ def test_extract_stops_without_ffmpeg(monkeypatch, tmp_path):
 def test_render_requires_subset(tmp_path):
     with pytest.raises(SystemExit):
         main(["render", "--config", str(_cfg_file(tmp_path))])
-
-
-def test_verifier():
-    assert verify_paraphrase("The mouth looks re-enacted.", "mouth", "reenact")
-    assert verify_paraphrase("The eyes seem to belong to another identity.", "eyes", "swap")
-    assert not verify_paraphrase("Something is off.", "mouth", "reenact")
-    assert not verify_paraphrase("The nose was re-enacted.", "mouth", "reenact")
 
 
 def test_runinfo(tmp_path):

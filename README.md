@@ -1,6 +1,6 @@
 # CompSynth-FF preprocessing (`compsynth_ff`)
 
-Ghép **một bộ phận mặt** (eyes, nose, mouth, skin, boundary) của frame fake FF++ (DF, F2F, FS, NT, FSh) vào frame real cùng chỉ số. Đầu ra gồm: crop đã căn và số đo thô; τ, c, ô hợp lệ và split `FF-01..05` chỉnh trên val; ảnh val/test đã render; Dataset ghép online cho train; báo cáo QC.
+Ghép **artifact thật** của frame fake FF++ (DF, F2F, FS, NT, FSh) vào frame real cùng chỉ số, để **tăng cường dữ liệu** khi train detector (spec `spec_code_augmentation_ghep_artifact_2026-11-11.md`). Mỗi ảnh ghép: bốc method, bốc 1–3 vùng trong {eyes, nose, mouth, skin}, mask = (các vùng) ∩ D_m (pixel fake thật sự khác real). Đầu ra: crop đã căn và số đo thô; τ chỉnh trên val và cells.parquet; ảnh val/test đã render; Dataset ghép online cho train; báo cáo QC.
 
 **Trạng thái: chưa chạy thử trên FF++.** Test logic chạy trên dữ liệu giả lập (MINH HỌA). Thiết kế: `../spec_code_preprocessing_compsynth_ff_2026-11-09.md`; quyết định nghiệp vụ: `../pipeline_preprocessing_compsynth_ff_2026-11-09.md`.
 
@@ -31,32 +31,34 @@ Xem `out_root/smoke/overlays/*.png` (vùng tô màu + bản đồ ΔE từng met
 
 ```bash
 python -m compsynth_ff.cli extract --config config.yaml --workers 2   # ~45 GB crop; resume được
-python -m compsynth_ff.cli select  --config config.yaml               # τ, c, ô hợp lệ, split (chỉ chỉnh trên val)
-#   → đọc out_root/select/report.md và select/overlays/ trước khi đi tiếp
+python -m compsynth_ff.cli select  --config config.yaml               # lệch hàng, τ (val), cells.parquet, báo cáo B1–B5
+#   lần đầu sau khi đổi sang spec 11/11, nếu đã có cells.parquet tính ngày 10/11 và config.yaml CHƯA sửa:
+#   python -m compsynth_ff.cli select --config config.yaml --adopt-legacy   (không tính lại 3,5 giờ)
+#   → đọc out_root/select/report.md (B4: tỉ lệ fallback) và select/overlays/ trước khi đi tiếp
 python -m compsynth_ff.cli render  --config config.yaml --subset val
-python -m compsynth_ff.cli qc      --config config.yaml               # Q1–Q8 → out_root/qc/report.md
+python -m compsynth_ff.cli qc      --config config.yaml               # Q1, Q4, Q7, Q8, Q9 → out_root/qc/report.md
 python -m compsynth_ff.cli render  --config config.yaml --subset test # chỉ sau khi QC đạt
 ```
 
-Tuỳ chọn: `--force` (chạy lại bất chấp hash), `--skip-failed`, `--cpu`. Paraphrase (WSL2 + vLLM): `text --paraphrase --subset val --endpoint http://localhost:8000`.
+Tuỳ chọn: `--force` (tính lại bất chấp hash), `--skip-failed`, `--cpu`, `--no-progress`.
+Đổi `geo_iou_min`, `min_mask_frac`, `k_choices`, `max_tries` **không** làm tính lại cells (chỉ đổi hash render).
+Thử ngưỡng nhanh trên val: `python scripts/diagnose_select.py --config config.yaml --geo-iou-min 0.4`.
 
-## Tiêu chí dừng (đặt trước)
+## Tiêu chí (đặt trước, spec §6)
 
-- `select` báo **< 15 ô giữ lại được** → dừng nhánh FF++.
-- QC **Q3** AUC real vs A0-FF > 0.65 → cue nén/seam quá mạnh; chuyển sang ghép trên c0.
-- QC **Q4/Q6** cận trên CI vượt ngưỡng → có shortcut (nén toàn cục / hình dạng mask).
-- QC **Q5** macro acc < 0.90 → gộp cặp method bị nhầm.
-- **Q7:** điền cột `ok` (1/0) trong `qc/manual_check.csv` rồi chạy lại `qc`; lỗi > 5% → sửa định nghĩa vùng.
+- QC **Q4**: probe DCT/FFT toàn ảnh real vs ảnh ghép, cận trên CI ≤ 0.60 (dòng "fake gốc" chỉ để so).
+- QC **Q7**: điền cột `ok` (1 hợp lý / 0 vô nghĩa) trong `qc/manual_check.csv` rồi chạy lại `qc`; ≤ 5% vô nghĩa.
+- QC **Q9**: tỉ lệ phải dùng fake gốc thay thế (không bốc được mask ≥ 1% crop) ≤ 20% cho mọi method.
 
 ## Dùng trong train
 
 ```python
 from compsynth_ff.config import load_config
-from compsynth_ff.dataset import TrainDataset, EvalDataset, FFppRawDataset
+from compsynth_ff.dataset import TrainDataset, EvalDataset, FFppRawDataset, TrainCore
 cfg = load_config("config.yaml")
-train = TrainDataset(cfg, cfg.out_root / "splits/FF-01.json")   # ô seen của split; rho>0 → điều kiện I1
-aug   = TrainDataset(cfg, None)                                 # mọi ô hợp lệ (arm augmentation)
-val   = EvalDataset(cfg, "val")
+train = TrainDataset(cfg)            # real : ảnh ghép = 1 : 1, chỉ video train
+core = TrainCore(cfg)                # detector: core.sample_mask(tid, f, rng, method) → MaskSample | None
+val = EvalDataset(cfg, "val")
 ```
 
 Guard chống leakage nằm ở `guards.py`: chỉ video train vào train, chỉ val dùng để chỉnh, test chỉ đọc trong `render`/`EvalDataset`.

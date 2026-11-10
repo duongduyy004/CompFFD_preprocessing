@@ -1,7 +1,8 @@
-"""CLI: python -m compsynth_ff.cli {extract,select,render,qc,text,smoke} --config config.yaml
+"""CLI: python -m compsynth_ff.cli {extract,select,render,qc,smoke} --config config.yaml
 
 Trạng thái: chưa chạy thử trên FF++.
-Thứ tự: smoke → extract → select → (xem select/report.md, overlay) → render --subset val/test → qc.
+Thứ tự: smoke → extract → select (lần đầu với cells cũ: --adopt-legacy) → (xem select/report.md, overlay)
+→ render --subset val/test → qc. Spec: spec_code_augmentation_ghep_artifact_2026-11-11.md.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ from .config import load_config
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="compsynth_ff")
-    ap.add_argument("cmd", choices=["extract", "select", "render", "qc", "text", "smoke"])
+    ap.add_argument("cmd", choices=["extract", "select", "render", "qc", "smoke"])
     ap.add_argument("--config", required=True)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--force", action="store_true")
@@ -24,9 +25,6 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--subset", choices=["val", "test"])
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--cpu", action="store_true", help="cho phép chạy model trên CPU (chậm)")
-    ap.add_argument("--paraphrase", action="store_true")
-    ap.add_argument("--endpoint", default="http://localhost:8000")
-    ap.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct-AWQ")
     ap.add_argument("--n-targets", type=int, default=3)
     ap.add_argument("--adopt-legacy", action="store_true",
                     help="select: nhận cells.parquet tính bằng hash select cũ (10/11) nếu config không đổi")
@@ -145,14 +143,6 @@ def main(argv=None) -> int:
 
         runinfo.write(cfg, "qc")
         print(run_qc(cfg, fast=args.fast))
-        return 0
-    if args.cmd == "text":
-        if not (args.paraphrase and args.subset):
-            build_parser().error("text cần --paraphrase và --subset")
-        from .paraphrase import paraphrase_manifest
-
-        print(paraphrase_manifest(Path(cfg.out_root) / "eval" / args.subset / "manifest.parquet", args.endpoint,
-                                  args.model))
         return 0
     return 1
 
