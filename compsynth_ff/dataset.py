@@ -5,7 +5,7 @@ Trạng thái: chưa chạy thử trên FF++.
   khi split_path=None — arm augmentation của detector); ô gán bằng permuted block trong từng video; rho > 0 thay
   real bằng A0-FF (điều kiện I1). Chỉ video train chính thức.
 - EvalCore / EvalDataset: đọc ảnh đã render (val/test). Ảnh tách khỏi targets.
-- FFppRawCore / FFppRawDataset: crop real + 5 fake gốc FF++ theo frame keep (train/val).
+- FFppRawCore / FFppRawDataset: crop real + 5 fake gốc FF++ theo frame keep (train/val/test); targets có frame_idx, video_id.
 """
 from __future__ import annotations
 
@@ -35,6 +35,9 @@ def _l1_array(l1: dict) -> np.ndarray:
 
 
 class TrainCore:
+    """Public contract (dùng lại bởi detector): thuộc tính `real_frames` (list (tid, frame_idx) real, đã sort) và
+    `allowed` (set (region, method) được phép); phương thức usable, cell_ok, cell_masks, read_crop."""
+
     def __init__(self, cfg: Config, split_path: Path | None = None, rho: float = 0.0, epoch: int = 0):
         self.cfg, self.rho = cfg, float(rho)
         S = _load_select(cfg)
@@ -60,10 +63,10 @@ class TrainCore:
         self.real_frames = sorted((t, int(f)) for t, f in fr[fr.src == "real"][["tid", "frame_idx"]].itertuples(index=False))
         self.set_epoch(epoch)
 
-    def _usable(self, tid, f):
+    def usable(self, tid, f):
         return [m for m in self.present.get((tid, f), []) if (tid, m) not in self.mis]
 
-    def _cell_ok(self, tid, f, m, r):
+    def cell_ok(self, tid, f, m, r):
         try:
             c = self.cells.loc[(tid, f, m, r)]
         except KeyError:
@@ -82,10 +85,10 @@ class TrainCore:
             block = [block[i] for i in rng.permutation(len(block))]
             p = 0
             for f in by_vid[t]:
-                us = set(self._usable(t, f))
+                us = set(self.usable(t, f))
                 for k in range(len(block)):
                     r, m = block[(p + k) % len(block)]
-                    if m in us and self._cell_ok(t, f, m, r):
+                    if m in us and self.cell_ok(t, f, m, r):
                         assert_seen((r, m), self.allowed)
                         assign.append((t, f, r, m))
                         p = (p + k + 1) % len(block)
@@ -103,13 +106,25 @@ class TrainCore:
                 read_png(d / "parse" / f"{f:05d}_{src}.png", cv2.IMREAD_UNCHANGED) if src != "reenc" else None,
                 read_png(d / "de" / f"{f:05d}_{src}.png", cv2.IMREAD_UNCHANGED) if src not in ("real",) else None)
 
+    def read_crop(self, tid, f, src) -> np.ndarray:
+        """Crop BGR uint8 của (tid, frame f, nguồn src: 'real' | method | 'reenc')."""
+        return self._imgs(tid, f, src)[0]
+
+    def cell_masks(self, tid, f, r, m):
+        """(region_mask(labels, r), dm_mask(de, tau, de_scale)) bool, cỡ crop, cho ô (r, m) của frame (tid, f)."""
+        _, pr, _ = self._imgs(tid, f, "real")
+        _, pf, de = self._imgs(tid, f, m)
+        labels = build_regions(pr, pf, EYE_DIST_336, self.c, self.cfg).labels
+        return region_mask(labels, r), dm_mask(de, self.tau, self.cfg.de_scale)
+
     def _compose(self, tid, f, r, m, src_name, label, rng):
         real, pr, _ = self._imgs(tid, f, "real")
         _, pf, de = self._imgs(tid, f, m)
         src = self._imgs(tid, f, src_name)[0]
         sigma, q = sample_sigma_q(rng, EYE_DIST_336, self.cfg)
         labels = build_regions(pr, pf, EYE_DIST_336, self.c, self.cfg).labels
-        img, M = composite(real, src, region_mask(labels, r), dm_mask(de, self.tau, self.cfg.de_scale), sigma, q)
+        rm, dm = self.cell_masks(tid, f, r, m)
+        img, M = composite(real, src, rm, dm, sigma, q)
         return img, M, region_labels(labels, M, r, label, self.cfg)
 
     def __getitem__(self, i: int) -> dict:
@@ -122,13 +137,13 @@ class TrainCore:
         t, f = self.real_frames[k]
         rng = np.random.default_rng(item_seed(t, f, "real", "train", str(self.epoch), str(i)))
         if self.rho > 0 and rng.random() < self.rho and (t, "reenc") not in self.mis:
-            us = self._usable(t, f)
+            us = self.usable(t, f)
             for _ in range(30):
                 r = REGIONS[int(rng.integers(0, len(REGIONS)))]
                 if not us:
                     break
                 bm = pick_borrowed_method(rng, us)
-                if (r, bm) in self.allowed and self._cell_ok(t, f, bm, r):  # không mượn hình dạng mask của ô unseen
+                if (r, bm) in self.allowed and self.cell_ok(t, f, bm, r):  # không mượn hình dạng mask của ô unseen
                     img, M, l1 = self._compose(t, f, r, bm, "reenc", "a0ff", rng)
                     return {"image": img, "targets": {"L0": 0, "L1": _l1_array(l1), "mask": M, "cell": "a0ff",
                                                       "borrowed": f"{r}|{bm}"}}
@@ -169,7 +184,7 @@ class EvalCore:
 
 class FFppRawCore:
     def __init__(self, cfg: Config, subset: str):
-        assert_subset(subset, {"train", "val"}, "FFppRawDataset")
+        assert_subset(subset, {"train", "val", "test"}, "FFppRawDataset")
         self.cfg = cfg
         fr = load_frames(cfg)
         fr = fr[(fr.subset == subset) & fr.keep & fr.src.isin(("real",) + tuple(cfg.methods))]
@@ -181,7 +196,8 @@ class FFppRawCore:
     def __getitem__(self, i: int) -> dict:
         t, f, s = self.items[i]
         img = read_png(target_dir(self.cfg, t) / "crops" / f"{f:05d}_{s}.png", cv2.IMREAD_COLOR)
-        return {"image": img, "targets": {"L0": 0 if s == "real" else 1, "method": s, "tid": t}}
+        return {"image": img, "targets": {"L0": 0 if s == "real" else 1, "method": s, "tid": t, "frame_idx": f,
+                                          "video_id": f"{t}_{s}"}}
 
 
 def _to_torch(item: dict) -> dict:

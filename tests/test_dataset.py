@@ -131,7 +131,7 @@ def test_wrapper_class_stable_and_picklable(ready_cfg, monkeypatch):
 
 def test_ffpp_raw_core(ready_cfg):
     with pytest.raises(LeakageError):
-        FFppRawCore(ready_cfg, "test")
+        FFppRawCore(ready_cfg, "dev")
     ds = FFppRawCore(ready_cfg, "train")
     labs = [ds[i]["targets"] for i in range(len(ds))]
     assert {t["method"] for t in labs} == {"real", "DF", "F2F", "FS", "NT", "FSh"}
@@ -152,3 +152,38 @@ def test_train_targets_same_keys(ready_cfg):
     ds = TrainCore(ready_cfg, _split(ready_cfg), rho=0.5)
     keys = {tuple(sorted(ds[i]["targets"])) for i in range(0, 40)}
     assert len(keys) == 1
+
+
+def test_ffpp_raw_core_test_subset_and_ids(ready_cfg):
+    ds = FFppRawCore(ready_cfg, "test")
+    assert len(ds) > 0
+    tg = [ds[i]["targets"] for i in range(len(ds))]
+    assert all(t["video_id"] == f"{t['tid']}_{t['method']}" for t in tg)
+    assert all(isinstance(t["frame_idx"], int) for t in tg)
+    assert all(t["L0"] == 0 for t in tg if t["method"] == "real")
+    assert all(t["video_id"].endswith("_real") for t in tg if t["L0"] == 0)
+    # synth: target 005 (test) không có FSh
+    assert not any(t["tid"] == "005" and t["method"] == "FSh" for t in tg)
+    assert any(t["tid"] == "005" and t["method"] == "DF" for t in tg)
+
+
+def test_traincore_public_cell_api(ready_cfg):
+    from compsynth_ff.composite import composite, item_seed, sample_sigma_q
+    from compsynth_ff.align import EYE_DIST_336
+    from compsynth_ff.labels import region_labels  # noqa: F401
+
+    ds = TrainCore(ready_cfg, _split(ready_cfg))
+    t, f, r, m = ds.fake_slots[0]
+    assert ds.cell_ok(t, f, m, r) and m in ds.usable(t, f)
+    assert (r, m) in ds.allowed and (t, f) in ds.real_frames
+    rm, dm = ds.cell_masks(t, f, r, m)
+    crop = ds.read_crop(t, f, "real")
+    assert crop.shape == (336, 336, 3) and crop.dtype == np.uint8
+    assert rm.dtype == bool and dm.dtype == bool and rm.shape == dm.shape == crop.shape[:2]
+    assert not ds.cell_ok(t, f, m, "no_such_region")
+    # đường _compose == composite dựng từ cell_masks
+    rng = np.random.default_rng(item_seed("x"))
+    img, M, _ = ds._compose(t, f, r, m, m, m, np.random.default_rng(item_seed("x")))
+    sigma, q = sample_sigma_q(rng, EYE_DIST_336, ds.cfg)
+    img2, M2 = composite(crop, ds.read_crop(t, f, m), rm, dm, sigma, q)
+    assert (img == img2).all() and (M == M2).all()

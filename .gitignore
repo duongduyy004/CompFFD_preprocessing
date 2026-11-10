@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Môi trường ảo
+.venv/
+venv/
+
+# Test / công cụ
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Config riêng của từng máy (bản mẫu: config.example.yaml)
+config.yaml
+
+# Dữ liệu và output pipeline (không commit; ffpp_splits/ vẫn được theo dõi)
+out/
+outputs/
+*.mp4
+*.parquet
+
+# Trọng số model tải về (facexlib)
+weights/
+*.pth
+
+# IDE / hệ điều hành
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

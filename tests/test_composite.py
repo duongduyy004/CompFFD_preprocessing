@@ -79,3 +79,9 @@ def test_selfblend_only_inside_mask_and_changes_inside():
     assert (out[far] == real[far]).all()
     core = _erode(m, 6)
     assert np.abs(out[core].astype(int) - real[core].astype(int)).mean() > 1
+
+
+def test_selfblend_empty_mask_returns_real():
+    real = _img(6)
+    out = selfblend(real, np.zeros(real.shape[:2], bool), 2.0, None, np.random.default_rng(0), DEFAULT_T)
+    assert (out == real).all()
