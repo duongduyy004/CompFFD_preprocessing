@@ -27,7 +27,7 @@ def cells_df(o_r: dict, contour_out=None, default=0.8, n=10):
             for f in range(n):
                 rows.append(dict(tid=f"{f:03d}", subset="val", frame_idx=f, method=m, region=r,
                                  o_r=o_r.get((r, m), default), area_px=500, lost=False,
-                                 contour_out_frac=contour_out.get(m, 0.0)))
+                                 contour_out_frac=contour_out.get(m, 0.0), geo_iou=1.0))
     return pd.DataFrame(rows)
 
 
@@ -45,6 +45,15 @@ def test_lost_rows_ignored_in_median():
     df = cells_df({})
     df.loc[(df.region == "eyes") & (df.method == "DF") & (df.frame_idx < 6), ["o_r", "lost"]] = [0.0, True]
     assert ("eyes", "DF") in decide_cells(df, CFG).valid
+
+
+def test_geo_mismatch_rows_ignored_in_median():
+    df = cells_df({})
+    sel = (df.region == "eyes") & (df.method == "DF") & (df.frame_idx < 6)
+    df.loc[sel, ["o_r", "geo_iou"]] = [0.0, 0.2]
+    assert ("eyes", "DF") in decide_cells(df, CFG).valid
+    df.loc[(df.region == "nose") & (df.method == "FS"), "geo_iou"] = 0.1  # mọi frame lệch → ô rỗng
+    assert ("nose", "FS") in decide_cells(df, CFG).empty
 
 
 def test_pick_c_not_always_largest():
@@ -120,3 +129,5 @@ def test_select_e2e_synth(selected):
     assert list((out / "select/overlays").glob("*.png"))
     cells = pd.read_parquet(out / "select/cells.parquet")
     assert set(cells.subset) == {"train", "val", "test"}
+    assert cells.geo_iou.between(0, 1).all() and (cells.geo_iou > 0.5).any()
+    assert "geo_iou" in (out / "select/report.md").read_text(encoding="utf-8")

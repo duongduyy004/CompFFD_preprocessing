@@ -11,6 +11,7 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
+from .align import EYE_DIST_336
 from .parsing import EYES, FACE, MOUTH, NOSE, OCCLUDERS
 
 REGIONS = ("eyes", "nose", "mouth", "skin", "boundary")
@@ -64,7 +65,7 @@ def build_regions(parse_real: np.ndarray, parse_fake: np.ndarray, eye_dist: floa
     a, b = w // 2, w - w // 2
     boundary = _dil(hull, a) & ~_ero(hull, b)
     inner = _ero(hull, b)
-    eyes = _dil(_isin(parse_real, EYES) | _isin(parse_fake, EYES), max(1, int(round(0.03 * eye_dist)))) & inner
+    eyes = _dil(_isin(parse_real, EYES) | _isin(parse_fake, EYES), _eyes_dil(eye_dist)) & inner
     mouth = (_isin(parse_real, MOUTH) | _isin(parse_fake, MOUTH)) & inner & ~eyes
     nose = _isin(parse_real, NOSE) & inner & ~eyes & ~mouth
     skin = inner & ~eyes & ~mouth & ~nose
@@ -85,6 +86,28 @@ def build_regions(parse_real: np.ndarray, parse_fake: np.ndarray, eye_dist: floa
         labels[kept] = IGNORE if is_lost else REGION_ID[r]
         labels[m & occl] = IGNORE
     return RegionMaps(labels=labels, lost=lost, lost_frac=lost_frac)
+
+
+_PART_LABELS = {"eyes": EYES, "nose": NOSE, "mouth": MOUTH}
+EYES_DIL_FRAC = 0.03  # nới vùng eyes theo khoảng cách hai mắt (dùng chung cho build_regions và geo_iou)
+
+
+def _eyes_dil(eye_dist: float) -> int:
+    return max(1, int(round(EYES_DIL_FRAC * eye_dist)))
+
+
+def geo_iou(parse_a: np.ndarray, parse_b: np.ndarray, region: str, eye_dist: float = EYE_DIST_336) -> float:
+    """Độ khớp hình học giữa hai mặt đã căn template (lọc (1), nhật ký 10/11): IoU mask bộ phận cho
+    eyes/nose/mouth, IoU hull mặt cho skin/boundary. Eyes đo trên mask đã nới như định nghĩa vùng eyes
+    (lông mày/mắt mỏng: lệch vài px đã làm IoU thô sụt mạnh). Cả hai rỗng → 0."""
+    if region in _PART_LABELS:
+        a, b = _isin(parse_a, _PART_LABELS[region]), _isin(parse_b, _PART_LABELS[region])
+        if region == "eyes":
+            a, b = _dil(a, _eyes_dil(eye_dist)), _dil(b, _eyes_dil(eye_dist))
+    else:
+        a, b = face_hull(parse_a), face_hull(parse_b)
+    u = int((a | b).sum())
+    return float((a & b).sum()) / u if u else 0.0
 
 
 def region_mask(labels: np.ndarray, region: str) -> np.ndarray:

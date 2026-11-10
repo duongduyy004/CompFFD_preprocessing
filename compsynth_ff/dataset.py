@@ -4,7 +4,7 @@ Trạng thái: chưa chạy thử trên FF++.
 - TrainCore / TrainDataset: real:fake = 1:1; fake ghép online từ ô được phép (ô seen của split, hoặc mọi ô hợp lệ
   khi split_path=None — arm augmentation của detector); ô gán bằng permuted block trong từng video; rho > 0 thay
   real bằng A0-FF (điều kiện I1). Chỉ video train chính thức.
-- EvalCore / EvalDataset: đọc ảnh đã render (val/test). Ảnh tách khỏi targets.
+- EvalCore / EvalDataset: đọc ảnh đã render (val/test). Ảnh tách khỏi targets. xid=True đọc đối chứng XID.
 - FFppRawCore / FFppRawDataset: crop real + 5 fake gốc FF++ theo frame keep (train/val/test); targets có frame_idx, video_id.
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ from .regions import REGIONS, build_regions, region_mask
 from .render_eval import _load_select
 from .select_cells import load_frames
 
-L0_CODE = {"real": 0, "fake": 1, "a0ff": 0}
+L0_CODE = {"real": 0, "fake": 1, "a0ff": 0, "xid": 1}  # xid: dương tính của AUC(real vs XID)
 
 
 def _l1_array(l1: dict) -> np.ndarray:
@@ -71,7 +71,7 @@ class TrainCore:
             c = self.cells.loc[(tid, f, m, r)]
         except KeyError:
             return False
-        return (not bool(c.lost)) and float(c.o_r) >= self.cfg.o_r_min
+        return (not bool(c.lost)) and float(c.o_r) >= self.cfg.o_r_min and float(c.geo_iou) >= self.cfg.geo_iou_min
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
@@ -156,12 +156,14 @@ class TrainCore:
 
 
 class EvalCore:
-    def __init__(self, cfg: Config, subset: str):
+    def __init__(self, cfg: Config, subset: str, xid: bool = False):
+        """xid=True: đọc đối chứng ghép chéo danh tính (manifest_xid.parquet) thay cho manifest chính."""
         assert_subset(subset, {"val", "test"}, "EvalDataset")
         import pandas as pd
 
         self.cfg = cfg
-        self.man = pd.read_parquet(Path(cfg.out_root) / "eval" / subset / "manifest.parquet")
+        name = "manifest_xid.parquet" if xid else "manifest.parquet"
+        self.man = pd.read_parquet(Path(cfg.out_root) / "eval" / subset / name)
 
     def __len__(self) -> int:
         return len(self.man)

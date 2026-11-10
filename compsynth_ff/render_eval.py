@@ -21,8 +21,8 @@ from .diff import dm_mask
 from .extract import target_dir
 from .guards import assert_subset
 from .io_utils import atomic_write_bytes, read_png, write_parquet_atomic
-from .labels import region_labels, template_text
-from .regions import REGIONS, build_regions, region_mask
+from .labels import PLURAL, REGION_NAME, XID_SENTENCE, region_labels, template_text
+from .regions import REGIONS, build_regions, geo_iou, region_mask
 from .select_cells import StaleArtifactError, load_frames
 from .video import keep_evenly
 
@@ -51,17 +51,20 @@ def render_subset(cfg: Config, subset: str) -> Path:
     frames = load_frames(cfg)
     fr = frames[(frames.subset == subset) & frames.keep]
     cells = S["cells"][S["cells"].subset == subset].set_index(["tid", "frame_idx", "method", "region"])
-    rows, skipped = [], []
+    rows, skipped, xrows = [], [], []
+    # donor cho XID: chỉ video real cùng tập con (val với val, test với test) — không rò giữa các split
+    donors = {t: sorted(int(x) for x in fr[(fr.tid == t) & (fr.src == "real")].frame_idx) for t in sorted(fr.tid.unique())}
 
     def skip(tid, f, kind, r, m, why):
         skipped.append(dict(tid=tid, frame_idx=f, kind=kind, region=r, method=m, reason=why))
 
-    def emit(tid, f, kind, r, m, bm, img, sigma, q, orv, flags, l1, text):
+    def emit(tid, f, kind, r, m, bm, img, sigma, q, orv, flags, l1, text, dest=None, **extra):
         rel = Path("eval") / subset / "images" / f"{tid}_{f:05d}_{kind}_{r or 'none'}_{m or 'none'}.jpg"
         atomic_write_bytes(Path(cfg.out_root) / rel, jpeg_bytes(img, q))
-        rows.append(dict(path=rel.as_posix(), tid=tid, subset=subset, frame_idx=f, kind=kind, region=r, method=m,
-                         borrowed_method=bm, sigma=sigma, q=q, o_r=orv, flags=json.dumps(flags),
-                         l1=json.dumps(l1), text=json.dumps(text), config_hash=h))
+        (rows if dest is None else dest).append(dict(
+            path=rel.as_posix(), tid=tid, subset=subset, frame_idx=f, kind=kind, region=r, method=m,
+            borrowed_method=bm, sigma=sigma, q=q, o_r=orv, flags=json.dumps(flags), l1=json.dumps(l1),
+            text=json.dumps(text), config_hash=h, **extra))
 
     for tid in sorted(fr.tid.unique()):
         ft = fr[fr.tid == tid]
@@ -100,6 +103,8 @@ def render_subset(cfg: Config, subset: str) -> Path:
                     skip(tid, f, kind, r, m, "region_lost"); return None  # noqa: E702
                 if float(c.o_r) < cfg.o_r_min:
                     skip(tid, f, kind, r, m, "low_o_r"); return None  # noqa: E702
+                if float(c.geo_iou) < cfg.geo_iou_min:
+                    skip(tid, f, kind, r, m, "geo_mismatch"); return None  # noqa: E702
                 return float(c.o_r)
 
             for r, m in S["valid"]:
@@ -136,8 +141,46 @@ def render_subset(cfg: Config, subset: str) -> Path:
                 text = template_text(None, None, [x for x in REGIONS if l1[x] == "pristine"])
                 emit(tid, f, "a0ff", r, None, bm, img, sigma, q, orv, [], l1, text)
 
+            # Đối chứng XID: bộ phận r lấy từ người real khác (đường nối + lệch hình học/màu, không có generator)
+            others = [t for t in donors if t != tid and donors[t]]
+            for r in REGIONS:
+                rng = np.random.default_rng(item_seed(tid, f, f"{r}|xid", "render"))
+                if not usable:
+                    skip(tid, f, "xid", r, None, "method_missing")
+                    continue
+                bm = pick_borrowed_method(rng, usable)
+                orv = cell_ok(bm, r, "xid")
+                if orv is None:
+                    continue
+                _, pf, de = load(bm)
+                hit = None
+                for _ in range(cfg.xid_max_tries if others else 0):
+                    dt = others[int(rng.integers(0, len(others)))]
+                    df_ = donors[dt][int(rng.integers(0, len(donors[dt])))]
+                    dd = target_dir(cfg, dt)
+                    pdn = read_png(dd / "parse" / f"{df_:05d}_real.png", cv2.IMREAD_UNCHANGED)
+                    g = geo_iou(pr, pdn, r)
+                    if g >= cfg.geo_iou_min and not build_regions(pr, pdn, EYE_DIST_336, S["c"], cfg).lost[r]:
+                        hit = (dt, df_, pdn, g)
+                        break
+                if hit is None:
+                    skip(tid, f, "xid", r, None, "no_donor")
+                    continue
+                dt, df_, pdn, g = hit
+                donor = read_png(target_dir(cfg, dt) / "crops" / f"{df_:05d}_real.png", cv2.IMREAD_COLOR)
+                sigma, q = sample_sigma_q(rng, EYE_DIST_336, cfg)
+                labels = build_regions(pr, pdn, EYE_DIST_336, S["c"], cfg).labels
+                img, M = composite(real, donor, region_mask(labels, r), dm_mask(de, S["tau"], cfg.de_scale), sigma, None)
+                l1 = region_labels(labels, M, r, "xid", cfg)
+                name = REGION_NAME[r][0].upper() + REGION_NAME[r][1:]
+                text = {"sentence": XID_SENTENCE.format(name=name, verb="come" if r in PLURAL else "comes"),
+                        "negatives": [], "method": None, "mechanism": "xid"}
+                emit(tid, f, "xid", r, None, bm, img, sigma, q, orv, [], l1, text, dest=xrows,
+                     donor_tid=dt, donor_frame=df_, geo_iou=g)
+
     man = out / "manifest.parquet"
     write_parquet_atomic(pd.DataFrame(rows), man)
+    write_parquet_atomic(pd.DataFrame(xrows), out / "manifest_xid.parquet")
     write_parquet_atomic(pd.DataFrame(skipped, columns=["tid", "frame_idx", "kind", "region", "method", "reason"]),
                          out / "skipped.parquet")
     return man

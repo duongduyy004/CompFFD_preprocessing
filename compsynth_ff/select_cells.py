@@ -20,7 +20,7 @@ from .guards import assert_val_only
 from .io_utils import read_png, write_json_atomic, write_parquet_atomic, write_png
 from .mdtable import to_md
 from .overlay import draw_regions
-from .regions import REGIONS, build_regions, contour_out_frac, face_hull, region_mask
+from .regions import REGIONS, build_regions, contour_out_frac, face_hull, geo_iou, region_mask
 from .splits import build, write_splits
 
 
@@ -149,13 +149,13 @@ def compute_cells(cfg: Config, tau: float, c: float, frames: pd.DataFrame, b2: d
             mask = region_mask(rm.labels, r)
             rows.append(dict(tid=tid, subset=sub, frame_idx=f, method=m, region=r, o_r=o_r(mask, dm),
                              area_px=int(mask.sum()), lost=bool(rm.lost[r]), contour_out_frac=cof,
-                             dm_area_px=dm_n, dm_out_hull_frac=out_hull))
+                             dm_area_px=dm_n, dm_out_hull_frac=out_hull, geo_iou=geo_iou(pr, pf, r)))
     return pd.DataFrame(rows)
 
 
 def decide_cells(cells_val: pd.DataFrame, cfg: Config) -> ValidCells:
     assert_val_only(cells_val, "decide_cells")
-    ok = cells_val[~cells_val.lost]
+    ok = cells_val[~cells_val.lost & (cells_val.geo_iou >= cfg.geo_iou_min)]  # frame lệch hình học không tính
     med = ok.groupby(["region", "method"]).o_r.median()
     valid, empty, flags, r4, medd = [], [], {}, [], {}
     for r in REGIONS:
@@ -200,6 +200,12 @@ def _report(cfg, out, tau, c, c_scores, mis, cells_val, v, b2) -> str:
         lines += ["## B3. o_r (median, IQR)", "", to_md(q), ""]
         b5 = cells_val.drop_duplicates(["tid", "frame_idx", "method"]).groupby("method").dm_out_hull_frac.mean()
         lines += ["## B5. Tỉ lệ D_m ngoài hull", "", to_md(b5.reset_index()), ""]
+        nl = cells_val[~cells_val.lost]
+        g = nl.groupby(["region", "method"]).geo_iou.agg(
+            q25=lambda x: x.quantile(0.25), median="median",
+            drop_frac=lambda x: float((x < cfg.geo_iou_min).mean())).reset_index()
+        lines += [f"## B8. Khớp hình học geo_iou (ngưỡng {cfg.geo_iou_min}; drop_frac = tỉ lệ frame bị loại)", "",
+                  to_md(g), ""]
     lines += ["## B2. Ảnh ΔE trung bình theo method", ""] + [f"- `select/b2_mean_de_{m}.png`" for m in sorted(b2)] + [""]
     lines += ["## B4. Chọn c", "", to_md(pd.DataFrame({"c": list(c_scores), "edge_in_band": list(c_scores.values())})), ""]
     lines += ["## B6. Cặp (video, method) lệch hàng", "", to_md(mis) if len(mis) else "(không có)", ""]

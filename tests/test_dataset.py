@@ -187,3 +187,22 @@ def test_traincore_public_cell_api(ready_cfg):
     sigma, q = sample_sigma_q(rng, EYE_DIST_336, ds.cfg)
     img2, M2 = composite(crop, ds.read_crop(t, f, m), rm, dm, sigma, q)
     assert (img == img2).all() and (M == M2).all()
+
+
+def test_traincore_cell_ok_rejects_geo_mismatch(ready_cfg):
+    ds = TrainCore(ready_cfg, _split(ready_cfg))
+    t, f, r, m = ds.fake_slots[0]
+    assert ds.cell_ok(t, f, m, r)
+    ds.cells.loc[(t, f, m, r), "geo_iou"] = ready_cfg.geo_iou_min - 0.01
+    assert not ds.cell_ok(t, f, m, r)
+
+
+def test_eval_core_xid(ready_cfg):
+    from compsynth_ff.labels import L1_CODE
+
+    ev = EvalCore(ready_cfg, "val", xid=True)
+    assert len(ev) > 0
+    it, m = ev[0], ev.meta(0)
+    assert m["kind"] == "xid" and it["targets"]["L0"] == 1
+    assert it["targets"]["L1"][["eyes", "nose", "mouth", "skin", "boundary"].index(m["region"])] == L1_CODE["xid"]
+    assert all(EvalCore(ready_cfg, "val").meta(i)["kind"] != "xid" for i in range(3))

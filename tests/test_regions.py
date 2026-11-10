@@ -56,3 +56,29 @@ def test_background_mask_excludes_face_and_invalid():
     valid[:, :20] = False
     bg = background_mask(hull, valid, CFG)
     assert not (bg & hull).any() and not bg[:, :20].any() and bg.sum() > 1000
+
+
+def test_geo_iou_parts_and_hull():
+    import pytest
+
+    from compsynth_ff.regions import geo_iou
+
+    real = draw_label_face()
+    for r in REGIONS:
+        assert geo_iou(real, real, r) == pytest.approx(1.0)
+    open_mouth = draw_label_face(mouth_h=40)
+    assert geo_iou(real, open_mouth, "mouth") < 0.6
+    assert geo_iou(real, open_mouth, "eyes") == pytest.approx(1.0)
+    shifted = np.roll(real, 12, axis=1)  # cả mặt lệch 12 px
+    assert geo_iou(real, shifted, "eyes") < 0.5 and geo_iou(real, shifted, "nose") < 0.7  # dưới ngưỡng lọc 0.5
+    small = draw_label_face(scale=0.7)
+    assert geo_iou(real, small, "skin") < 0.75 and geo_iou(real, small, "skin") == geo_iou(real, small, "boundary")
+    assert geo_iou(np.zeros_like(real), np.zeros_like(real), "nose") == 0.0
+
+
+def test_geo_iou_eyes_tolerates_small_shift_like_region_definition():
+    from compsynth_ff.regions import geo_iou
+
+    real = draw_label_face()
+    down3 = np.roll(real, 3, axis=0)  # lệch 3 px: lông mày mỏng (cao ~7 px) gần như không còn trùng nếu không nới
+    assert geo_iou(real, down3, "eyes") >= 0.5

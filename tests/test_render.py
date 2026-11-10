@@ -35,7 +35,7 @@ def test_render_counts_and_skips(selected_cfg):
     assert n_real > 0 and set(man.tid) == {"004", "005"}
     assert (man.kind == "a0ff").sum() + (sk.kind == "a0ff").sum() == 5 * n_real
     assert not ((man.tid == "005") & (man.method == "FSh")).any()
-    assert set(sk.reason) <= {"region_lost", "low_o_r", "method_missing", "misaligned"}
+    assert set(sk.reason) <= {"region_lost", "low_o_r", "method_missing", "misaligned", "geo_mismatch"}
     assert {"path", "kind", "region", "method", "borrowed_method", "sigma", "q", "o_r", "flags", "l1", "text",
             "config_hash"} <= set(man.columns)
     fake = man[man.kind == "fake"].iloc[0]
@@ -86,3 +86,42 @@ def test_region_lost_item_skipped(selected_cfg, tmp_path):
     sk = pd.read_parquet(out / "eval/test/skipped.parquet")
     hit = sk[(sk.tid == "004") & (sk.frame_idx == f0) & (sk.region == "mouth") & (sk.method == "DF")]
     assert (hit.reason == "region_lost").any()
+
+
+def test_geo_mismatch_item_skipped(selected_cfg, tmp_path):
+    out = tmp_path / "out"
+    shutil.copytree(selected_cfg.out_root, out)
+    cfg = make_cfg(selected_cfg.data_root.parent, out)
+    cp = out / "select/cells.parquet"
+    cells = pd.read_parquet(cp)
+    f0 = int(cells[(cells.tid == "004")].frame_idx.min())
+    sel = (cells.tid == "004") & (cells.frame_idx == f0) & (cells.region == "mouth") & (cells.method == "DF")
+    cells.loc[sel, "geo_iou"] = 0.1
+    cells.to_parquet(cp, index=False)
+    man = pd.read_parquet(render_subset(cfg, "test"))
+    sk = pd.read_parquet(out / "eval/test/skipped.parquet")
+    hit = sk[(sk.tid == "004") & (sk.frame_idx == f0) & (sk.region == "mouth") & (sk.method == "DF")]
+    assert (hit.reason == "geo_mismatch").any()
+    assert not ((man.tid == "004") & (man.frame_idx == f0) & (man.region == "mouth") & (man.method == "DF")).any()
+
+
+def test_xid_control_manifest(selected_cfg):
+    cfg = selected_cfg
+    man = pd.read_parquet(render_subset(cfg, "test"))
+    xp = cfg.out_root / "eval/test/manifest_xid.parquet"
+    xid = pd.read_parquet(xp)
+    sk = pd.read_parquet(cfg.out_root / "eval/test/skipped.parquet")
+    n_real = (man.kind == "real").sum()
+    assert "xid" not in set(man.kind)  # manifest chính không đổi hợp đồng
+    assert len(xid) > 0 and set(xid.kind) == {"xid"}
+    assert len(xid) + (sk.kind == "xid").sum() == 5 * n_real
+    assert (xid.donor_tid != xid.tid).all() and set(xid.donor_tid) <= set(man.tid)  # donor cùng tập test
+    assert (xid.geo_iou >= cfg.geo_iou_min).all() and xid.borrowed_method.notna().all()
+    assert set(sk[sk.kind == "xid"].reason) <= {"region_lost", "low_o_r", "method_missing", "misaligned",
+                                                  "geo_mismatch", "no_donor"}
+    r = xid.iloc[0]
+    assert json.loads(r.l1)[r.region] == "xid"
+    first = sorted(hashlib.sha1((cfg.out_root / p).read_bytes()).hexdigest() for p in xid.path)
+    render_subset(cfg, "test")
+    again = pd.read_parquet(xp)
+    assert sorted(hashlib.sha1((cfg.out_root / p).read_bytes()).hexdigest() for p in again.path) == first

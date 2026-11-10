@@ -24,3 +24,12 @@ def test_stage_hash_scoping():
     c = dataclasses.replace(a, crf=28)
     assert stage_hash(a, "extract") != stage_hash(c, "extract")
     assert len(stage_hash(a, "render")) == 12
+
+
+def test_geo_and_xid_fields():
+    a = load_config(EXAMPLE)
+    assert a.geo_iou_min == 0.5 and a.xid_max_tries == 10
+    g = dataclasses.replace(a, geo_iou_min=0.6)
+    assert stage_hash(a, "extract") == stage_hash(g, "extract") and stage_hash(a, "select") != stage_hash(g, "select")
+    x = dataclasses.replace(a, xid_max_tries=5)
+    assert stage_hash(a, "select") == stage_hash(x, "select") and stage_hash(a, "render") != stage_hash(x, "render")

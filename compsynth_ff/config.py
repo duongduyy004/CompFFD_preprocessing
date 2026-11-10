@@ -47,6 +47,7 @@ class Config:
     min_valid_per_axis: int = 3
     min_holdable: int = 15
     bg_misalign_factor: float = 3.0
+    geo_iou_min: float = 0.5  # lọc khớp hình học real–nguồn ghép (nhật ký 10/11)
     # render
     n_val_render: int = 8
     u_range: tuple = (0.01, 0.12)
@@ -54,6 +55,7 @@ class Config:
     ignore_spill_frac: float = 0.05
     seed: int = 20261109
     n_squares: int = 1
+    xid_max_tries: int = 10  # số donor thử cho đối chứng XID
 
 
 _PATH_FIELDS = {"data_root", "out_root", "splits_dir"}
@@ -66,8 +68,9 @@ _STAGE_FIELDS = {
 }
 _STAGE_FIELDS["select"] = _STAGE_FIELDS["extract"] + [
     "tau_percentile", "o_r_min", "region_lost_max", "nose_min_frac", "boundary_c_grid", "r4_contour_out",
-    "r4_frame_frac", "min_valid_per_axis", "min_holdable", "bg_misalign_factor", "seed", "n_squares"]
-_STAGE_FIELDS["render"] = _STAGE_FIELDS["select"] + ["n_val_render", "u_range", "jpeg_q", "ignore_spill_frac"]
+    "r4_frame_frac", "min_valid_per_axis", "min_holdable", "bg_misalign_factor", "geo_iou_min", "seed", "n_squares"]
+_STAGE_FIELDS["render"] = _STAGE_FIELDS["select"] + ["n_val_render", "u_range", "jpeg_q", "ignore_spill_frac",
+                                                        "xid_max_tries"]
 
 
 def load_config(path: Path) -> Config:

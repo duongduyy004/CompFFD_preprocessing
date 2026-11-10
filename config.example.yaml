@@ -31,6 +31,7 @@ r4_frame_frac: 0.30
 min_valid_per_axis: 3
 min_holdable: 15
 bg_misalign_factor: 3.0
+geo_iou_min: 0.5        # bỏ mẫu ghép lệch hình học (IoU bộ phận/hull real–nguồn); chỉnh trên val
 
 # render (P5–P6)
 n_val_render: 8
@@ -39,3 +40,4 @@ jpeg_q: [75, 95]
 ignore_spill_frac: 0.05
 seed: 20261109
 n_squares: 1
+xid_max_tries: 10       # đối chứng XID: số donor thử

@@ -63,3 +63,29 @@ def test_choose_primary_rules():
     d, why = choose_primary([_det(80, 400), big], CFG)
     assert why == "ok" and d is big  # 0.16 ≤ 0.25, chọn mặt lớn nhất
     assert choose_primary([_det(60)], CFG)[1] == "small_face"
+
+
+def test_retinaface_init_silences_torchvision_pretrained_warning(monkeypatch):
+    import sys
+    import types
+    import warnings
+
+    from compsynth_ff.align import RetinaFaceDetector
+
+    def fake_init(*a, **kw):  # mô phỏng facexlib gọi resnet50(pretrained=False)
+        warnings.warn("The parameter 'pretrained' is deprecated since 0.13 and may be removed in the future, "
+                      "please use 'weights' instead.", UserWarning)
+        warnings.warn("Arguments other than a weight enum or `None` for 'weights' are deprecated since 0.13 and may "
+                      "be removed in the future.", UserWarning)
+        warnings.warn("cảnh báo khác vẫn phải hiện", UserWarning)
+        return object()
+
+    pkg = types.ModuleType("facexlib")
+    det = types.ModuleType("facexlib.detection")
+    det.init_detection_model = fake_init
+    monkeypatch.setitem(sys.modules, "facexlib", pkg)
+    monkeypatch.setitem(sys.modules, "facexlib.detection", det)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        RetinaFaceDetector(device="cpu")
+    assert [str(x.message) for x in w] == ["cảnh báo khác vẫn phải hiện"]

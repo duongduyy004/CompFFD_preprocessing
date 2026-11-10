@@ -75,9 +75,16 @@ class RetinaFaceDetector:
     """RetinaFace (facexlib). Chỉ chạy trên máy có torch/facexlib."""
 
     def __init__(self, device: str = "cuda", score_thr: float = 0.9):
+        import warnings
+
         from facexlib.detection import init_detection_model  # noqa: import muộn
 
-        self.model = init_detection_model("retinaface_resnet50", half=False, device=device)
+        # facexlib gọi torchvision resnet50(pretrained=False) — tương đương weights=None, trọng số nạp ngay sau
+        # từ checkpoint của facexlib, nên hai cảnh báo deprecated này vô hại; chỉ chặn đúng chúng, lúc khởi tạo.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r"The parameter 'pretrained' is deprecated", category=UserWarning)
+            warnings.filterwarnings("ignore", message=r"Arguments other than a weight enum", category=UserWarning)
+            self.model = init_detection_model("retinaface_resnet50", half=False, device=device)
         self.score_thr = score_thr
 
     def detect(self, img_bgr: np.ndarray) -> list:
