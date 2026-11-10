@@ -50,15 +50,40 @@ def rendered_cfg(synth_root, tmp_path_factory):
 
 
 def test_qc_fast_e2e(rendered_cfg):
+    import csv
+    import re
+
     p = run_qc(rendered_cfg, fast=True)
     t = p.read_text(encoding="utf-8")
-    for q in ("Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8"):
-        assert q in t
-    assert (rendered_cfg.out_root / "qc/manual_check.csv").exists()
+    for q in ("Q1", "Q4", "Q7", "Q8", "Q9"):
+        assert f"| {q}" in t, q
+    for q in ("Q2", "Q3", "Q5", "Q6"):
+        assert f"| {q} " not in t, q
+    assert len(re.findall(r"\| Q4", t)) == 2 and "fake gốc" in t
+    rows = list(csv.DictReader((rendered_cfg.out_root / "qc/manual_check.csv").open(encoding="utf-8")))
+    assert 0 < len(rows) <= 100 and all("/eval/val/" in r["path"].replace("\\", "/") or
+                                        r["path"].startswith("eval/val/") for r in rows)
+    assert {"path", "tid", "frame", "method", "region", "ok", "note"} <= set(rows[0])
     assert not (rendered_cfg.out_root / "eval/test").exists()  # QC không đọc/ghi test
+
+
+def test_q9_threshold():
+    import pandas as pd
+
+    from compsynth_ff.qc import q9_result
+
+    def sim(none_df):
+        rows = []
+        for m, frac in none_df.items():
+            n_none = int(round(frac * 100))
+            rows += [dict(method=m, none=i < n_none, k=0 if i < n_none else 2, m0_frac=0.05) for i in range(100)]
+        return pd.DataFrame(rows)
+
+    assert q9_result(sim({"DF": 0.10, "NT": 0.25})).passed is False
+    assert q9_result(sim({"DF": 0.10, "NT": 0.20})).passed is True
 
 
 def test_qc_reports_progress(rendered_cfg, capsys):
     run_qc(rendered_cfg, fast=True)
     err = capsys.readouterr().err
-    assert "qc" in err and "5/5" in err
+    assert "qc" in err and "4/4" in err

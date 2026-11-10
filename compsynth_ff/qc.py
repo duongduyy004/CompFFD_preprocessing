@@ -1,6 +1,7 @@
-"""P7: QC Q1–Q8 với tiêu chí đặt trước. Probe train trên target train (ghép online), đánh giá trên eval/val.
+"""P7 (spec augmentation 11/11 §6): QC Q1, Q4, Q7, Q8, Q9 với tiêu chí đặt trước.
 
 Trạng thái: chưa chạy thử trên FF++. Không đọc eval/test.
+Q4 so probe thống kê toàn ảnh trên ảnh ghép với cùng probe trên fake gốc; Q9 mô phỏng bộ bốc mẫu trên train.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from sklearn.preprocessing import StandardScaler
 
 from . import progress
 from .config import Config
-from .dataset import EvalCore, TrainCore
+from .dataset import EvalCore, FFppRawCore, TrainCore
 from .mdtable import to_md
 from .regions import REGIONS
 from .select_cells import load_frames
@@ -78,48 +79,47 @@ def q1_q8_tables(cfg: Config) -> list:
             QCResult("Q8", f"{n_drop} frame bị loại", None, None, "xem qc/tables.md; lệch lớn giữa method → selection bias")]
 
 
-def q2(cfg: Config) -> QCResult:
-    from .splits import build
-
-    vc = json.loads((Path(cfg.out_root) / "select/valid_cells.json").read_text(encoding="utf-8"))
-    _, meta = build(cfg.seed, cfg.n_squares, vc["empty"])
-    n = meta["n_holdable"]
-    return QCResult("Q2", n, None, n >= cfg.min_holdable, f"ô hợp lệ {len(vc['valid'])}, giữ lại được {n} (≥ {cfg.min_holdable})")
+Q9_MAX_NONE = 0.20  # tỉ lệ phải dùng fake gốc thay thế tối đa cho mỗi method (spec §6, đã duyệt)
 
 
-def _train_items(cfg, n, rho=0.0):
-    ds = TrainCore(cfg, None, rho=rho)
-    idx = np.linspace(0, len(ds) - 1, min(n, len(ds))).astype(int)
-    return [ds[int(i)] for i in idx]
+def _even(n_total: int, n: int) -> np.ndarray:
+    return np.linspace(0, n_total - 1, min(n, n_total)).astype(int)
 
 
-def q4(cfg: Config, fast: bool) -> QCResult:
-    tr = _train_items(cfg, 200 if fast else 4000)
+def _probe(Xtr, ytr, Xv, yv, gv, fast):
+    sc = StandardScaler().fit(Xtr)
+    clf = LogisticRegression(max_iter=2000).fit(sc.transform(Xtr), ytr)
+    s = clf.predict_proba(sc.transform(Xv))[:, 1]
+    return bootstrap_ci(auc, yv, s, gv, n=200 if fast else 1000)
+
+
+def q4(cfg: Config, fast: bool) -> list:
+    n = 200 if fast else 4000
+    ds = TrainCore(cfg)
+    tr = [ds[int(i)] for i in _even(len(ds), n)]
+    tr = [it for it in tr if not it["targets"].get("fallback", False)]  # chỉ ảnh ghép thật sự
     X = np.stack([fft_dct_features(it["image"]) for it in tr])
     y = np.array([it["targets"]["L0"] for it in tr])
     ev = EvalCore(cfg, "val")
-    sel = [i for i in range(len(ev)) if ev.man.iloc[i]["kind"] in ("real", "fake")]
+    sel = list(range(len(ev)))
     if fast:
         sel = sel[:: max(1, len(sel) // 200)]
     Xv = np.stack([fft_dct_features(ev[i]["image"]) for i in sel])
     yv = np.array([ev[i]["targets"]["L0"] for i in sel])
     gv = np.array([ev.man.iloc[i]["tid"] for i in sel])
-    sc = StandardScaler().fit(X)
-    clf = LogisticRegression(max_iter=2000).fit(sc.transform(X), y)
-    s = clf.predict_proba(sc.transform(Xv))[:, 1]
-    p, lo, hi = bootstrap_ci(auc, yv, s, gv, n=200 if fast else 1000)
-    return QCResult("Q4", p, (lo, hi), bool(np.isfinite(hi) and hi <= 0.60), "DCT/FFT + logistic; đạt khi cận trên CI ≤ 0.60")
-
-
-def q3_q5_q6(cfg: Config, fast: bool) -> list:
-    try:
-        import torch  # noqa: F401
-    except ImportError:
-        note = "cần torch (chạy trên máy chạy)"
-        return [QCResult(n, "—", None, None, note) for n in ("Q3", "Q5", "Q6")]
-    from .qc_probes import run_probes
-
-    return run_probes(cfg, fast)
+    p, lo, hi = _probe(X, y, Xv, yv, gv, fast)
+    out = [QCResult("Q4", p, (lo, hi), bool(np.isfinite(hi) and hi <= 0.60),
+                    "real vs ảnh ghép; DCT/FFT + logistic; đạt khi cận trên CI ≤ 0.60")]
+    rtr, rva = FFppRawCore(cfg, "train"), FFppRawCore(cfg, "val")
+    a = [rtr[int(i)] for i in _even(len(rtr), n)]
+    b = [rva[int(i)] for i in _even(len(rva), 200 if fast else 2000)]
+    p2, lo2, hi2 = _probe(np.stack([fft_dct_features(it["image"]) for it in a]),
+                          np.array([it["targets"]["L0"] for it in a]),
+                          np.stack([fft_dct_features(it["image"]) for it in b]),
+                          np.array([it["targets"]["L0"] for it in b]),
+                          np.array([it["targets"]["tid"] for it in b]), fast)
+    out.append(QCResult("Q4 (fake gốc)", p2, (lo2, hi2), None, "cùng probe trên real vs fake gốc FF++, chỉ để so"))
+    return out
 
 
 def q7_sheet(cfg: Config) -> QCResult:
@@ -131,27 +131,55 @@ def q7_sheet(cfg: Config) -> QCResult:
         done = [r for r in rows if r.get("ok", "").strip() in ("0", "1")]
         if done:
             err = 1 - np.mean([int(r["ok"]) for r in done])
-            return QCResult("Q7", float(err), None, bool(err <= 0.05), f"{len(done)} overlay đã kiểm; lỗi ≤ 5%")
-        return QCResult("Q7", "chưa điền", None, None, "điền cột ok (1 đúng / 0 sai) trong qc/manual_check.csv")
-    ov = sorted((Path(cfg.out_root) / "select/overlays").glob("*.png"))
+            return QCResult("Q7", float(err), None, bool(err <= 0.05),
+                            f"{len(done)} ảnh ghép đã kiểm; tỉ lệ vô nghĩa ≤ 5%")
+        return QCResult("Q7", "chưa điền", None, None, "điền cột ok (1 hợp lý / 0 vô nghĩa) trong qc/manual_check.csv")
+    man = pd.read_parquet(Path(cfg.out_root) / "eval" / "val" / "manifest.parquet")
+    fk = man[man.kind == "fake"].reset_index(drop=True)
+    fk = fk.iloc[_even(len(fk), 100)] if len(fk) else fk
     with p.open("w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["path", "tid", "frame", "method", "ok", "note"])
-        for o in ov:
-            tid, f, m = o.stem.split("_")
-            w.writerow([o.as_posix(), tid, f, m, "", ""])
-    return QCResult("Q7", "chưa điền", None, None, f"đã tạo {len(ov)} dòng; điền cột ok (1/0)")
+        w.writerow(["path", "tid", "frame", "method", "region", "ok", "note"])
+        for r in fk.itertuples():
+            w.writerow([r.path, r.tid, r.frame_idx, r.method, r.region, "", ""])
+    return QCResult("Q7", "chưa điền", None, None,
+                    f"đã tạo {len(fk)} dòng ảnh ghép val; điền ok (1 hợp lý / 0 vô nghĩa: môi đôi, mắt lệch…)")
+
+
+def q9_result(sim: pd.DataFrame) -> QCResult:
+    by = sim.groupby("method").none.mean()
+    worst = float(by.max()) if len(by) else float("nan")
+    note = ", ".join(f"{m}={v:.2f}" for m, v in by.items())
+    return QCResult("Q9", worst, None, bool(len(by) and worst <= Q9_MAX_NONE),
+                    f"tỉ lệ fallback theo method ({note}); đạt khi mọi method ≤ {Q9_MAX_NONE}")
+
+
+def q9(cfg: Config) -> QCResult:
+    from .sampler import CellIndex
+    from .select_cells import simulate_plans
+
+    sel = Path(cfg.out_root) / "select"
+    cells = pd.read_parquet(sel / "cells.parquet")
+    mis = {tuple(x) for x in json.loads((sel / "misaligned.json").read_text(encoding="utf-8"))}
+    fr = load_frames(cfg)
+    sim = simulate_plans(cfg, CellIndex.from_cells(cells[cells.subset == "train"], cfg), fr[fr.subset == "train"],
+                         mis, "q9")
+    (Path(cfg.out_root) / "qc").mkdir(parents=True, exist_ok=True)
+    k = sim[~sim.none].groupby(["method", "k"]).size().reset_index(name="n")
+    (Path(cfg.out_root) / "qc" / "q9_sampler.md").write_text(
+        "## Q9 phân bố số vùng k' theo method (train)\n\n" + to_md(k) + "\n", encoding="utf-8")
+    return q9_result(sim)
 
 
 def run_qc(cfg: Config, fast: bool = False) -> Path:
-    steps = [("Q1, Q8", lambda: q1_q8_tables(cfg)), ("Q2", lambda: [q2(cfg)]), ("Q4", lambda: [q4(cfg, fast)]),
-             ("Q3, Q5, Q6", lambda: q3_q5_q6(cfg, fast)), ("Q7", lambda: [q7_sheet(cfg)])]
+    steps = [("Q1, Q8", lambda: q1_q8_tables(cfg)), ("Q4", lambda: q4(cfg, fast)), ("Q7", lambda: [q7_sheet(cfg)]),
+             ("Q9", lambda: [q9(cfg)])]
     res = []
     with progress.bar(total=len(steps), desc="qc", unit="bước") as pb:
         for name, fn in steps:
             pb.set_postfix_str(name, refresh=True)
             res += fn()
             pb.update(1)
-    order = {f"Q{i}": i for i in range(1, 9)}
-    res.sort(key=lambda r: order.get(r.name, 99))
+    order = {f"Q{i}": i for i in range(1, 10)}
+    res.sort(key=lambda r: (order.get(r.name.split()[0], 99), r.name))
     return write_report(res, Path(cfg.out_root) / "qc")
