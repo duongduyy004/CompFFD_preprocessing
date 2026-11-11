@@ -9,6 +9,8 @@ Bất biến: các vùng rời nhau và o_r = |vùng ∩ D_m| / |vùng| nên |M�
 from __future__ import annotations
 
 import math
+
+import cv2
 from typing import NamedTuple
 
 import numpy as np
@@ -71,6 +73,8 @@ def sample_plan(index: CellIndex, tid, f, usable: list, rng: np.random.Generator
     if sum(elig.values()) < thr:
         return None
     names = [r for r in SAMPLE_REGIONS if r in elig]
+    if rng.random() < getattr(cfg, "p_full_face", 0.0):  # k_reg = 4: mọi vùng đủ điều kiện (cả mặt)
+        return Plan(method, tuple(names), int(sum(elig.values())))
     ks = list(cfg.k_choices)
     for _ in range(cfg.max_tries):
         k = min(int(ks[int(rng.integers(0, len(ks)))]), len(names))
@@ -89,3 +93,16 @@ def build_m0(parse_real: np.ndarray, parse_fake: np.ndarray, de_u8: np.ndarray, 
     for r in regions:
         union |= region_mask(labels, r)
     return union & dm_mask(de_u8, tau, cfg.de_scale)
+
+
+def erode_mask(m0: np.ndarray, rng: np.random.Generator, cfg) -> tuple:
+    """Erode ngẫu nhiên (p = erode_p, kernel ellipse lẻ ~ U{erode_k}); chỉ thu mask vào trong M₀.
+    Nếu kết quả dưới ngưỡng diện tích thì trả M₀ gốc. Trả (mask, có_erode)."""
+    if rng.random() >= cfg.erode_p:
+        return m0, False
+    lo, hi = cfg.erode_k
+    k = int(rng.choice(np.arange(lo | 1, hi + 1, 2)))
+    out = cv2.erode(m0.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))).astype(bool)
+    if int(out.sum()) < area_threshold(cfg):
+        return m0, False
+    return out, True
