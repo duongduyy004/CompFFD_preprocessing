@@ -22,6 +22,9 @@ def ready_cfg(synth_root, tmp_path_factory):
     run_extract(cfg, discover_targets(cfg), FakeDetector, FakeParser, reencoder=fake_reenc)
     run_select(cfg)
     render_subset(cfg, "val")
+    from compsynth_ff.raw_export import export_raw
+
+    export_raw(cfg, discover_targets(cfg), FakeDetector)
     return cfg
 
 

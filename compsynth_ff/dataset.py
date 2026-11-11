@@ -160,21 +160,46 @@ class EvalCore:
 
 
 class FFppRawCore:
+    """Đọc ffpp_raw (spec can_bang_duong_noi §2): mỗi video căn độc lập. Giữ giao diện cũ:
+    items = [(tid, frame_idx, method)] (chỉ keep); targets {L0, method, tid, frame_idx, video_id}."""
+
     def __init__(self, cfg: Config, subset: str):
         assert_subset(subset, {"train", "val", "test"}, "FFppRawDataset")
         self.cfg = cfg
-        fr = load_frames(cfg)
-        fr = fr[(fr.subset == subset) & fr.keep & fr.src.isin(("real",) + tuple(cfg.methods))]
-        self.items = sorted((t, int(f), s) for t, f, s in fr[["tid", "frame_idx", "src"]].itertuples(index=False))
+        man = _raw_manifest(cfg)
+        man = man[(man.split == subset) & man.keep]
+        self._path = {(t, int(f), m): p for t, f, m, p in man[["tid", "frame_idx", "method", "path"]].itertuples(index=False)}
+        self.items = sorted(self._path)
 
     def __len__(self) -> int:
         return len(self.items)
 
     def __getitem__(self, i: int) -> dict:
         t, f, s = self.items[i]
-        img = read_png(target_dir(self.cfg, t) / "crops" / f"{f:05d}_{s}.png", cv2.IMREAD_COLOR)
+        img = read_png(Path(self.cfg.out_root) / self._path[(t, f, s)], cv2.IMREAD_COLOR)
         return {"image": img, "targets": {"L0": 0 if s == "real" else 1, "method": s, "tid": t, "frame_idx": f,
                                           "video_id": f"{t}_{s}"}}
+
+
+def _raw_manifest(cfg: Config):
+    import pandas as pd
+
+    from .raw_export import raw_root
+
+    man = pd.read_parquet(raw_root(cfg) / "manifest.parquet")
+    want = stage_hash(cfg, "raw")
+    if len(man) and not (man.config_hash == want).all():
+        raise StaleArtifactError(f"ffpp_raw được tạo với config khác (hash {man.config_hash.iloc[0]} ≠ {want}); "
+                                 "chạy lại export-raw --force")
+    return man
+
+
+def expected_videos(cfg: Config, subset: str) -> dict:
+    """{video_id: nhãn} của mọi video trong split, kể cả video không còn frame keep (detector chấm điểm 0)."""
+    assert_subset(subset, {"train", "val", "test"}, "expected_videos")
+    man = _raw_manifest(cfg)
+    man = man[man.split == subset]
+    return {v: (0 if m == "real" else 1) for v, m in man[["video_id", "method"]].drop_duplicates().itertuples(index=False)}
 
 
 def _to_torch(item: dict) -> dict:
