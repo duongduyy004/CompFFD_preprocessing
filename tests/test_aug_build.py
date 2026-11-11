@@ -142,3 +142,45 @@ def test_aug_deterministic_and_resume(built, tmp_path, monkeypatch):
 
     man2 = pd.read_parquet(build_aug(cfg, ts, Boom))
     assert len(man2) == len(man1)
+
+
+def test_augcore_lists(built):
+    from compsynth_ff.dataset import AugCore
+
+    cfg, _, man = built
+    ac = AugCore(cfg)
+    ok = man[man.skipped == ""]
+    r = ok[ok.kind == "rep"].iloc[0]
+    assert sorted(ac.rep(r.tid, int(r.frame_idx))) == sorted(
+        ok[(ok.kind == "rep") & (ok.tid == r.tid) & (ok.frame_idx == r.frame_idx)].path)
+    assert sum(len(ac.seam(t, int(f))) for t, f in ok[["tid", "frame_idx"]].drop_duplicates().itertuples(index=False)) \
+        == int((ok.kind == "seam").sum())
+    img = ac.read(r.path)
+    assert img.shape == (336, 336, 3) and img.dtype == np.uint8
+    assert ac.meta(r.path)["method"] == r.method
+    assert ac.rep("khong_co", 0) == []
+
+
+def test_augcore_stale(built):
+    from compsynth_ff.dataset import AugCore
+    from compsynth_ff.select_cells import StaleArtifactError
+
+    cfg, _, _ = built
+    with pytest.raises(StaleArtifactError):
+        AugCore(dataclasses.replace(cfg, blend_r=(1.0,)))
+
+
+def test_augcore_train_only(built, tmp_path):
+    from compsynth_ff.dataset import AugCore
+    from compsynth_ff.guards import LeakageError
+
+    cfg0, ts, man = built
+    out = tmp_path / "o"
+    shutil.copytree(cfg0.out_root, out)
+    cfg = dataclasses.replace(cfg0, out_root=out)
+    test_tid = sorted(t.tid for t in ts if t.subset == "test")[0]
+    bad = man.iloc[:1].copy()
+    bad["tid"] = test_tid
+    pd.concat([man, bad]).to_parquet(out / "ffpp_aug/manifest.parquet", index=False)
+    with pytest.raises(LeakageError):
+        AugCore(cfg)

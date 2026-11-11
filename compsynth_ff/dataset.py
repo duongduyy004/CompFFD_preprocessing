@@ -202,6 +202,43 @@ def expected_videos(cfg: Config, subset: str) -> dict:
     return {v: (0 if m == "real" else 1) for v, m in man[["video_id", "method"]].drop_duplicates().itertuples(index=False)}
 
 
+class AugCore:
+    """Đọc ffpp_aug/train (spec can_bang_duong_noi §3): rep (nhãn fake) và seam (nhãn real) theo (tid, frame).
+    Dừng khi manifest khác hash stage `aug`; chỉ chấp nhận video train."""
+
+    def __init__(self, cfg: Config):
+        import pandas as pd
+
+        from .aug_build import aug_root
+
+        self.cfg = cfg
+        man = pd.read_parquet(aug_root(cfg) / "manifest.parquet")
+        want = stage_hash(cfg, "aug")
+        if len(man) and not (man.config_hash == want).all():
+            raise StaleArtifactError(f"ffpp_aug được tạo với config khác (hash {man.config_hash.iloc[0]} ≠ {want}); "
+                                     "chạy lại build-aug --force")
+        sub = load_frames(cfg).drop_duplicates("tid").set_index("tid").subset
+        for t in set(man.tid):
+            assert_subset(str(sub.get(t, "unknown")), {"train"}, "AugCore")
+        ok = man[man.skipped == ""]
+        self._lists: dict = {}
+        for kind, t, f, path in ok[["kind", "tid", "frame_idx", "path"]].itertuples(index=False):
+            self._lists.setdefault((kind, str(t), int(f)), []).append(path)
+        self._meta = {r["path"]: r for r in ok.to_dict("records")}
+
+    def rep(self, tid, f) -> list:
+        return list(self._lists.get(("rep", str(tid), int(f)), []))
+
+    def seam(self, tid, f) -> list:
+        return list(self._lists.get(("seam", str(tid), int(f)), []))
+
+    def read(self, path) -> np.ndarray:
+        return read_png(Path(self.cfg.out_root) / path, cv2.IMREAD_COLOR)
+
+    def meta(self, path) -> dict:
+        return dict(self._meta[path])
+
+
 def _to_torch(item: dict) -> dict:
     import torch
 
