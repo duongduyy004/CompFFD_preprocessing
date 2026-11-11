@@ -95,3 +95,25 @@ def test_legacy_select_hash_matches_commit_2f46860(tmp_path):
     assert legacy_select_hash(p) == "747c9fd9b1e2"
     p.write_text(LEGACY_EXAMPLE_YAML.replace("o_r_min: 0.3", "o_r_min: 0.25"), encoding="utf-8")
     assert legacy_select_hash(p) != "747c9fd9b1e2"
+
+
+def test_aug_fields_defaults():
+    a = load_config(EXAMPLE)
+    assert a.aug_k == 4 and a.p_full_face == 0.2 and a.k_choices == (1, 2, 3) and a.min_mask_frac == 0.01
+    assert a.erode_p == 0.3 and a.erode_k == (3, 19)
+    assert a.blend_r == (0.25, 0.5, 0.75, 1.0, 1.0, 1.0)
+    assert a.blur1_k == (5, 25) and a.blur2_k == (5, 25) and a.blur2_sigma == (5.0, 45.0)
+    assert a.seam_delta == (5, 10) and a.geo_iou_min == 0.5 and a.jpeg_q == (75, 95)
+
+
+def test_aug_hash_scope():
+    a = load_config(EXAMPLE)
+    for f, v in (("blend_r", (1.0,)), ("seam_delta", (3, 4)), ("aug_k", 2), ("p_full_face", 0.0)):
+        b = dataclasses.replace(a, **{f: v})
+        assert stage_hash(a, "aug") != stage_hash(b, "aug") and stage_hash(a, "select") == stage_hash(b, "select")
+
+
+def test_raw_hash_is_extract():
+    a = load_config(EXAMPLE)
+    assert stage_hash(a, "raw") == stage_hash(a, "extract")
+    assert stage_hash(a, "raw") != stage_hash(dataclasses.replace(a, crf=28), "raw")

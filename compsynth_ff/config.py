@@ -48,6 +48,16 @@ class Config:
     min_mask_frac: float = 0.01
     k_choices: tuple = (1, 2, 3)
     max_tries: int = 30
+    # tăng cường lưu sẵn ffpp_aug (T1–T7, chot_preprocessing 11/11)
+    aug_k: int = 4
+    p_full_face: float = 0.2
+    erode_p: float = 0.3
+    erode_k: tuple = (3, 19)
+    blend_r: tuple = (0.25, 0.5, 0.75, 1.0, 1.0, 1.0)
+    blur1_k: tuple = (5, 25)
+    blur2_k: tuple = (5, 25)
+    blur2_sigma: tuple = (5.0, 45.0)
+    seam_delta: tuple = (5, 10)
     # render
     n_val_render: int = 8
     u_range: tuple = (0.01, 0.12)
@@ -57,7 +67,8 @@ class Config:
 
 
 _PATH_FIELDS = {"data_root", "out_root", "splits_dir"}
-_TUPLE_FIELDS = {"methods", "u_range", "jpeg_q", "k_choices"}
+_TUPLE_FIELDS = {"methods", "u_range", "jpeg_q", "k_choices", "erode_k", "blend_r", "blur1_k", "blur2_k",
+                 "blur2_sigma", "seam_delta"}
 # Khóa của thiết kế lưới (vùng × method) đã bỏ theo spec 11/11: config cũ vẫn nạp được, chỉ cảnh báo.
 DEPRECATED_KEYS = frozenset({"o_r_min", "boundary_c_grid", "r4_contour_out", "r4_frame_frac", "min_valid_per_axis",
                              "min_holdable", "n_squares", "xid_max_tries"})
@@ -73,6 +84,11 @@ _STAGE_FIELDS["select"] = _STAGE_FIELDS["extract"] + [
 _STAGE_FIELDS["render"] = _STAGE_FIELDS["select"] + [
     "n_val_render", "u_range", "jpeg_q", "ignore_spill_frac", "geo_iou_min", "min_mask_frac", "k_choices",
     "max_tries", "seed"]
+
+_STAGE_FIELDS["raw"] = list(_STAGE_FIELDS["extract"])  # ffpp_raw: căn độc lập, cùng tham số extract
+_STAGE_FIELDS["aug"] = _STAGE_FIELDS["select"] + [
+    "geo_iou_min", "min_mask_frac", "k_choices", "max_tries", "p_full_face", "erode_p", "erode_k", "blend_r",
+    "blur1_k", "blur2_k", "blur2_sigma", "seam_delta", "jpeg_q", "aug_k", "seed"]
 
 # Hash select kiểu cũ (commit 2f46860), để nhận cells.parquet tính ngày 10/11 (select --adopt-legacy).
 LEGACY_SELECT_FIELDS = tuple(_STAGE_FIELDS["extract"]) + (
@@ -108,7 +124,7 @@ def load_config(path: Path) -> Config:
     return Config(**kw)
 
 
-def stage_hash(cfg: Config, stage: Literal["extract", "select", "render"]) -> str:
+def stage_hash(cfg: Config, stage: Literal["extract", "select", "render", "raw", "aug"]) -> str:
     payload = {k: getattr(cfg, k) for k in _STAGE_FIELDS[stage]}
     s = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha1(s.encode("utf-8")).hexdigest()[:12]

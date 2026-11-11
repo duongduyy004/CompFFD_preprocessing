@@ -33,6 +33,17 @@ min_mask_frac: 0.01     # M0 tối thiểu = 1% crop
 k_choices: [1, 2, 3]    # số vùng bốc mỗi mẫu
 max_tries: 30
 
+# tăng cường lưu sẵn ffpp_aug (T1–T7)
+aug_k: 4                     # số biến thể mỗi frame train
+p_full_face: 0.2             # xác suất k_reg = 4 (cả mặt)
+erode_p: 0.3
+erode_k: [3, 19]             # kernel lẻ
+blend_r: [0.25, 0.5, 0.75, 1.0, 1.0, 1.0]   # độ đậm dán (SBI)
+blur1_k: [5, 25]
+blur2_k: [5, 25]
+blur2_sigma: [5.0, 45.0]
+seam_delta: [5, 10]          # frame lân cận ±5..±10 cho ảnh real có đường nối
+
 # render (P5–P6)
 n_val_render: 8
 u_range: [0.01, 0.12]
