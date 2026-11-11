@@ -6,7 +6,7 @@ from synth import FakeDetector, FakeParser
 from compsynth_ff.extract import run_extract
 from compsynth_ff.pairs import discover_targets
 from compsynth_ff.qc import QCResult, fft_dct_features, run_qc, write_report
-from compsynth_ff.render_eval import render_subset
+import pandas as pd
 from compsynth_ff.select_cells import run_select
 from compsynth_ff.stats_utils import auc, bootstrap_ci
 
@@ -42,45 +42,63 @@ def test_report_marks_fail_and_pass(tmp_path):
 
 @pytest.fixture(scope="module")
 def rendered_cfg(synth_root, tmp_path_factory):
+    from compsynth_ff.aug_build import build_aug
+    from compsynth_ff.raw_export import export_raw
+    from compsynth_ff.realign import run_realign
+
     cfg = make_cfg(synth_root, tmp_path_factory.mktemp("qc"))
-    run_extract(cfg, discover_targets(cfg), FakeDetector, FakeParser, reencoder=fake_reenc)
+    ts = discover_targets(cfg)
+    run_extract(cfg, ts, FakeDetector, FakeParser, reencoder=fake_reenc)
     run_select(cfg)
-    render_subset(cfg, "val")
+    run_realign(cfg, ts, FakeDetector)
+    export_raw(cfg, ts, FakeDetector)
+    build_aug(cfg, ts, FakeParser)
     return cfg
 
 
-def test_qc_fast_e2e(rendered_cfg):
+def test_qc_items_and_no_test_read(rendered_cfg, monkeypatch):
     import csv
-    import re
 
-    p = run_qc(rendered_cfg, fast=True)
-    t = p.read_text(encoding="utf-8")
-    for q in ("Q1", "Q4", "Q7", "Q8", "Q9"):
-        assert f"| {q}" in t, q
-    for q in ("Q2", "Q3", "Q5", "Q6"):
-        assert f"| {q} " not in t, q
-    assert len(re.findall(r"\| Q4", t)) == 2 and "fake gốc" in t
+    import compsynth_ff.qc as Q
+
+    subsets = []
+    real_cls = Q.FFppRawCore
+
+    class Spy(real_cls):
+        def __init__(self, cfg, subset):
+            subsets.append(subset)
+            super().__init__(cfg, subset)
+
+    monkeypatch.setattr(Q, "FFppRawCore", Spy)
+    t = run_qc(rendered_cfg, fast=True).read_text(encoding="utf-8")
+    for q in ("Q1", "Q4", "Q4b", "Q7", "Q8", "Q9"):
+        assert f"| {q} " in t, q
+    assert set(subsets) == {"train"}
     rows = list(csv.DictReader((rendered_cfg.out_root / "qc/manual_check.csv").open(encoding="utf-8")))
-    assert 0 < len(rows) <= 100 and all("/eval/val/" in r["path"].replace("\\", "/") or
-                                        r["path"].startswith("eval/val/") for r in rows)
-    assert {"path", "tid", "frame", "method", "region", "ok", "note"} <= set(rows[0])
-    assert not (rendered_cfg.out_root / "eval/test").exists()  # QC không đọc/ghi test
+    kinds = [r["kind"] for r in rows]
+    assert 0 < kinds.count("rep") <= 100 and 0 < kinds.count("seam") <= 100
+    assert {"path", "kind", "tid", "frame", "method", "regions", "ok", "note"} <= set(rows[0])
 
 
-def test_q9_threshold():
-    import pandas as pd
-
+def test_q9_from_manifest():
     from compsynth_ff.qc import q9_result
 
-    def sim(none_df):
-        rows = []
-        for m, frac in none_df.items():
-            n_none = int(round(frac * 100))
-            rows += [dict(method=m, none=i < n_none, k=0 if i < n_none else 2, m0_frac=0.05) for i in range(100)]
-        return pd.DataFrame(rows)
+    rows = []
+    for m, frac in (("DF", 0.10), ("NT", 0.25)):
+        rows += [dict(kind="rep", method=m, skipped="no_mask" if i < frac * 100 else "") for i in range(100)]
+    rows += [dict(kind="seam", method="DF", skipped="neighbor_geo" if i < 10 else "") for i in range(100)]
+    man = pd.DataFrame(rows)
+    assert q9_result(man).passed is False
+    man.loc[(man.method == "NT") & (man.skipped != ""), "skipped"] = ""
+    assert q9_result(man).passed is True
 
-    assert q9_result(sim({"DF": 0.10, "NT": 0.25})).passed is False
-    assert q9_result(sim({"DF": 0.10, "NT": 0.20})).passed is True
+
+def test_probe_split_by_tid():
+    from compsynth_ff.qc import split_tids
+
+    tids = [f"{i:03d}" for i in range(50)]
+    a, b = split_tids(tids, seed=1)
+    assert not set(a) & set(b) and set(a) | set(b) == set(tids) and len(b) == 10
 
 
 def test_qc_reports_progress(rendered_cfg, capsys):
