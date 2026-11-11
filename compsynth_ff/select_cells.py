@@ -289,3 +289,16 @@ def adopt_legacy(cfg: Config, config_path: Path) -> None:
     cells["config_hash"] = stage_hash(cfg, "select")
     write_parquet_atomic(cells, p)
     write_json_atomic({"c": float(cfg.boundary_c)}, bc)
+
+
+def load_select(cfg: Config) -> dict:
+    """tau, c, misaligned, cells; dừng (StaleArtifactError) nếu cells.parquet khác hash select hiện tại."""
+    sel = Path(cfg.out_root) / "select"
+    rd = lambda n: json.loads((sel / n).read_text(encoding="utf-8"))  # noqa: E731
+    cells = pd.read_parquet(sel / "cells.parquet")
+    want = stage_hash(cfg, "select")
+    if len(cells) and not (cells.config_hash == want).all():
+        raise StaleArtifactError(f"select/ được tạo với config khác (hash {cells.config_hash.iloc[0]} ≠ {want}); "
+                                 "chạy lại select (hoặc select --adopt-legacy) trước khi render/train")
+    return {"tau": rd("tau.json")["tau"], "c": rd("boundary_c.json")["c"],
+            "misaligned": {tuple(x) for x in rd("misaligned.json")}, "cells": cells}

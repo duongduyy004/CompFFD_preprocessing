@@ -26,19 +26,8 @@ from .labels import TEXT_FAKE, TEXT_REAL, region_labels
 from .regions import build_regions
 from .sampler import CellIndex, build_m0, sample_plan
 from .select_cells import StaleArtifactError, load_frames
+from .select_cells import load_select as _load_select
 from .video import keep_evenly
-
-
-def _load_select(cfg: Config) -> dict:
-    sel = Path(cfg.out_root) / "select"
-    rd = lambda n: json.loads((sel / n).read_text(encoding="utf-8"))  # noqa: E731
-    cells = pd.read_parquet(sel / "cells.parquet")
-    want = stage_hash(cfg, "select")
-    if len(cells) and not (cells.config_hash == want).all():
-        raise StaleArtifactError(f"select/ được tạo với config khác (hash {cells.config_hash.iloc[0]} ≠ {want}); "
-                                 "chạy lại select (hoặc select --adopt-legacy) trước khi render/train")
-    return {"tau": rd("tau.json")["tau"], "c": rd("boundary_c.json")["c"],
-            "misaligned": {tuple(x) for x in rd("misaligned.json")}, "cells": cells}
 
 
 def render_subset(cfg: Config, subset: str) -> Path:
