@@ -49,6 +49,12 @@ def main(argv=None) -> None:
     print(f"   - thiếu (1..{cfg.n_keep - 1}): {len(short)} video; trung vị {short.n_keep.median() if len(short) else '—'}")
     print(f"   - bị loại cả video (< {cfg.min_keep} frame đạt): {len(dropped)} video "
           f"{sorted(dropped.tid)[:20]}{' …' if len(dropped) > 20 else ''}\n")
+    if len(dropped):
+        cols = {"n_second": "second_face", "n_noface": "no_face", "n_small": "small_face", "n_yaw": "yaw"}
+        main = dropped[list(cols)].idxmax(axis=1).map(cols)
+        tab = dropped.assign(ly_do_chinh=main).groupby(["subset", "ly_do_chinh"]).size().unstack(fill_value=0)
+        print("   video bị loại cả video theo lý do chính (lý do loại nhiều ứng viên nhất):")
+        print(to_md(tab.reset_index()), "\n")
     by_sub = per.groupby("subset").agg(video=("tid", "size"), bi_loai=("n_keep", lambda s: int((s == 0).sum())),
                                        thieu=("n_keep", lambda s: int(((s > 0) & (s < cfg.n_keep)).sum())))
     print("   theo subset:")
