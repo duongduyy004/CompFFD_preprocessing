@@ -184,3 +184,52 @@ def test_augcore_train_only(built, tmp_path):
     pd.concat([man, bad]).to_parquet(out / "ffpp_aug/manifest.parquet", index=False)
     with pytest.raises(LeakageError):
         AugCore(cfg)
+
+
+def _fresh(cfg0, tmp_path, **kw):
+    out = tmp_path / "o"
+    shutil.copytree(cfg0.out_root, out, ignore=shutil.ignore_patterns("ffpp_aug"))
+    return dataclasses.replace(cfg0, out_root=out, **kw)
+
+
+def test_seam_retries_other_delta(built, tmp_path, monkeypatch):
+    """Final I2: neighbor_geo/neighbor_misaligned → thử δ khác (tối đa seam_tries) thay vì skip ngay."""
+    import compsynth_ff.aug_build as A
+
+    cfg0, ts, _ = built
+    flip = np.random.default_rng(0)
+    monkeypatch.setattr(A, "geo_iou", lambda a, b, r: 0.0 if flip.random() < 0.6 else 1.0)
+    one = pd.read_parquet(build_aug(_fresh(cfg0, tmp_path / "a", seam_tries=1), ts, FakeParser))
+    flip = np.random.default_rng(0)
+    monkeypatch.setattr(A, "geo_iou", lambda a, b, r: 0.0 if flip.random() < 0.6 else 1.0)
+    four = pd.read_parquet(build_aug(_fresh(cfg0, tmp_path / "b", seam_tries=4), ts, FakeParser))
+    r1 = (one[one.kind == "seam"].skipped == "neighbor_geo").mean()
+    r4 = (four[four.kind == "seam"].skipped == "neighbor_geo").mean()
+    assert r4 < r1 and (four[(four.kind == "seam") & (four.skipped == "")].tries > 1).any()
+
+
+def test_seam_records_measurements(built):
+    """Final I3: manifest ghi de_bg, geo_min của bộ lọc seam và ref_de."""
+    cfg, _, man = built
+    s = man[(man.kind == "seam") & man.skipped.isin(["", "neighbor_geo", "neighbor_misaligned"])]
+    assert len(s) and np.isfinite(s.de_bg).all() and np.isfinite(s[s.skipped != "neighbor_misaligned"].geo_min).all()
+    assert (man.ref_de > 0).all() and man.ref_de.nunique() == 1
+
+
+def test_build_aug_isolates_target_errors(built, tmp_path):
+    """Final I5: lỗi ở một target → error.json, các target khác vẫn chạy."""
+    from compsynth_ff.video import read_frames
+
+    cfg0, ts, _ = built
+    cfg = _fresh(cfg0, tmp_path)
+    bad = sorted(t.tid for t in ts if t.subset == "train")[0]
+
+    def reader(path, idx):
+        if f"{bad}.mp4" in str(path).replace("\\", "/").split("/")[-1]:
+            raise IOError("MINH HỌA: video hỏng")
+        return read_frames(path, idx)
+
+    man = pd.read_parquet(build_aug(cfg, ts, FakeParser, video_reader=reader))
+    assert bad not in set(man.tid) and len(set(man.tid)) >= 1
+    err = target_dir(cfg, bad) / "error_build-aug.json"
+    assert err.exists() and "build-aug" in err.read_text(encoding="utf-8")

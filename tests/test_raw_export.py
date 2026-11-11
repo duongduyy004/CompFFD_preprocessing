@@ -110,3 +110,28 @@ def test_export_resume(exported, monkeypatch):
 
     man2 = pd.read_parquet(export_raw(cfg, discover_targets(cfg), Boom))
     assert len(man2) == len(man)
+
+
+def test_export_fake_read_error_rows(synth_root, tmp_path, monkeypatch):
+    """Final I5: video fake không đọc được → các frame của method đó có drop_reason=read_error; real và method
+    khác vẫn có; video vẫn nằm trong expected_videos."""
+    import compsynth_ff.raw_export as RX
+    from compsynth_ff.dataset import expected_videos
+
+    cfg = make_cfg(synth_root, tmp_path / "o")
+    t = {x.tid: x for x in discover_targets(cfg)}["000"]
+    run_extract(cfg, [t], FakeDetector, FakeParser, reencoder=fake_reenc)
+    orig = RX.read_frames
+    bad = [m for m in cfg.methods if m in t.fakes][0]
+
+    def reader(path, idx):
+        if str(path) == str(t.fakes[bad]):
+            raise IOError("MINH HỌA: video fake hỏng")
+        return orig(path, idx)
+
+    monkeypatch.setattr(RX, "read_frames", reader)
+    man = pd.read_parquet(export_raw(cfg, [t], FakeDetector))
+    g = man[man.method == bad]
+    assert len(g) and (~g.keep).all() and (g.drop_reason == "read_error").all()
+    assert man[man.method == "real"].keep.any()
+    assert f"000_{bad}" in expected_videos(cfg, t.subset)

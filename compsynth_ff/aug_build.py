@@ -9,6 +9,7 @@ Mỗi ảnh nén JPEG đúng một lần. Thứ tự tiêu thụ rng cố địn
 """
 from __future__ import annotations
 
+import traceback
 from pathlib import Path
 
 import cv2
@@ -22,7 +23,7 @@ from .composite import item_seed, jpeg_bytes
 from .config import Config, stage_hash
 from .diff import delta_e
 from .extract import target_dir
-from .io_utils import atomic_write_bytes, read_png, write_parquet_atomic, write_png
+from .io_utils import atomic_write_bytes, read_png, write_json_atomic, write_parquet_atomic, write_png
 from .realign import load_align
 from .regions import background_mask, face_hull, geo_iou
 from .sampler import CellIndex, build_m0, erode_mask, sample_plan
@@ -30,7 +31,8 @@ from .select_cells import load_frames, load_select
 from .video import count_frames, read_frames
 
 COLS = ["kind", "tid", "frame_idx", "k", "method", "regions", "k_reg", "m0_frac", "r", "blur1", "blur2_k",
-        "blur2_sigma", "eroded", "delta", "delta_flipped", "q", "skipped", "path", "mask_path", "seed", "config_hash"]
+        "blur2_sigma", "eroded", "delta", "delta_flipped", "tries", "de_bg", "geo_min", "ref_de", "q", "skipped",
+        "path", "mask_path", "seed", "config_hash"]
 
 
 def aug_root(cfg: Config) -> Path:
@@ -39,7 +41,8 @@ def aug_root(cfg: Config) -> Path:
 
 def _row(kind, tid, f, k, seed, h, **kw) -> dict:
     d = dict(kind=kind, tid=tid, frame_idx=int(f), k=int(k), method="", regions="", k_reg=0, m0_frac=np.nan,
-             r=np.nan, blur1=0, blur2_k=0, blur2_sigma=np.nan, eroded=False, delta=0, delta_flipped=False, q=0,
+             r=np.nan, blur1=0, blur2_k=0, blur2_sigma=np.nan, eroded=False, delta=0, delta_flipped=False, tries=0,
+             de_bg=np.nan, geo_min=np.nan, ref_de=np.nan, q=0,
              skipped="", path="", mask_path="", seed=int(seed), config_hash=h)
     d.update(kw)
     return d
@@ -83,55 +86,68 @@ def _build_target(cfg, t, parser, video_reader, S, index, fr_t, ref_de, h) -> li
             m = str(usable[int(rng.integers(0, len(usable)))]) if usable else None
             plan = sample_plan(index, t.tid, f, usable, rng, cfg, method=m) if m else None
             if plan is None:
-                rows.append(_row("rep", t.tid, f, k, seed, h, method=m or "", skipped="no_mask"))
+                rows.append(_row("rep", t.tid, f, k, seed, h, method=m or "", skipped="no_mask", ref_de=ref_de))
             else:
                 pf = read_png(d / "parse" / f"{f:05d}_{m}.png", cv2.IMREAD_UNCHANGED)
                 de = read_png(d / "de" / f"{f:05d}_{m}.png", cv2.IMREAD_UNCHANGED)
                 m0 = build_m0(pr, pf, de, plan.regions, S["tau"], S["c"], cfg)
                 fake = read_png(d / "crops" / f"{f:05d}_{m}.png", cv2.IMREAD_COLOR)
-                rows.append(_finish(cfg, "rep", t.tid, f, k, real, fake, m0, rng, seed, h, _plan_meta(plan)))
-            # --- seam: m′ → plan′ → δ → (đọc frame lân cận) → (erode, soft_mask, q)
+                rows.append(_finish(cfg, "rep", t.tid, f, k, real, fake, m0, rng, seed, h,
+                                    {**_plan_meta(plan), "ref_de": ref_de}))
+            # --- seam: m′ → plan′ → seam_tries ứng viên δ (đổi dấu nếu ra ngoài video) → (erode, soft_mask, q)
             m2 = str(usable[int(rng.integers(0, len(usable)))]) if usable else None
             plan2 = sample_plan(index, t.tid, f, usable, rng, cfg, method=m2) if m2 else None
-            mag = int(rng.integers(lo, hi + 1))
-            sign = 1 if rng.random() < 0.5 else -1
-            delta, flipped = sign * mag, False
-            if not 0 <= f + delta < n_frames:
-                delta, flipped = -delta, True
-            base = dict(delta=delta, delta_flipped=flipped)
+            cands = []
+            for _ in range(cfg.seam_tries):
+                mag = int(rng.integers(lo, hi + 1))
+                delta = mag if rng.random() < 0.5 else -mag
+                flipped = False
+                if not 0 <= f + delta < n_frames:
+                    delta, flipped = -delta, True
+                cands.append((delta, flipped))
+            ok_c = [c for c in cands if 0 <= f + c[0] < n_frames]
+            base = dict(delta=cands[0][0], delta_flipped=cands[0][1], ref_de=ref_de)
             if plan2 is None:
                 rows.append(_row("seam", t.tid, f, k, seed, h, skipped="no_mask", **base))
-            elif not 0 <= f + delta < n_frames:
+            elif not ok_c:
                 rows.append(_row("seam", t.tid, f, k, seed, h, skipped="no_neighbor", **_plan_meta(plan2), **base))
             elif f not in align:
                 rows.append(_row("seam", t.tid, f, k, seed, h, skipped="realign_mismatch", **_plan_meta(plan2), **base))
             else:
-                pending.append((f, k, seed, rng, plan2, base, real, pr))
+                pending.append((f, k, seed, rng, plan2, cands, real, pr))
     if not pending:
         return rows
-    frames = video_reader(t.real_path, sorted({p[0] + p[5]["delta"] for p in pending}))
-    for f, k, seed, rng, plan2, base, real, pr in pending:
-        meta = {**_plan_meta(plan2), **base}
-        img = frames.get(f + base["delta"])
-        if img is None:
-            rows.append(_row("seam", t.tid, f, k, seed, h, skipped="no_neighbor", **meta))
-            continue
+    frames = video_reader(t.real_path, sorted({p[0] + c[0] for p in pending for c in p[5]
+                                               if 0 <= p[0] + c[0] < n_frames}))
+    for f, k, seed, rng, plan2, cands, real, pr in pending:
         M = align[f]
-        nb = warp(img, M, cfg.crop_size)
-        pn = parser.parse([nb])[0]
-        bg = background_mask(face_hull(pr), warp_valid(img.shape, M, cfg.crop_size), cfg)
-        de_bg = float(np.median(delta_e(nb, real, cfg.de_blur_sigma)[bg])) if bg.any() else np.inf
-        if de_bg > cfg.bg_misalign_factor * ref_de:
-            rows.append(_row("seam", t.tid, f, k, seed, h, skipped="neighbor_misaligned", **meta))
-            continue
-        if any(geo_iou(pr, pn, r) < cfg.geo_iou_min for r in plan2.regions):
-            rows.append(_row("seam", t.tid, f, k, seed, h, skipped="neighbor_geo", **meta))
-            continue
-        d = target_dir(cfg, t.tid)
-        pf = read_png(d / "parse" / f"{f:05d}_{plan2.method}.png", cv2.IMREAD_UNCHANGED)
-        de = read_png(d / "de" / f"{f:05d}_{plan2.method}.png", cv2.IMREAD_UNCHANGED)
-        m0 = build_m0(pr, pf, de, plan2.regions, S["tau"], S["c"], cfg)
-        rows.append(_finish(cfg, "seam", t.tid, f, k, real, nb, m0, rng, seed, h, meta))
+        last = None
+        for n_try, (delta, flipped) in enumerate(cands, 1):
+            meta = {**_plan_meta(plan2), "delta": delta, "delta_flipped": flipped, "tries": n_try, "ref_de": ref_de}
+            img = frames.get(f + delta) if 0 <= f + delta < n_frames else None
+            if img is None:
+                last = dict(skipped="no_neighbor", **meta)
+                continue
+            nb = warp(img, M, cfg.crop_size)
+            bg = background_mask(face_hull(pr), warp_valid(img.shape, M, cfg.crop_size), cfg)
+            de_bg = float(np.median(delta_e(nb, real, cfg.de_blur_sigma)[bg])) if bg.any() else np.inf
+            if de_bg > cfg.bg_misalign_factor * ref_de:  # kiểm ΔE trước khi gọi parser (rẻ hơn)
+                last = dict(skipped="neighbor_misaligned", de_bg=de_bg, **meta)
+                continue
+            pn = parser.parse([nb])[0]
+            geo_min = float(min(geo_iou(pr, pn, r) for r in plan2.regions))
+            if geo_min < cfg.geo_iou_min:
+                last = dict(skipped="neighbor_geo", de_bg=de_bg, geo_min=geo_min, **meta)
+                continue
+            pf = read_png(d / "parse" / f"{f:05d}_{plan2.method}.png", cv2.IMREAD_UNCHANGED)
+            de = read_png(d / "de" / f"{f:05d}_{plan2.method}.png", cv2.IMREAD_UNCHANGED)
+            m0 = build_m0(pr, pf, de, plan2.regions, S["tau"], S["c"], cfg)
+            rows.append(_finish(cfg, "seam", t.tid, f, k, real, nb, m0, rng, seed, h,
+                                dict(de_bg=de_bg, geo_min=geo_min, **meta)))
+            last = None
+            break
+        if last is not None:
+            rows.append(_row("seam", t.tid, f, k, seed, h, **last))
     return rows
 
 
@@ -154,7 +170,13 @@ def build_aug(cfg: Config, targets: list, parser_factory, *, video_reader=read_f
             continue
         parser = parser or parser_factory()
         fr_t = frames[frames.tid == t.tid]
-        parts.append(pd.DataFrame(_build_target(cfg, t, parser, video_reader, S, index, fr_t, ref_de, h), columns=COLS))
+        try:
+            rows = _build_target(cfg, t, parser, video_reader, S, index, fr_t, ref_de, h)
+        except Exception as e:  # cô lập lỗi theo target
+            write_json_atomic({"stage": "build-aug", "type": type(e).__name__, "message": str(e),
+                               "traceback": traceback.format_exc()}, target_dir(cfg, t.tid) / "error_build-aug.json")
+            continue
+        parts.append(pd.DataFrame(rows, columns=COLS))
         write_parquet_atomic(pd.concat(parts, ignore_index=True), man_p)
     man = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=COLS)
     write_parquet_atomic(man, man_p)

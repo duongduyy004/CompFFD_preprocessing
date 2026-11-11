@@ -67,3 +67,55 @@ def test_realign_skips_done(extracted, monkeypatch):
 
     res = run_realign(cfg, ts, Boom)
     assert set(res.status) == {"skipped"}
+
+
+def test_realign_records_diff_and_summary(extracted):
+    """Final I4: align.parquet ghi max_abs_diff, n_diff_px; tóm tắt tỉ lệ ok và chốt chặn."""
+    from compsynth_ff.realign import RealignError, check_realign, realign_summary
+
+    cfg = extracted
+    df = realign_target(cfg, _t(cfg, "002"), _Shifted(1))
+    assert {"max_abs_diff", "n_diff_px"} <= set(df.columns)
+    assert (df[df.ok].max_abs_diff == 0).all() and (df[~df.ok & (df.reason == "realign_mismatch")].n_diff_px > 0).all()
+    rate, reasons = realign_summary(cfg, ["002"])
+    assert 0 < rate < 1 and reasons.get("realign_mismatch", 0) == 1
+    check_realign(0.95)
+    with pytest.raises(RealignError):
+        check_realign(0.5)
+
+
+def test_run_realign_isolates_errors(extracted, tmp_path):
+    """Final I5: lỗi ở một target → status failed + error.json, target khác vẫn chạy."""
+    import dataclasses
+    import shutil
+
+    out = tmp_path / "o"
+    shutil.copytree(extracted.out_root, out)
+    cfg = dataclasses.replace(extracted, out_root=out)
+    for p in out.glob("targets/*/align.parquet"):
+        p.unlink()
+    ts = [t for t in discover_targets(cfg) if t.subset == "train"]
+    bad = ts[0].tid
+
+    class Picky(FakeDetector):
+        def detect(self, img):
+            if Picky.cur == bad:
+                raise RuntimeError("MINH HỌA: lỗi detector")
+            return super().detect(img)
+
+    import compsynth_ff.realign as R
+
+    orig = R.realign_target
+
+    def wrapped(cfg_, t, det):
+        Picky.cur = t.tid
+        return orig(cfg_, t, det)
+
+    R.realign_target = wrapped
+    try:
+        res = run_realign(cfg, ts, Picky)
+    finally:
+        R.realign_target = orig
+    st = dict(zip(res.tid, res.status))
+    assert st[bad] == "failed" and all(v == "done" for k, v in st.items() if k != bad)
+    assert "realign" in (target_dir(cfg, bad) / "error_realign.json").read_text(encoding="utf-8")

@@ -58,6 +58,7 @@ class Config:
     blur2_k: tuple = (5, 25)
     blur2_sigma: tuple = (5.0, 45.0)
     seam_delta: tuple = (5, 10)
+    seam_tries: int = 4  # số δ thử cho mỗi ảnh real có đường nối (Final I2)
     # render
     u_range: tuple = (0.01, 0.12)
     jpeg_q: tuple = (75, 95)
@@ -87,7 +88,7 @@ _STAGE_FIELDS["render"] = _STAGE_FIELDS["select"] + [
 _STAGE_FIELDS["raw"] = list(_STAGE_FIELDS["extract"])  # ffpp_raw: căn độc lập, cùng tham số extract
 _STAGE_FIELDS["aug"] = _STAGE_FIELDS["select"] + [
     "geo_iou_min", "min_mask_frac", "k_choices", "max_tries", "p_full_face", "erode_p", "erode_k", "blend_r",
-    "blur1_k", "blur2_k", "blur2_sigma", "seam_delta", "jpeg_q", "aug_k", "seed"]
+    "blur1_k", "blur2_k", "blur2_sigma", "seam_delta", "seam_tries", "jpeg_q", "aug_k", "seed"]
 
 # Hash select kiểu cũ (commit 2f46860), để nhận cells.parquet tính ngày 10/11 (select --adopt-legacy).
 LEGACY_SELECT_FIELDS = tuple(_STAGE_FIELDS["extract"]) + (

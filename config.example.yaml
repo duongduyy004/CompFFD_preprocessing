@@ -43,6 +43,7 @@ blur1_k: [5, 25]
 blur2_k: [5, 25]
 blur2_sigma: [5.0, 45.0]
 seam_delta: [5, 10]          # frame lân cận ±5..±10 cho ảnh real có đường nối
+seam_tries: 4                # số δ thử khi frame lân cận bị loại (lệch nền hoặc lệch hình học)
 
 # nén và ghép (dùng chung)
 u_range: [0.01, 0.12]

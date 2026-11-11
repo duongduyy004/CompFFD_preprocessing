@@ -144,8 +144,16 @@ def main(argv=None) -> int:
             if args.force:
                 for p_ in (Path(cfg.out_root) / "targets").glob("*/align.parquet"):
                     p_.unlink()
+            from .realign import RealignError, check_realign, realign_summary
+
             res = run_realign(cfg, ts, det)
             print(res.status.value_counts().to_string())
+            rate, reasons = realign_summary(cfg, [t.tid for t in ts if t.subset == "train"])
+            print(f"Tỉ lệ frame ok: {rate:.1%}; lý do lỗi: {reasons}")
+            try:
+                check_realign(rate)
+            except RealignError as e:
+                _die(str(e))
         elif args.cmd == "export-raw":
             from .raw_export import export_raw, raw_root
 

@@ -10,6 +10,7 @@ Trạng thái: chưa chạy thử trên FF++.
 from __future__ import annotations
 
 import shutil
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +20,7 @@ from . import progress
 from .align import choose_primary, estimate_yaw_deg, similarity_to_template, warp
 from .config import Config, stage_hash
 from .extract import target_dir
-from .io_utils import write_parquet_atomic, write_png
+from .io_utils import write_json_atomic, write_parquet_atomic, write_png
 from .pairs import Target
 from .video import read_frames
 
@@ -54,7 +55,11 @@ def _export_target(cfg: Config, t: Target, detector, h: str) -> list:
         shutil.copyfile(target_dir(cfg, t.tid) / "crops" / f"{f:05d}_real.png", out_root / rel)
         rows.append(_row(t, "real", t.tid, f, h, keep=True, path=rel.as_posix()))
     for m in methods:
-        frames = read_frames(t.fakes[m], keep)
+        try:
+            frames = read_frames(t.fakes[m], keep)
+        except Exception:  # video fake hỏng: ghi read_error cho mọi frame của method này, video vẫn là kỳ vọng
+            rows += [_row(t, m, srcs[m], f, h, drop_reason="read_error") for f in keep]
+            continue
         for f in keep:
             img = frames.get(f)
             if img is None:
@@ -90,7 +95,13 @@ def export_raw(cfg: Config, targets: list, detector_factory, subsets=("train", "
         if t.tid in done:
             continue
         det = det or detector_factory()
-        parts.append(pd.DataFrame(_export_target(cfg, t, det, h), columns=MANIFEST_COLS))
+        try:
+            rows = _export_target(cfg, t, det, h)
+        except Exception as e:  # cô lập lỗi theo target
+            write_json_atomic({"stage": "export-raw", "type": type(e).__name__, "message": str(e),
+                               "traceback": traceback.format_exc()}, target_dir(cfg, t.tid) / "error_export-raw.json")
+            continue
+        parts.append(pd.DataFrame(rows, columns=MANIFEST_COLS))
         write_parquet_atomic(pd.concat(parts, ignore_index=True), man_p)
     man = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=MANIFEST_COLS)
     write_parquet_atomic(man, man_p)
