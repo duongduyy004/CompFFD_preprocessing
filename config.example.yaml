@@ -44,8 +44,7 @@ blur2_k: [5, 25]
 blur2_sigma: [5.0, 45.0]
 seam_delta: [5, 10]          # frame lân cận ±5..±10 cho ảnh real có đường nối
 
-# render (P5–P6)
-n_val_render: 8
+# nén và ghép (dùng chung)
 u_range: [0.01, 0.12]
 jpeg_q: [75, 95]
 ignore_spill_frac: 0.05

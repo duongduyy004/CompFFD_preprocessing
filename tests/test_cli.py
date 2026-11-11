@@ -19,10 +19,11 @@ def _cfg_file(tmp_path):
 
 
 def test_cli_parses_all_commands():
-    for cmd in ["extract", "select", "render", "qc", "smoke"]:
+    for cmd in ["extract", "select", "realign", "export-raw", "build-aug", "qc", "smoke"]:
         assert build_parser().parse_args([cmd, "--config", "x.yaml"]).cmd == cmd
-    with pytest.raises(SystemExit):
-        build_parser().parse_args(["text", "--config", "x.yaml"])
+    for gone in ("text", "render"):
+        with pytest.raises(SystemExit):
+            build_parser().parse_args([gone, "--config", "x.yaml"])
     a = build_parser().parse_args(["select", "--config", "x.yaml", "--adopt-legacy", "--force"])
     assert a.adopt_legacy and a.force
 
@@ -34,9 +35,12 @@ def test_extract_stops_without_ffmpeg(monkeypatch, tmp_path):
     assert e.value.code != 0
 
 
-def test_render_requires_subset(tmp_path):
-    with pytest.raises(SystemExit):
-        main(["render", "--config", str(_cfg_file(tmp_path))])
+@pytest.mark.parametrize("cmd", ["realign", "export-raw", "build-aug"])
+def test_gpu_steps_stop_without_ffmpeg(monkeypatch, tmp_path, cmd):
+    monkeypatch.setattr(video.shutil, "which", lambda _: None)
+    with pytest.raises(SystemExit) as e:
+        main([cmd, "--config", str(_cfg_file(tmp_path))])
+    assert e.value.code != 0
 
 
 def test_runinfo(tmp_path):

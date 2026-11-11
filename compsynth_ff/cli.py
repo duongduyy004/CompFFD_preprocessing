@@ -2,7 +2,7 @@
 
 Trạng thái: chưa chạy thử trên FF++.
 Thứ tự: smoke → extract → select (lần đầu với cells cũ: --adopt-legacy) → (xem select/report.md, overlay)
-→ render --subset val/test → qc. Spec: spec_code_augmentation_ghep_artifact_2026-11-11.md.
+→ realign → export-raw → build-aug → qc. Spec: spec_code_augmentation_ghep_artifact_2026-11-11.md.
 """
 from __future__ import annotations
 
@@ -17,12 +17,11 @@ from .config import load_config
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="compsynth_ff")
-    ap.add_argument("cmd", choices=["extract", "select", "render", "qc", "smoke"])
+    ap.add_argument("cmd", choices=["extract", "select", "realign", "export-raw", "build-aug", "qc", "smoke"])
     ap.add_argument("--config", required=True)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--skip-failed", action="store_true")
-    ap.add_argument("--subset", choices=["val", "test"])
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--cpu", action="store_true", help="cho phép chạy model trên CPU (chậm)")
     ap.add_argument("--n-targets", type=int, default=3)
@@ -130,13 +129,35 @@ def main(argv=None) -> int:
         print(f"τ = {r['tau']:.3f}; c = {r['c']}; cells {'dùng lại' if r['reused'] else 'tính mới'}. "
               f"Xem {Path(cfg.out_root) / 'select/report.md'}")
         return 0
-    if args.cmd == "render":
-        if not args.subset:
-            build_parser().error("render cần --subset val|test")
-        from .render_eval import render_subset
+    if args.cmd in ("realign", "export-raw", "build-aug"):
+        device = _preflight(cfg, args)
+        import shutil as _sh
 
-        runinfo.write(cfg, "render")
-        print(render_subset(cfg, args.subset))
+        from .pairs import discover_targets
+
+        ts = discover_targets(cfg)
+        det, par = _models(device)
+        runinfo.write(cfg, args.cmd)
+        if args.cmd == "realign":
+            from .realign import run_realign
+
+            if args.force:
+                for p_ in (Path(cfg.out_root) / "targets").glob("*/align.parquet"):
+                    p_.unlink()
+            res = run_realign(cfg, ts, det)
+            print(res.status.value_counts().to_string())
+        elif args.cmd == "export-raw":
+            from .raw_export import export_raw, raw_root
+
+            if args.force:
+                _sh.rmtree(raw_root(cfg), ignore_errors=True)
+            print(export_raw(cfg, ts, det))
+        else:
+            from .aug_build import aug_root, build_aug
+
+            if args.force:
+                _sh.rmtree(aug_root(cfg), ignore_errors=True)
+            print(build_aug(cfg, ts, par))
         return 0
     if args.cmd == "qc":
         from .qc import run_qc

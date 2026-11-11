@@ -59,7 +59,6 @@ class Config:
     blur2_sigma: tuple = (5.0, 45.0)
     seam_delta: tuple = (5, 10)
     # render
-    n_val_render: int = 8
     u_range: tuple = (0.01, 0.12)
     jpeg_q: tuple = (75, 95)
     ignore_spill_frac: float = 0.05
@@ -71,7 +70,7 @@ _TUPLE_FIELDS = {"methods", "u_range", "jpeg_q", "k_choices", "erode_k", "blend_
                  "blur2_sigma", "seam_delta"}
 # Khóa của thiết kế lưới (vùng × method) đã bỏ theo spec 11/11: config cũ vẫn nạp được, chỉ cảnh báo.
 DEPRECATED_KEYS = frozenset({"o_r_min", "boundary_c_grid", "r4_contour_out", "r4_frame_frac", "min_valid_per_axis",
-                             "min_holdable", "n_squares", "xid_max_tries"})
+                             "min_holdable", "n_squares", "xid_max_tries", "n_val_render"})
 
 _STAGE_FIELDS = {
     "extract": ["methods", "method_dirs", "real_dir", "crop_size", "n_candidates", "n_keep", "min_keep",
@@ -82,7 +81,7 @@ _STAGE_FIELDS = {
 _STAGE_FIELDS["select"] = _STAGE_FIELDS["extract"] + [
     "tau_percentile", "region_lost_max", "nose_min_frac", "bg_misalign_factor", "boundary_c"]
 _STAGE_FIELDS["render"] = _STAGE_FIELDS["select"] + [
-    "n_val_render", "u_range", "jpeg_q", "ignore_spill_frac", "geo_iou_min", "min_mask_frac", "k_choices",
+    "u_range", "jpeg_q", "ignore_spill_frac", "geo_iou_min", "min_mask_frac", "k_choices",
     "max_tries", "seed"]
 
 _STAGE_FIELDS["raw"] = list(_STAGE_FIELDS["extract"])  # ffpp_raw: căn độc lập, cùng tham số extract

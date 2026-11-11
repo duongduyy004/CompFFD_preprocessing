@@ -30,35 +30,40 @@ Xem `out_root/smoke/overlays/*.png` (vùng tô màu + bản đồ ΔE từng met
 ## Chạy toàn bộ
 
 ```bash
-python -m compsynth_ff.cli extract --config config.yaml --workers 2   # ~45 GB crop; resume được
-python -m compsynth_ff.cli select  --config config.yaml               # lệch hàng, τ (val), cells.parquet, báo cáo B1–B5
-#   lần đầu sau khi đổi sang spec 11/11, nếu đã có cells.parquet tính ngày 10/11 và config.yaml CHƯA sửa:
-#   python -m compsynth_ff.cli select --config config.yaml --adopt-legacy   (không tính lại 3,5 giờ)
-#   → đọc out_root/select/report.md (B4: tỉ lệ fallback) và select/overlays/ trước khi đi tiếp
-python -m compsynth_ff.cli render  --config config.yaml --subset val
-python -m compsynth_ff.cli qc      --config config.yaml               # Q1, Q4, Q7, Q8, Q9 → out_root/qc/report.md
-python -m compsynth_ff.cli render  --config config.yaml --subset test # chỉ sau khi QC đạt
+python -m compsynth_ff.cli extract    --config config.yaml --workers 2   # work/targets: crop căn chung, parse, ΔE
+python -m compsynth_ff.cli select     --config config.yaml               # lệch hàng, τ (val), cells.parquet
+#   lần đầu với cells.parquet cũ (10/11) và config.yaml chưa đổi tham số đo: select --adopt-legacy
+python -m compsynth_ff.cli realign    --config config.yaml               # ma trận căn frame real (train), GPU
+python -m compsynth_ff.cli export-raw --config config.yaml               # ffpp_raw/{train,val,test}, GPU
+python -m compsynth_ff.cli build-aug  --config config.yaml               # ffpp_aug/train: rep + seam, K=4
+python -m compsynth_ff.cli qc         --config config.yaml               # Q1, Q4, Q4b, Q7, Q8, Q9 → out_root/qc/report.md
 ```
 
-Tuỳ chọn: `--force` (tính lại bất chấp hash), `--skip-failed`, `--cpu`, `--no-progress`.
-Đổi `geo_iou_min`, `min_mask_frac`, `k_choices`, `max_tries` **không** làm tính lại cells (chỉ đổi hash render).
-Thử ngưỡng nhanh trên val: `python scripts/diagnose_select.py --config config.yaml --geo-iou-min 0.4`.
+Bố cục đầu ra (spec `spec_code_augmentation_can_bang_duong_noi_2026-11-11.md`):
+
+```
+out_root/ffpp_raw/<split>/{real, DF, F2F, FS, NT, FSh}/<video>/<frame>.png  + manifest.parquet
+out_root/ffpp_aug/train/{rep, seam, masks}/…                               + manifest.parquet
+out_root/targets/, out_root/select/                                         (trung gian)
+```
+
+Tùy chọn: `--force` (tính lại bước đó), `--skip-failed`, `--cpu`, `--no-progress`.
+Chọn `min_mask_frac` trên val: `python scripts/diagnose_select.py --config config.yaml --min-mask-frac 0.005`, rồi `build-aug --force`.
 
 ## Tiêu chí (đặt trước, spec §6)
 
-- QC **Q4**: probe DCT/FFT toàn ảnh real vs ảnh ghép, cận trên CI ≤ 0.60 (dòng "fake gốc" chỉ để so).
-- QC **Q7**: điền cột `ok` (1 hợp lý / 0 vô nghĩa) trong `qc/manual_check.csv` rồi chạy lại `qc`; ≤ 5% vô nghĩa.
-- QC **Q9**: tỉ lệ phải dùng fake gốc thay thế (không bốc được mask ≥ 1% crop) ≤ 20% cho mọi method.
+- **Q4 / Q4b**: probe DCT/FFT toàn ảnh, real vs `rep` / real vs `seam` (tid train 80/20); đạt khi cận trên CI ≤ 0.60.
+- **Q7**: điền cột `ok` (1 hợp lý / 0 vô nghĩa) cho 100 `rep` + 100 `seam` trong `qc/manual_check.csv`; ≤ 5% vô nghĩa.
+- **Q9**: tỉ lệ skip của `rep` (mỗi method) và `seam` (tổng) ≤ 20%; lý do skip ở `qc/q9_skips.md`.
 
 ## Dùng trong train
 
 ```python
 from compsynth_ff.config import load_config
-from compsynth_ff.dataset import TrainDataset, EvalDataset, FFppRawDataset, TrainCore
+from compsynth_ff.dataset import AugCore, FFppRawCore
 cfg = load_config("config.yaml")
-train = TrainDataset(cfg)            # real : ảnh ghép = 1 : 1, chỉ video train
-core = TrainCore(cfg)                # detector: core.sample_mask(tid, f, rng, method) → MaskSample | None
-val = EvalDataset(cfg, "val")
+raw = FFppRawCore(cfg, "train")      # items = [(tid, frame_idx, method)], method ∈ {real, DF, F2F, FS, NT, FSh}
+aug = AugCore(cfg)                    # aug.rep(tid, f), aug.seam(tid, f) → danh sách ảnh JPEG đã tạo
 ```
 
-Guard chống leakage nằm ở `guards.py`: chỉ video train vào train, chỉ val dùng để chỉnh, test chỉ đọc trong `render`/`EvalDataset`.
+Guard chống leakage nằm ở `guards.py`: `ffpp_aug` chỉ từ video train; chọn checkpoint chỉ trên `ffpp_raw/val`.
