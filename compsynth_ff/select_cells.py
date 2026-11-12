@@ -48,17 +48,31 @@ def load_frames(cfg: Config) -> pd.DataFrame:
     return fr[fr.config_hash == h].reset_index(drop=True)
 
 
+def _pair_bg_de(frames: pd.DataFrame, srcs: tuple) -> pd.DataFrame:
+    """Median bg_de_median theo cặp (tid, subset, src), chỉ frame keep."""
+    fk = frames[frames.src.isin(srcs) & frames.keep]
+    return fk.groupby(["tid", "subset", "src"]).bg_de_median.median().reset_index()
+
+
+def ref_bg_de(frames: pd.DataFrame, srcs: tuple) -> float:
+    """ΔE nền tham chiếu = median (trên val) của median theo cặp (tid, src). Dùng chung cho select và build-aug.
+
+    CHỈ lấy từ val (CLAUDE.md nguyên tắc 3): không có giá trị hữu hạn trên val thì báo lỗi, không fallback sang
+    subset khác. Chặn dưới 1e-6 để ngưỡng factor × ref không bằng 0.
+    """
+    g = _pair_bg_de(frames, srcs)
+    ref = g[g.subset == "val"].bg_de_median.median()
+    if not np.isfinite(ref):
+        raise SelectionError(f"Không có bg_de_median hữu hạn trên val cho {srcs}; không chỉnh ngưỡng lệch hàng được")
+    return max(float(ref), 1e-6)
+
+
 def misaligned_pairs(frames: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     """Cặp (tid, src) có diff nền > factor × median val, tính riêng cho nhóm fake và nhóm reenc."""
-    fk = frames[frames.src.isin(tuple(cfg.methods) + ("reenc",)) & frames.keep]
-    g = fk.groupby(["tid", "subset", "src"]).bg_de_median.median().reset_index()
     out = []
-    for is_re in (False, True):
-        gg = g[(g.src == "reenc") == is_re]
-        ref = gg[gg.subset == "val"].bg_de_median.median()
-        if not np.isfinite(ref):
-            ref = gg.bg_de_median.median()
-        out.append(gg[gg.bg_de_median > cfg.bg_misalign_factor * max(ref, 1e-6)])
+    for srcs in (tuple(cfg.methods), ("reenc",)):
+        g = _pair_bg_de(frames, srcs)
+        out.append(g[g.bg_de_median > cfg.bg_misalign_factor * ref_bg_de(frames, srcs)])
     bad = pd.concat(out)
     return bad.rename(columns={"src": "method"})[["tid", "method"]].reset_index(drop=True)
 

@@ -105,3 +105,21 @@ def test_qc_reports_progress(rendered_cfg, capsys):
     run_qc(rendered_cfg, fast=True)
     err = capsys.readouterr().err
     assert "qc" in err and "4/4" in err
+
+
+def test_q4_empty_data_returns_result(monkeypatch):
+    """Review 4: không có mẫu → QCResult 'thiếu dữ liệu', không crash ở np.stack."""
+    from compsynth_ff import qc
+    from compsynth_ff.config import Config
+
+    class _Empty:
+        items = []
+
+        def __init__(self, *a, **k):
+            pass
+
+    monkeypatch.setattr(qc, "FFppRawCore", _Empty)
+    monkeypatch.setattr(qc, "AugCore", _Empty)
+    res = qc.q4(Config(data_root=".", out_root=".", splits_dir="."), fast=True)
+    assert [r.name for r in res] == ["Q4", "Q4b"]
+    assert all(r.passed is None and "thiếu dữ liệu" in r.note for r in res)

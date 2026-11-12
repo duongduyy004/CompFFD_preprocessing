@@ -162,10 +162,14 @@ def main(argv=None) -> int:
             print(export_raw(cfg, ts, det))
         else:
             from .aug_build import aug_root, build_aug
+            from .select_cells import SelectionError
 
             if args.force:
                 _sh.rmtree(aug_root(cfg), ignore_errors=True)
-            print(build_aug(cfg, ts, par))
+            try:
+                print(build_aug(cfg, ts, par))
+            except SelectionError as e:
+                _die(str(e))
         return 0
     if args.cmd == "qc":
         from .qc import run_qc

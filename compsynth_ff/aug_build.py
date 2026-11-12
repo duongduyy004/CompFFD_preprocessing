@@ -27,7 +27,7 @@ from .io_utils import atomic_write_bytes, read_png, write_json_atomic, write_par
 from .realign import load_align
 from .regions import background_mask, face_hull, geo_iou
 from .sampler import CellIndex, build_m0, erode_mask, sample_plan
-from .select_cells import load_frames, load_select
+from .select_cells import load_frames, load_select, ref_bg_de
 from .video import count_frames, read_frames
 
 COLS = ["kind", "tid", "frame_idx", "k", "method", "regions", "k_reg", "m0_frac", "r", "blur1", "blur2_k",
@@ -156,8 +156,7 @@ def build_aug(cfg: Config, targets: list, parser_factory, *, video_reader=read_f
     h = stage_hash(cfg, "aug")
     S = load_select(cfg)
     frames = load_frames(cfg)
-    ref = frames[(frames.subset == "val") & (frames.src == "reenc") & frames.keep].bg_de_median.median()
-    ref_de = float(ref) if np.isfinite(ref) else float(frames[frames.src == "reenc"].bg_de_median.median())
+    ref_de = ref_bg_de(frames, ("reenc",))  # chỉ val, cùng định nghĩa với select; báo lỗi nếu không có
     index = CellIndex.from_cells(S["cells"][S["cells"].subset == "train"], cfg)
     man_p = aug_root(cfg) / "manifest.parquet"
     old = pd.read_parquet(man_p) if man_p.exists() else pd.DataFrame(columns=COLS)

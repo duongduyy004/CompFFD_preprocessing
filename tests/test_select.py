@@ -192,3 +192,39 @@ def test_adopt_tolerates_decision_field_change(selected, tmp_path):
         adopt_legacy(dataclasses.replace(cfg, geo_iou_min=0.6), changed)
     cells = pd.read_parquet(cfg.out_root / "select/cells.parquet")
     assert (cells.config_hash == stage_hash(cfg, "select")).all()
+
+
+def _bg_rows(subset_vals):
+    """subset_vals: {(tid, subset, src): bg_de_median}; 3 frame keep mỗi cặp. MINH HỌA."""
+    rows = []
+    for (t, sub, s), med in subset_vals.items():
+        rows += [dict(tid=t, subset=sub, src=s, keep=True, bg_de_median=med)] * 3
+    return pd.DataFrame(rows)
+
+
+def test_ref_bg_de_val_only_no_fallback():
+    """Review 1: ref chỉ từ val; không có val thì báo lỗi, không fallback sang train/test."""
+    from compsynth_ff.select_cells import SelectionError, misaligned_pairs, ref_bg_de
+
+    fr = _bg_rows({("000", "train", "reenc"): 1.0, ("001", "test", "reenc"): 1.0,
+                   ("000", "train", "DF"): 1.0, ("002", "val", "DF"): 1.0})
+    with pytest.raises(SelectionError, match="val"):
+        ref_bg_de(fr, ("reenc",))
+    with pytest.raises(SelectionError):
+        misaligned_pairs(fr, CFG)
+
+
+def test_ref_bg_de_ignores_test_values():
+    """Giá trị ở test (dù rất lớn) không làm đổi ngưỡng; ref = median val của median theo cặp."""
+    from compsynth_ff.select_cells import ref_bg_de
+
+    base = {("000", "val", "reenc"): 1.0, ("001", "val", "reenc"): 2.0, ("002", "val", "reenc"): 3.0}
+    fr = _bg_rows(base)
+    fr_test = _bg_rows({**base, ("900", "test", "reenc"): 500.0, ("901", "test", "reenc"): 500.0})
+    assert ref_bg_de(fr, ("reenc",)) == ref_bg_de(fr_test, ("reenc",)) == 2.0
+
+
+def test_ref_bg_de_floor():
+    from compsynth_ff.select_cells import ref_bg_de
+
+    assert ref_bg_de(_bg_rows({("000", "val", "reenc"): 0.0}), ("reenc",)) == 1e-6

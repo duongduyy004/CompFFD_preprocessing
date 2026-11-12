@@ -128,11 +128,12 @@ def q4(cfg: Config, fast: bool) -> list:
                 X.append(fft_dct_features(aug.read(paths[int(j)])))
                 y.append(1)
                 g.append(aug.meta(paths[int(j)])["tid"])
-        X, y, g = np.stack(X), np.array(y), np.array(g)
+        y, g = np.array(y), np.array(g)
         part = np.isin(g, list(eval_set))
-        if len(set(y[~part])) < 2 or len(set(y[part])) < 2:
+        if not X or len(set(y[~part])) < 2 or len(set(y[part])) < 2:
             out.append(QCResult(name, "—", None, None, f"thiếu dữ liệu cho probe ({kind})"))
             continue
+        X = np.stack(X)
         p_, lo, hi = _probe(X[~part], y[~part], X[part], y[part], g[part], fast)
         out.append(QCResult(name, p_, (lo, hi), bool(np.isfinite(hi) and hi <= 0.60),
                             f"real (ffpp_raw) vs {kind}; DCT/FFT + logistic; tid 80/20; đạt khi cận trên CI ≤ 0.60"))

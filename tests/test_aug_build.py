@@ -233,3 +233,28 @@ def test_build_aug_isolates_target_errors(built, tmp_path):
     assert bad not in set(man.tid) and len(set(man.tid)) >= 1
     err = target_dir(cfg, bad) / "error_build-aug.json"
     assert err.exists() and "build-aug" in err.read_text(encoding="utf-8")
+
+
+def test_ref_de_same_as_select(built):
+    """Review 3: ref_de của build-aug = ref_bg_de dùng chung với select (chỉ val)."""
+    from compsynth_ff.select_cells import load_frames, ref_bg_de
+
+    cfg, _, man = built
+    assert man.ref_de.iloc[0] == pytest.approx(ref_bg_de(load_frames(cfg), ("reenc",)))
+
+
+def test_build_aug_refuses_without_val_reenc(built, tmp_path, monkeypatch):
+    """Review 1–2: không có reenc val → báo lỗi, không lấy ngưỡng từ test, không để ref_de = NaN."""
+    from compsynth_ff import aug_build
+    from compsynth_ff.select_cells import SelectionError, load_frames
+
+    cfg0, ts, _ = built
+    cfg = _fresh(cfg0, tmp_path)
+
+    def no_val_reenc(c):
+        fr = load_frames(c)
+        return fr[~((fr.subset == "val") & (fr.src == "reenc"))].reset_index(drop=True)
+
+    monkeypatch.setattr(aug_build, "load_frames", no_val_reenc)
+    with pytest.raises(SelectionError, match="val"):
+        build_aug(cfg, ts, FakeParser)
