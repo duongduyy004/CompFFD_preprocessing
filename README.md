@@ -15,7 +15,7 @@ Mask: bốc k vùng trong {eyes, nose, mouth, skin} (k = 1–3, hoặc cả mặ
 
 Chọn checkpoint chỉ trên `ffpp_raw/val`; đánh giá trên `ffpp_raw/test` và Celeb-DF v2. Không còn ảnh val/test render và không còn ghép online.
 
-**Bản chốt:** `../chot_preprocessing_2026-11-11.md` (T1–T7, bố cục đầu ra). Spec code: `../spec_code_augmentation_can_bang_duong_noi_2026-11-11.md` (rep + seam), `../spec_code_augmentation_ghep_artifact_2026-11-11.md` (bộ bốc mask). Khi các spec khác bản chốt thì theo bản chốt. Các file 09/11 (`spec_code_preprocessing_compsynth_ff_2026-11-09.md`, `pipeline_preprocessing_compsynth_ff_2026-11-09.md`) chỉ còn giá trị lịch sử.
+**Bản chốt:** `../chot_preprocessing_2026-11-11.md` (T1–T7, bố cục đầu ra). Spec code: `../spec_code_augmentation_can_bang_duong_noi_2026-11-11.md` (rep + seam), `../spec_code_augmentation_ghep_artifact_2026-11-11.md` (bộ bốc mask). Khi các spec khác bản chốt thì theo bản chốt. Các file 09/11 (`../_archive/docs/spec_code_preprocessing_compsynth_ff_2026-11-09.md`, `../_archive/docs/pipeline_preprocessing_compsynth_ff_2026-11-09.md`) chỉ còn giá trị lịch sử.
 
 **Trạng thái:**
 - Đã chạy trên FF++: `smoke` (10/11), `extract` (83/999 video bị loại cả video, trong đó 14/140 video test), `select` (τ = 7.0; xem `report.md`).
