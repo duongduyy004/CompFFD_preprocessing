@@ -1,8 +1,26 @@
 # CompSynth-FF preprocessing (`compsynth_ff`)
 
-Ghép **artifact thật** của frame fake FF++ (DF, F2F, FS, NT, FSh) vào frame real cùng chỉ số, để **tăng cường dữ liệu** khi train detector (spec `spec_code_augmentation_ghep_artifact_2026-11-11.md`). Mỗi ảnh ghép: bốc method, bốc 1–3 vùng trong {eyes, nose, mouth, skin}, mask = (các vùng) ∩ D_m (pixel fake thật sự khác real). Đầu ra: crop đã căn và số đo thô; τ chỉnh trên val và cells.parquet; ảnh val/test đã render; Dataset ghép online cho train; báo cáo QC.
+Ghép **artifact thật** của frame fake FF++ (DF, F2F, FS, NT, FSh) vào frame real cùng chỉ số, để **tăng cường dữ liệu** khi train detector. Ảnh tăng cường được **lưu sẵn ra đĩa, chỉ sinh từ video train**, gồm hai loại:
 
-**Trạng thái: chưa chạy thử trên FF++.** Test logic chạy trên dữ liệu giả lập (MINH HỌA). Thiết kế: `../spec_code_preprocessing_compsynth_ff_2026-11-09.md`; quyết định nghiệp vụ: `../pipeline_preprocessing_compsynth_ff_2026-11-09.md`.
+- `rep` (nhãn fake): `M ⊙ F_m + (1−M) ⊙ R_f`.
+- `seam` (nhãn real): `M′ ⊙ R_{f±d} + (1−M′) ⊙ R_f`, với `R_{f±d}` là frame real lân cận cùng video (d ∈ ±5…±10), căn bằng ma trận của frame f.
+
+Mask: bốc k vùng trong {eyes, nose, mouth, skin} (k = 1–3, hoặc cả mặt), giao với D_m (pixel fake thật sự khác real, ΔE > τ), erode, blur hai tầng kiểu SBI, dán alpha độ đậm r. Mỗi frame train có K = 4 biến thể; mỗi ảnh nén JPEG đúng một lần.
+
+Đầu ra:
+- `targets/`, `select/` (trung gian; bản chốt gọi chung là `work/`): crop đã căn, parse, ΔE, ma trận căn, `cells.parquet` (τ chỉnh trên val).
+- `ffpp_raw/{train,val,test}`: frame real và fake, mỗi video căn độc lập.
+- `ffpp_aug/train/{rep,seam,masks}`: ảnh tăng cường.
+- `qc/`: báo cáo QC (chỉ đọc dữ liệu train).
+
+Chọn checkpoint chỉ trên `ffpp_raw/val`; đánh giá trên `ffpp_raw/test` và Celeb-DF v2. Không còn ảnh val/test render và không còn ghép online.
+
+**Bản chốt:** `../chot_preprocessing_2026-11-11.md` (T1–T7, bố cục đầu ra). Spec code: `../spec_code_augmentation_can_bang_duong_noi_2026-11-11.md` (rep + seam), `../spec_code_augmentation_ghep_artifact_2026-11-11.md` (bộ bốc mask). Khi các spec khác bản chốt thì theo bản chốt. Các file 09/11 (`spec_code_preprocessing_compsynth_ff_2026-11-09.md`, `pipeline_preprocessing_compsynth_ff_2026-11-09.md`) chỉ còn giá trị lịch sử.
+
+**Trạng thái:**
+- Đã chạy trên FF++: `smoke` (10/11), `extract` (83/999 video bị loại cả video, trong đó 14/140 video test), `select` (τ = 7.0; xem `report.md`).
+- Chưa chạy thử trên FF++: `realign`, `export-raw`, `build-aug`, `qc`. Mới có test logic trên dữ liệu giả lập (MINH HỌA).
+- Còn mở: chọn `min_mask_frac` trong {0.5%, 0.75%, 1%} trên val; thứ tự nhãn BiSeNet chưa kiểm chứng; 1 video real lỗi khi extract, chưa kiểm `error.json`.
 
 ## Cài đặt (máy chạy: Windows, CUDA)
 
