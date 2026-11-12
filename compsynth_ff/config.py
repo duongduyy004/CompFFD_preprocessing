@@ -43,7 +43,7 @@ class Config:
     nose_min_frac: float = 0.01
     bg_misalign_factor: float = 3.0
     boundary_c: float = 0.20  # c cố định (lần chạy 10/11 chọn 0.20); chỉ quyết định skin co vào bao nhiêu
-    # bốc mẫu (render/train; chỉnh trên val)
+    # bốc mẫu (build-aug; chỉnh trên val)
     geo_iou_min: float = 0.5
     min_mask_frac: float = 0.01
     k_choices: tuple = (1, 2, 3)
@@ -59,19 +59,19 @@ class Config:
     blur2_sigma: tuple = (5.0, 45.0)
     seam_delta: tuple = (5, 10)
     seam_tries: int = 4  # số δ thử cho mỗi ảnh real có đường nối (Final I2)
-    # render
-    u_range: tuple = (0.01, 0.12)
+    # nén JPEG (ffpp_aug lúc tạo; ffpp_raw lúc train) và seed
     jpeg_q: tuple = (75, 95)
-    ignore_spill_frac: float = 0.05
     seed: int = 20261109
 
 
 _PATH_FIELDS = {"data_root", "out_root", "splits_dir"}
-_TUPLE_FIELDS = {"methods", "u_range", "jpeg_q", "k_choices", "erode_k", "blend_r", "blur1_k", "blur2_k",
+_TUPLE_FIELDS = {"methods", "jpeg_q", "k_choices", "erode_k", "blend_r", "blur1_k", "blur2_k",
                  "blur2_sigma", "seam_delta"}
-# Khóa của thiết kế lưới (vùng × method) đã bỏ theo spec 11/11: config cũ vẫn nạp được, chỉ cảnh báo.
+# Khóa đã bỏ: config cũ vẫn nạp được, chỉ cảnh báo. Thiết kế lưới (vùng × method, spec 11/11); ghép render cũ
+# (u_range, ignore_spill_frac; bỏ 12/11).
 DEPRECATED_KEYS = frozenset({"o_r_min", "boundary_c_grid", "r4_contour_out", "r4_frame_frac", "min_valid_per_axis",
-                             "min_holdable", "n_squares", "xid_max_tries", "n_val_render"})
+                             "min_holdable", "n_squares", "xid_max_tries", "n_val_render", "u_range",
+                             "ignore_spill_frac"})
 
 _STAGE_FIELDS = {
     "extract": ["methods", "method_dirs", "real_dir", "crop_size", "n_candidates", "n_keep", "min_keep",
@@ -81,10 +81,6 @@ _STAGE_FIELDS = {
 # select: chỉ tham số làm đổi số đo trong cells.parquet
 _STAGE_FIELDS["select"] = _STAGE_FIELDS["extract"] + [
     "tau_percentile", "region_lost_max", "nose_min_frac", "bg_misalign_factor", "boundary_c"]
-_STAGE_FIELDS["render"] = _STAGE_FIELDS["select"] + [
-    "u_range", "jpeg_q", "ignore_spill_frac", "geo_iou_min", "min_mask_frac", "k_choices",
-    "max_tries", "seed"]
-
 _STAGE_FIELDS["raw"] = list(_STAGE_FIELDS["extract"])  # ffpp_raw: căn độc lập, cùng tham số extract
 _STAGE_FIELDS["aug"] = _STAGE_FIELDS["select"] + [
     "geo_iou_min", "min_mask_frac", "k_choices", "max_tries", "p_full_face", "erode_p", "erode_k", "blend_r",
@@ -124,7 +120,7 @@ def load_config(path: Path) -> Config:
     return Config(**kw)
 
 
-def stage_hash(cfg: Config, stage: Literal["extract", "select", "render", "raw", "aug"]) -> str:
+def stage_hash(cfg: Config, stage: Literal["extract", "select", "raw", "aug"]) -> str:
     payload = {k: getattr(cfg, k) for k in _STAGE_FIELDS[stage]}
     s = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha1(s.encode("utf-8")).hexdigest()[:12]

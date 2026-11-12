@@ -10,7 +10,7 @@ def test_load_example_and_defaults():
     cfg = load_config(EXAMPLE)
     assert cfg.crop_size == 336 and cfg.n_candidates == 48 and cfg.n_keep == 32
     assert cfg.boundary_c == 0.20 and cfg.geo_iou_min == 0.5
-    assert cfg.u_range == (0.01, 0.12) and cfg.jpeg_q == (75, 95)
+    assert cfg.jpeg_q == (75, 95) and not hasattr(cfg, "u_range")
     assert cfg.methods == ("DF", "F2F", "FS", "NT", "FSh")
     assert cfg.method_dirs["FSh"] == "FaceShifter" and cfg.real_dir == "original"
     assert isinstance(cfg.data_root, Path)
@@ -23,7 +23,7 @@ def test_stage_hash_scoping():
     assert stage_hash(a, "select") != stage_hash(b, "select")
     c = dataclasses.replace(a, crf=28)
     assert stage_hash(a, "extract") != stage_hash(c, "extract")
-    assert len(stage_hash(a, "render")) == 12
+    assert len(stage_hash(a, "aug")) == 12
 
 
 # config.example.yaml ở commit 2f46860 (nguyên giá trị); hash "747c9fd9b1e2" tính bằng code commit đó
@@ -69,7 +69,7 @@ def test_new_fields_and_hash_scopes():
     assert a.boundary_c == 0.20 and a.min_mask_frac == 0.01 and a.k_choices == (1, 2, 3) and a.max_tries == 30
     for f, v in (("geo_iou_min", 0.6), ("min_mask_frac", 0.02), ("k_choices", (1,)), ("max_tries", 5)):
         b = dataclasses.replace(a, **{f: v})
-        assert stage_hash(a, "select") == stage_hash(b, "select") and stage_hash(a, "render") != stage_hash(b, "render")
+        assert stage_hash(a, "select") == stage_hash(b, "select") and stage_hash(a, "aug") != stage_hash(b, "aug")
     c = dataclasses.replace(a, boundary_c=0.15)
     assert stage_hash(a, "select") != stage_hash(c, "select")
 
@@ -78,7 +78,8 @@ def test_deprecated_keys_warn_not_fail(tmp_path, recwarn):
     import pytest
 
     p = tmp_path / "c.yaml"
-    p.write_text(EXAMPLE.read_text(encoding="utf-8") + "\no_r_min: 0.3\nboundary_c_grid: [0.1, 0.2]\nxid_max_tries: 10\n",
+    p.write_text(EXAMPLE.read_text(encoding="utf-8") + "\no_r_min: 0.3\nboundary_c_grid: [0.1, 0.2]\nxid_max_tries: 10\n"
+                 "u_range: [0.01, 0.12]\nignore_spill_frac: 0.05\n",
                  encoding="utf-8")
     load_config(p)
     assert sum("đã bỏ" in str(w.message) for w in recwarn) == 1

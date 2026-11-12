@@ -27,7 +27,7 @@ nose_min_frac: 0.01
 bg_misalign_factor: 3.0
 boundary_c: 0.20        # cố định (spec 11/11); chỉ quyết định vùng skin co vào bao nhiêu so với hull
 
-# bốc mẫu ghép (render/train); mọi ngưỡng chỉ chỉnh trên val
+# bốc mẫu ghép (build-aug); mọi ngưỡng chỉ chỉnh trên val
 geo_iou_min: 0.5        # bỏ vùng lệch hình học (IoU bộ phận/hull real–fake)
 min_mask_frac: 0.01     # M0 tối thiểu = 1% crop
 k_choices: [1, 2, 3]    # số vùng bốc mỗi mẫu
@@ -45,8 +45,6 @@ blur2_sigma: [5.0, 45.0]
 seam_delta: [5, 10]          # frame lân cận ±5..±10 cho ảnh real có đường nối
 seam_tries: 4                # số δ thử khi frame lân cận bị loại (lệch nền hoặc lệch hình học)
 
-# nén và ghép (dùng chung)
-u_range: [0.01, 0.12]
+# nén JPEG (ffpp_aug lúc tạo, ffpp_raw lúc train; cùng phân phối q) và seed
 jpeg_q: [75, 95]
-ignore_spill_frac: 0.05
 seed: 20261109
