@@ -481,3 +481,17 @@ def test_soft_mask_two_blobs_both_kept(cfg):
         cb.append(((M > 0.5 * p["r"]) & b).sum() / b.sum())
     print("blobs", min(ca), min(cb))
     assert min(ca) >= 0.3 and min(cb) >= 0.3
+
+
+def test_soft_mask_drops_stray_pixels(cfg):
+    region = disk(224, 224, (112, 112), 60)
+    ell = ellipse(224, 224, (112, 112), (20, 8))  # 40x16
+    m0 = ell & (np.random.default_rng(0).random((224, 224)) < 0.6)
+    strays = [(112 - 55, 112), (112 + 55, 112 + 10)]
+    for (y, x) in strays:
+        assert region[y, x] and not ell[max(0, y - 40):y + 41, max(0, x - 40):x + 41].any()
+        m0[y, x] = True
+    for seed in range(20):
+        M, p = ppf.soft_mask(m0, region, np.random.default_rng(seed), cfg, s=1.0)
+        for (y, x) in strays:
+            assert M[y - 7:y + 8, x - 7:x + 8].max() < 0.5 * p["r"]

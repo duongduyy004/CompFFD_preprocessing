@@ -729,7 +729,9 @@ def soft_mask(m0: np.ndarray, region_union: np.ndarray, rng: np.random.Generator
     và M co về ~1 px. Tầng 1 của SBI (blur rồi giữ pixel == max) thực chất là erode bằng kernel k1;
     ở đây làm đúng bằng erode ellipse k1 áp dụng riêng từng thành phần liên thông (8-liên thông),
     vì vùng mỏng (miệng 40x12, mắt 15x8) không chứa cửa sổ k1×k1 nào nên blur-ngưỡng-max chỉ còn
-    1 pixel hoặc mất một mắt. Thành phần mà erode rỗng thì giữ nguyên.
+    1 pixel hoặc mất một mắt. Trước đó bỏ thành phần nhiễu có diện tích < max(round(20 s²), 0.1 × thành phần lớn nhất)
+    (sàn tuyệt đối như min_blob của dm_mask; sàn tương đối vẫn giữ hai mắt vì cỡ gần nhau; không có
+    thì pixel lẻ thành ô vuông k2×k2 ở cường độ r). Thành phần mà erode rỗng thì giữ nguyên.
     Blur tầng 2 và chuẩn hóa max cũng làm riêng từng thành phần rồi lấy max theo pixel: nếu chuẩn hóa
     chung thì blob mạnh kéo blob yếu (vd một mắt) xuống dưới 0.5·r. Thứ tự rng: k1, k2, σ, r. Trả (M float32 ∈ [0, r], params thực dùng)."""
     k1_raw = _odd(rng, cfg.blur1_k)
@@ -745,6 +747,14 @@ def soft_mask(m0: np.ndarray, region_union: np.ndarray, rng: np.random.Generator
     solid = _fill_holes(solid.astype(bool))
     # (2) không tràn ra ngoài vùng đã bốc (nới nhẹ)
     solid &= _dil(region_union, kc // 2)
+    # (2b) bỏ thành phần nhiễu: diện tích < max(round(20 s²), 0.1 × thành phần lớn nhất)
+    n, cc = cv2.connectedComponents(solid.astype(np.uint8), connectivity=8)
+    areas = np.bincount(cc.ravel(), minlength=n)[1:]
+    if areas.size == 0:
+        return np.zeros(solid.shape, np.float32), {"r": r, "blur1_k": k1, "blur2_k": k2, "blur2_sigma": sig}
+    floor = max(round(20 * s ** 2), 0.1 * areas.max())
+    keep = np.flatnonzero(areas >= floor) + 1
+    solid = np.isin(cc, keep)
     # (3)-(5) theo từng thành phần 8-liên thông: lõi = erode(solid_c, k1); blur tầng 2; chuẩn hóa max = 1
     ker1 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k1, k1))
     n, cc = cv2.connectedComponents(solid.astype(np.uint8), connectivity=8)
