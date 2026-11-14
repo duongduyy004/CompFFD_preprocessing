@@ -1,4 +1,5 @@
 """Test cho preprocess_ffpp.py (một file test duy nhất). Không import torch/retinaface/facexlib."""
+import dataclasses
 import json
 from pathlib import Path
 
@@ -372,3 +373,81 @@ def test_ctx_box_double_and_clamp():
     assert ppf.ctx_box((40, 40, 60, 60), 100, 100, 2.0) == (30, 30, 70, 70)
     x0, y0, x1, y1 = ppf.ctx_box((0, 0, 40, 40), 100, 100, 2.0)
     assert (x0, y0) == (0, 0) and x1 <= 100 and y1 <= 100 and x1 > 40
+
+
+# ---------- Task 6: mask và ghép ----------
+import numpy as np
+
+
+def disk(h, w, center, radius):
+    yy, xx = np.ogrid[:h, :w]
+    return (yy - center[0]) ** 2 + (xx - center[1]) ** 2 <= radius ** 2
+
+
+def test_soft_mask_keeps_blotchy_m0(cfg):  # TEST BẮT BUỘC 1 của file chốt
+    rng0 = np.random.default_rng(0)
+    region = disk(224, 224, center=(112, 112), radius=40)
+    m0 = region & (rng0.random((224, 224)) < 0.4)  # lốm đốm 40%
+    for seed in range(20):
+        M, p = ppf.soft_mask(m0, region, np.random.default_rng(seed), cfg, s=1.0)
+        assert ppf.mask_frac_final(M, p["r"]) >= 0.5 * m0.mean()
+
+
+def test_soft_mask_range_and_params(cfg):
+    region = disk(224, 224, (112, 112), 40)
+    m0 = region & (np.random.default_rng(0).random((224, 224)) < 0.4)
+    for seed in range(5):
+        M, p = ppf.soft_mask(m0, region, np.random.default_rng(seed), cfg, s=1.0)
+        assert M.dtype == np.float32 and M.min() >= 0 and M.max() <= p["r"] + 1e-6
+        assert p["blur1_k"] % 2 == 1 and p["blur2_k"] % 2 == 1
+        assert p["r"] in cfg.blend_r
+
+
+def test_soft_mask_empty_m0(cfg):
+    z = np.zeros((64, 64), bool)
+    M, p = ppf.soft_mask(z, z, np.random.default_rng(0), cfg, s=1.0)
+    assert M.max() == 0
+
+
+def test_paste_identity():  # TEST BẮT BUỘC 2 (phần 1)
+    img = np.random.default_rng(1).integers(0, 256, (50, 60, 3), np.uint8)
+    M = np.random.default_rng(2).random((50, 60)).astype(np.float32)
+    assert np.array_equal(ppf.paste(img, img, M), img)
+
+
+def test_paste_full_mask_gives_src():  # TEST BẮT BUỘC 2 (phần 2)
+    a, b = np.zeros((8, 8, 3), np.uint8), np.full((8, 8, 3), 200, np.uint8)
+    assert np.array_equal(ppf.paste(a, b, np.ones((8, 8), np.float32)), b)
+
+
+def test_sample_regions_none_eligible(cfg):
+    assert ppf.sample_regions({}, 100, np.random.default_rng(0), cfg) is None
+
+
+def test_sample_regions_order_and_threshold(cfg):
+    areas = {"skin": 500, "eyes": 300, "mouth": 200}
+    for seed in range(30):
+        got = ppf.sample_regions(areas, 100, np.random.default_rng(seed), cfg)
+        assert got is not None
+        assert list(got) == [r for r in ppf.SAMPLE_REGIONS if r in got]
+    assert ppf.sample_regions(areas, 5000, np.random.default_rng(0), cfg) is None
+
+
+def test_region_areas():
+    lab = np.zeros((10, 10), np.uint8)
+    lab[:3] = ppf.REGION_ID["eyes"]
+    lab[3:6] = ppf.REGION_ID["skin"]
+    lab[6:] = ppf.IGNORE
+    dm = np.zeros((10, 10), bool)
+    dm[:2] = True
+    dm[6:] = True
+    assert ppf.region_areas(lab, dm) == {"eyes": 20}
+
+
+def test_erode_mask_thr_too_large_returns_m0(cfg):
+    cfg2 = dataclasses.replace(cfg, erode_p=1.0)
+    m0 = disk(100, 100, (50, 50), 30)
+    out, k = ppf.erode_mask(m0, np.random.default_rng(0), cfg2, 1.0, thr_px=int(m0.sum()))
+    assert k == 0 and np.array_equal(out, m0)
+    out, k = ppf.erode_mask(m0, np.random.default_rng(0), cfg2, 1.0)
+    assert k >= 3 and out.sum() < m0.sum()

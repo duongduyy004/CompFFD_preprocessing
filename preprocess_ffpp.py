@@ -658,3 +658,109 @@ def frame_lagged(e: np.ndarray, margin: float) -> bool:
 def pair_lagged(flags: list[bool], frac: float) -> bool:
     """Cặp bị lệch pha khi tỉ lệ frame lệch > frac (rỗng → False)."""
     return bool(len(flags) > 0 and float(np.mean(flags)) > frac)
+
+
+# ---------- Task 6: mask và ghép ----------
+SAMPLE_REGIONS = ("eyes", "nose", "mouth", "skin")  # bỏ boundary: không method FF++ nào sửa viền mặt
+
+
+def region_areas(labels: np.ndarray, dm: np.ndarray) -> dict[str, int]:
+    """Diện tích |vùng ∩ D_m| (px) cho từng vùng trong SAMPLE_REGIONS; chỉ giữ vùng > 0.
+    Vùng mất đã là IGNORE trong labels nên tự bị loại."""
+    out: dict[str, int] = {}
+    for r in SAMPLE_REGIONS:
+        n = int(((labels == REGION_ID[r]) & dm).sum())
+        if n > 0:
+            out[r] = n
+    return out
+
+
+def sample_regions(areas: dict, thr_px: int, rng: np.random.Generator, cfg: Config) -> tuple[str, ...] | None:
+    """Bốc tập vùng. Chép logic từ `sample_plan` cũ (git show 7b8df72:compsynth_ff/sampler.py),
+    bỏ phần chọn method và CellIndex. None khi không có tập đủ diện tích."""
+    names = [r for r in SAMPLE_REGIONS if r in areas]
+    if sum(areas[r] for r in names) < thr_px:
+        return None
+    if rng.random() < cfg.p_full_face:  # k_reg = 4: mọi vùng đủ điều kiện (cả mặt)
+        return tuple(names)
+    ks = list(cfg.k_choices)
+    for _ in range(cfg.max_tries):
+        k = min(int(ks[int(rng.integers(0, len(ks)))]), len(names))
+        pick = set(rng.choice(names, size=k, replace=False).tolist())
+        regs = tuple(r for r in SAMPLE_REGIONS if r in pick)
+        if sum(areas[r] for r in regs) >= thr_px:
+            return regs
+    return None
+
+
+def _odd(rng: np.random.Generator, lo_hi) -> int:
+    """Số lẻ ngẫu nhiên trong [lo, hi] (chép từ aug_blend._odd, commit 7b8df72)."""
+    lo, hi = int(lo_hi[0]), int(lo_hi[1])
+    return int(rng.choice(np.arange(lo | 1, hi + 1, 2)))
+
+
+def erode_mask(m0: np.ndarray, rng: np.random.Generator, cfg: Config, s: float,
+               thr_px: int = 0) -> tuple[np.ndarray, int]:
+    """Erode ngẫu nhiên (xác suất erode_p; kernel ellipse odd_scaled(lẻ ~ U{erode_k}, s)).
+    Chép từ sampler.erode_mask cũ (7b8df72). Nếu diện tích sau erode < thr_px thì trả (m0, 0)
+    (Ruling R2). Trả (mask, erode_k thực dùng; 0 nếu không erode)."""
+    if rng.random() >= cfg.erode_p:
+        return m0, 0
+    k = odd_scaled(_odd(rng, cfg.erode_k), s)
+    out = cv2.erode(m0.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))).astype(bool)
+    if int(out.sum()) < thr_px:
+        return m0, 0
+    return out, k
+
+
+def _fill_holes(m: np.ndarray) -> np.ndarray:
+    """Lấp lỗ: đệm viền 1 px nền, floodFill nền từ góc; điểm không tới được là lỗ."""
+    p = np.pad(m.astype(np.uint8), 1)
+    inv = (1 - p).astype(np.uint8)
+    ff_mask = np.zeros((inv.shape[0] + 2, inv.shape[1] + 2), np.uint8)
+    cv2.floodFill(inv, ff_mask, (0, 0), 2)
+    return (inv != 2)[1:-1, 1:-1]
+
+
+def soft_mask(m0: np.ndarray, region_union: np.ndarray, rng: np.random.Generator, cfg: Config,
+              s: float) -> tuple[np.ndarray, dict]:
+    """Mask mềm kiểu SBI, đã SỬA LỖI: M₀ lốm đốm mức pixel phải đặc TRƯỚC blur tầng 1.
+    Bản cũ (aug_blend.soft_mask, 7b8df72) blur thẳng rồi `M[M<1]=0` nên không cửa sổ nào kín số 1
+    và M co về ~1 px. Thứ tự rng: k1, k2, σ, r. Trả (M float32 ∈ [0, r], params thực dùng)."""
+    k1_raw = _odd(rng, cfg.blur1_k)
+    k2_raw = _odd(rng, cfg.blur2_k)
+    sig_raw = float(rng.uniform(cfg.blur2_sigma[0], cfg.blur2_sigma[1]))
+    r = float(cfg.blend_r[int(rng.integers(0, len(cfg.blend_r)))])
+    k1, k2, sig = odd_scaled(k1_raw, s), odd_scaled(k2_raw, s), sig_raw * s
+
+    # (1) làm đặc M₀: close rồi lấp lỗ
+    kc = odd_scaled(13, s)
+    solid = cv2.morphologyEx(m0.astype(np.uint8), cv2.MORPH_CLOSE,
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
+    solid = _fill_holes(solid.astype(bool))
+    # (2) không tràn ra ngoài vùng đã bốc (nới nhẹ)
+    solid &= _dil(region_union, kc // 2)
+    # (3) blur tầng 1, giữ lõi. Dùng dung sai thay vì M == max vì float blur không đảm bảo bằng đúng.
+    M = cv2.GaussianBlur(solid.astype(np.float32), (k1, k1), 0)
+    mx = float(M.max())
+    if mx > 0:
+        M = M / mx
+    M[M < 1 - 1e-6] = 0
+    # (4) blur tầng 2
+    M = cv2.GaussianBlur(M, (k2, k2), sig)
+    # (5) chuẩn hóa max = 1 rồi nhân độ đậm r
+    mx = float(M.max())
+    M = (M / mx if mx > 0 else M) * r
+    return M.astype(np.float32), {"r": r, "blur1_k": k1, "blur2_k": k2, "blur2_sigma": sig}
+
+
+def paste(base: np.ndarray, src: np.ndarray, M: np.ndarray) -> np.ndarray:
+    """Ghép src vào base theo M (chép từ aug_blend.paste, 7b8df72)."""
+    m = M[..., None].astype(np.float32)
+    out = np.round(m * src.astype(np.float32) + (1.0 - m) * base.astype(np.float32))
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def mask_frac_final(M: np.ndarray, r: float) -> float:
+    """Tỉ lệ pixel có M > 0.5·r (r > 0)."""
+    return float(np.mean(M > 0.5 * r))
