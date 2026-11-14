@@ -496,3 +496,165 @@ def process_raw_video(v: Video, cfg: Config, det: FaceDetector, out_dir: Path, d
         rows.append(row)
         kept[f] = main
     return RawResult(rows, drops, list(keep), kept)
+
+
+# ---------------- Vùng, ΔE, nền, lệch pha (Task 5) ----------------
+# Chép từ commit 7b8df72: compsynth_ff/diff.py (delta_e, dm_mask) và compsynth_ff/regions.py
+# (face_hull, background_mask, build_regions, geo_iou, helper _k/_dil/_ero/_isin).
+# Khác code cũ: boundary_c lấy từ cfg; background_mask không có `valid` (crop đã cắt trong khung);
+# geo_iou bắt buộc eye_dist; dm_mask nhận ΔE float (Ruling R1) và min_blob = round(20 × scale_px²).
+REGIONS = ("eyes", "nose", "mouth", "skin", "boundary")
+REGION_ID = {r: i + 1 for i, r in enumerate(REGIONS)}
+IGNORE = 255
+EYES_DIL_FRAC = 0.03  # nới vùng eyes theo khoảng cách hai mắt (dùng chung build_regions và geo_iou)
+
+
+class RegionMaps(NamedTuple):
+    labels: np.ndarray
+    lost: dict
+    lost_frac: dict
+
+
+def delta_e(a_bgr: np.ndarray, b_bgr: np.ndarray, blur_sigma: float) -> np.ndarray:
+    """ΔE (Euclid trong Lab) sau blur Gaussian; trả float32 [H,W]."""
+    def lab(x):
+        x = x.astype(np.float32) / 255.0
+        if blur_sigma > 0:
+            x = cv2.GaussianBlur(x, (0, 0), blur_sigma)
+        return cv2.cvtColor(x, cv2.COLOR_BGR2Lab)
+
+    d = lab(a_bgr) - lab(b_bgr)
+    return np.sqrt((d * d).sum(axis=2)).astype(np.float32)
+
+
+def scale_px(eye_dist: float, cfg: Config) -> float:
+    """Tỉ lệ so với template 336 cũ (kernel/blob px đều nhân hệ số này)."""
+    return float(eye_dist) / cfg.eye_dist_ref
+
+
+def odd_scaled(k336: float, s: float) -> int:
+    """Số lẻ >= 3 gần nhất với k336 × s; hòa thì lấy số lẻ lớn hơn (Ruling R4)."""
+    x = k336 * s
+    lo = 2 * int(np.floor((x - 1) / 2)) + 1
+    hi = lo + 2
+    k = hi if (x - lo) >= (hi - x) else lo
+    return max(3, int(k))
+
+
+def dm_mask(de: np.ndarray, tau: float, scale_px: float) -> np.ndarray:
+    """D_m: ΔE float > tau, đóng rồi mở 3×3, giữ thành phần liên thông >= round(20 × scale_px²) px."""
+    m = (de > tau).astype(np.uint8)
+    k = np.ones((3, 3), np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, k)
+    min_blob = int(round(20 * scale_px ** 2))
+    n, cc, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    keep = np.zeros(n, bool)
+    keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= min_blob
+    return keep[cc]
+
+
+def _k(r: int) -> np.ndarray:
+    r = max(0, int(r))
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+
+
+def _dil(m: np.ndarray, r: int) -> np.ndarray:
+    return cv2.dilate(m.astype(np.uint8), _k(r)).astype(bool) if r > 0 else m.copy()
+
+
+def _ero(m: np.ndarray, r: int) -> np.ndarray:
+    return cv2.erode(m.astype(np.uint8), _k(r)).astype(bool) if r > 0 else m.copy()
+
+
+def _isin(lab: np.ndarray, s: set) -> np.ndarray:
+    return np.isin(lab, list(s))
+
+
+def face_hull(parse: np.ndarray) -> np.ndarray:
+    """Bao lồi của thành phần liên thông lớn nhất của nhãn FACE."""
+    m = _isin(parse, FACE).astype(np.uint8)
+    n, cc, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    out = np.zeros(parse.shape, np.uint8)
+    if n <= 1:
+        return out.astype(bool)
+    big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    pts = np.column_stack(np.nonzero(cc == big))[:, ::-1].astype(np.int32)
+    cv2.fillConvexPoly(out, cv2.convexHull(pts), 1)
+    return out.astype(bool)
+
+
+def background_mask(hull: np.ndarray, cfg: Config) -> np.ndarray:
+    """Nền = ngoài hull nới bg_dilate_frac × H (mọi pixel trong crop đều hợp lệ)."""
+    r = int(round(cfg.bg_dilate_frac * hull.shape[0]))
+    return ~_dil(hull, r)
+
+
+def _eyes_dil(eye_dist: float) -> int:
+    return max(1, int(round(EYES_DIL_FRAC * eye_dist)))
+
+
+def build_regions(parse_real: np.ndarray, parse_fake: np.ndarray, eye_dist: float, cfg: Config) -> RegionMaps:
+    """5 vùng rời nhau; vật che khuất bị trừ, mất > region_lost_max thì bỏ vùng (IGNORE)."""
+    hull = face_hull(parse_real)
+    w = max(1, int(round(cfg.boundary_c * eye_dist)))
+    a, b = w // 2, w - w // 2
+    boundary = _dil(hull, a) & ~_ero(hull, b)
+    inner = _ero(hull, b)
+    eyes = _dil(_isin(parse_real, EYES) | _isin(parse_fake, EYES), _eyes_dil(eye_dist)) & inner
+    mouth = (_isin(parse_real, MOUTH) | _isin(parse_fake, MOUTH)) & inner & ~eyes
+    nose = _isin(parse_real, NOSE) & inner & ~eyes & ~mouth
+    skin = inner & ~eyes & ~mouth & ~nose
+    occl = _isin(parse_real, OCCLUDERS) | _isin(parse_fake, OCCLUDERS)
+
+    masks = {"eyes": eyes, "nose": nose, "mouth": mouth, "skin": skin, "boundary": boundary}
+    labels = np.zeros(parse_real.shape, np.uint8)
+    lost, lost_frac = {}, {}
+    area_total = parse_real.size
+    for r in REGIONS:
+        m = masks[r]
+        n = int(m.sum())
+        lf = float((m & occl).sum()) / n if n else 1.0
+        kept = m & ~occl
+        is_lost = lf > cfg.region_lost_max or not kept.any() or (
+            r == "nose" and kept.sum() < cfg.nose_min_frac * area_total)
+        lost[r], lost_frac[r] = bool(is_lost), lf
+        labels[kept] = IGNORE if is_lost else REGION_ID[r]
+        labels[m & occl] = IGNORE
+    return RegionMaps(labels=labels, lost=lost, lost_frac=lost_frac)
+
+
+_PART_LABELS = {"eyes": EYES, "nose": NOSE, "mouth": MOUTH}
+
+
+def geo_iou(parse_a: np.ndarray, parse_b: np.ndarray, region: str, eye_dist: float) -> float:
+    """IoU mask bộ phận (eyes/nose/mouth; eyes đo trên mask đã nới) hoặc IoU hull mặt (skin/boundary).
+    Cả hai rỗng → 0."""
+    if region in _PART_LABELS:
+        a, b = _isin(parse_a, _PART_LABELS[region]), _isin(parse_b, _PART_LABELS[region])
+        if region == "eyes":
+            a, b = _dil(a, _eyes_dil(eye_dist)), _dil(b, _eyes_dil(eye_dist))
+    else:
+        a, b = face_hull(parse_a), face_hull(parse_b)
+    u = int((a | b).sum())
+    return float((a & b).sum()) / u if u else 0.0
+
+
+def ctx_box(box_crop, W: int, H: int, ctx_scale: float) -> tuple[int, int, int, int]:
+    """Hộp ngữ cảnh: cùng tâm với hộp crop, cạnh × ctx_scale, cắt vào [0,W]×[0,H]."""
+    x0, y0, x1, y1 = box_crop
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    hw, hh = (x1 - x0) * ctx_scale / 2.0, (y1 - y0) * ctx_scale / 2.0
+    return (max(0, int(round(cx - hw))), max(0, int(round(cy - hh))),
+            min(W, int(round(cx + hw))), min(H, int(round(cy + hh))))
+
+
+def frame_lagged(e: np.ndarray, margin: float) -> bool:
+    """e có 7 phần tử cho s = −3..3 (e[3] là s=0): lệch pha khi e[3] > min(e[s≠0]) + margin."""
+    others = np.delete(np.asarray(e, np.float64), 3)
+    return bool(e[3] > others.min() + margin)
+
+
+def pair_lagged(flags: list[bool], frac: float) -> bool:
+    """Cặp bị lệch pha khi tỉ lệ frame lệch > frac (rỗng → False)."""
+    return bool(len(flags) > 0 and float(np.mean(flags)) > frac)

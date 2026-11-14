@@ -288,3 +288,87 @@ def test_raw_video_celebdf_fake_label(tmp_path, synth_video, cfg):
     r = ppf.process_raw_video(v, cfg, FakeDet(), tmp_path, dataset="celebdf")
     assert r.rows[0]["label"] == 1 and r.rows[0]["source_dir"] == "Celeb-synthesis"
     assert r.rows[0]["path"].startswith("test/fake/Celeb-synthesis__id0_id1_0000/")
+
+
+# ---------------- Task 5: vùng, ΔE, nền, lệch pha ----------------
+@pytest.fixture
+def parse_synth():
+    """Bản đồ nhãn 128x128 tổng hợp: mặt elip (da=1), hai mắt (4,5), mũi (10), miệng (11-13)."""
+    p = np.zeros((128, 128), np.uint8)
+    cv2.ellipse(p, (64, 64), (40, 50), 0, 0, 360, 1, -1)
+    cv2.circle(p, (48, 50), 5, 4, -1)
+    cv2.circle(p, (80, 50), 5, 5, -1)
+    p[60:76, 57:71] = 10
+    p[84:92, 52:76] = 12
+    return p
+
+
+def test_frame_lagged_static_scene():
+    assert not ppf.frame_lagged(np.array([1.0, 1.0, 1.1, 1.2, 1.1, 1.0, 1.0]), 0.5)
+
+
+def test_frame_lagged_offset():
+    assert ppf.frame_lagged(np.array([3.0, 0.4, 3.0, 3.0, 3.0, 3.0, 3.0]), 0.5)
+
+
+def test_pair_lagged():
+    assert ppf.pair_lagged([True, True, False], 0.5)
+    assert not ppf.pair_lagged([True, False], 0.5)
+    assert not ppf.pair_lagged([], 0.5)
+
+
+def test_geo_iou_identical(parse_synth):
+    assert ppf.geo_iou(parse_synth, parse_synth, "nose", 60.0) == 1.0
+
+
+def test_odd_scaled():
+    assert ppf.odd_scaled(25, 2.0) == 51 and ppf.odd_scaled(5, 0.3) == 3
+    assert ppf.odd_scaled(5, 1.0) == 5 and ppf.odd_scaled(19, 1.0) == 19
+
+
+def test_scale_px(cfg):
+    assert ppf.scale_px(66.07, cfg) == pytest.approx(1.0)
+
+
+def test_delta_e_identical_zero():
+    img = np.random.default_rng(0).integers(0, 255, (32, 32, 3), dtype=np.uint8)
+    de = ppf.delta_e(img, img, 1.0)
+    assert de.dtype == np.float32 and de.shape == (32, 32) and not de.any()
+
+
+def test_dm_mask_float_threshold_and_blob():
+    de = np.zeros((60, 60), np.float32)
+    de[10:30, 10:30] = 5.0   # khối lớn
+    de[45:47, 45:47] = 5.0   # khối nhỏ bị loại
+    m = ppf.dm_mask(de, 2.0, 1.0)
+    assert m[20, 20] and not m[45, 45]
+    assert not ppf.dm_mask(de, 6.0, 1.0).any()  # ngưỡng theo ΔE float, không nhân 4
+
+
+def test_build_regions_synth(parse_synth):
+    rm = ppf.build_regions(parse_synth, parse_synth, 32.0, make_cfg_default())
+    for r in ("eyes", "nose", "mouth", "skin"):
+        assert not rm.lost[r], r
+        assert (rm.labels == ppf.REGION_ID[r]).any(), r
+
+
+def make_cfg_default():
+    return ppf.Config(**{f.name: f.default for f in dataclasses.fields(ppf.Config)
+                         if f.default is not dataclasses.MISSING}) if False else ppf_cfg()
+
+
+def ppf_cfg():
+    import tempfile
+    return make_cfg(Path(tempfile.mkdtemp()))
+
+
+def test_background_mask_excludes_hull(parse_synth, cfg):
+    hull = ppf.face_hull(parse_synth)
+    bg = ppf.background_mask(hull, cfg)
+    assert not (bg & hull).any() and bg[0, 0]
+
+
+def test_ctx_box_double_and_clamp():
+    assert ppf.ctx_box((40, 40, 60, 60), 100, 100, 2.0) == (30, 30, 70, 70)
+    x0, y0, x1, y1 = ppf.ctx_box((0, 0, 40, 40), 100, 100, 2.0)
+    assert (x0, y0) == (0, 0) and x1 <= 100 and y1 <= 100 and x1 > 40
