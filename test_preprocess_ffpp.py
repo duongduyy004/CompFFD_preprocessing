@@ -961,3 +961,87 @@ def test_thresholds_nonfinite_gate(cfg):
 def test_read_frames_crop_too_small(synth_video):
     with pytest.raises(IOError):
         ppf.read_frames(synth_video, [3], crop={3: (100, 100, 200, 200)})  # frame chỉ 128x128
+
+
+# ---------- Fix R17: .done có hash config/params, ngưỡng streaming, gate ----------
+def _done_json(p: Path) -> dict:
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def test_is_done_stamp(tmp_path):
+    d = tmp_path / "x.done"
+    st = {"config_sha256": "a", "params_sha256": "b"}
+    assert not ppf._is_done(d, st)  # thiếu
+    d.write_text("ok\n", encoding="utf-8")
+    assert not ppf._is_done(d, st)  # định dạng cũ
+    d.write_text("", encoding="utf-8")
+    assert not ppf._is_done(d, st)  # rỗng
+    d.write_text(json.dumps({"config_sha256": "a", "params_sha256": "c"}), encoding="utf-8")
+    assert not ppf._is_done(d, st)  # params lệch
+    d.write_text(json.dumps(st), encoding="utf-8")
+    assert ppf._is_done(d, st) and ppf._is_done(d, {"config_sha256": "a"})
+
+
+def test_params_change_rebuilds_train(tmp_path, synth_ffpp):
+    assert _run(synth_ffpp) == 0
+    ff = tmp_path / "ffpp"
+    p1 = json.loads((ff / "params.json").read_text())
+    # đổi dữ liệu val (fake lệch nền nhẹ +12 mức xám) và bỏ .done val → ngưỡng đổi
+    ids = [i for pairs in E2E_SPLITS.values() for p in pairs for i in p]
+    gray = {i: 40 + 7 * k for k, i in enumerate(ids)}  # như fixture synth_ffpp
+    for a, b in [p for p in E2E_SPLITS["val"]] + [(b, a) for a, b in E2E_SPLITS["val"]]:
+        for d in ppf.METHOD_DIRS.values():
+            _write_flat_mp4(tmp_path / "data" / d / f"{a}_{b}.mp4", 40, gray[a] + 12, True)
+        (ff / f"_state/val/{a}.done").unlink()
+    stray = ff / "aug/train/seam/000/09999.png"
+    ppf.save_224(stray, np.zeros((10, 10, 3), np.uint8))
+    assert _run(synth_ffpp) == 0
+    p2 = json.loads((ff / "params.json").read_text())
+    assert ppf.params_sha256(p2) != ppf.params_sha256(p1)
+    for a, b in E2E_SPLITS["train"]:
+        for t in (a, b):
+            assert _done_json(ff / f"_state/train/{t}.done")["params_sha256"] == ppf.params_sha256(p2)
+    assert not stray.exists()  # target train đã bị dọn và chạy lại
+    aug = pd.read_parquet(ff / "manifest_aug.parquet")
+    assert _pngs(ff) == set(pd.read_parquet(ff / "manifest_raw.parquet").path) | set(aug.path) | set(aug.mask_path)
+
+
+def test_config_change_invalidates(tmp_path, synth_ffpp):
+    assert _run(synth_ffpp) == 0
+    ff = tmp_path / "ffpp"
+    with open(synth_ffpp.cfg, "a", encoding="utf-8") as fh:
+        fh.write("phash_max_hamming: 7\n")
+    stray = ff / "raw/test/real/200/09999.png"
+    ppf.save_224(stray, np.zeros((10, 10, 3), np.uint8))
+    assert _run(synth_ffpp) == 0
+    sha = json.loads((ff / "params.json").read_text())["config_sha256"]
+    assert sha == ppf.config_sha256(ppf.load_config(synth_ffpp.cfg))
+    dones = list((ff / "_state").rglob("*.done")) + list((tmp_path / "celebdf/_state").rglob("*.done"))
+    assert len(dones) == 12 + 2 and all(_done_json(d)["config_sha256"] == sha for d in dones)
+    assert not stray.exists()
+
+
+def test_gate_failure_writes_summary(tmp_path, synth_ffpp):
+    with open(synth_ffpp.cfg, "a", encoding="utf-8") as fh:
+        fh.write("seam_balance_max: -1.0\n")
+    assert _run(synth_ffpp) == 2
+    first = (tmp_path / "ffpp/summary.md").read_text(encoding="utf-8").splitlines()[0]
+    assert first.startswith("GATE FAILED:") and "seam" in first
+
+
+def test_final_checks_aug_empty(cfg):
+    with pytest.raises(ppf.GateError, match="aug"):
+        ppf.final_checks(_ok_raw(), pd.DataFrame(columns=ppf.AUG_COLS), cfg, {})
+
+
+def test_thresholds_streaming_equal(tmp_path, stats_synth, cfg):
+    st2 = {"tid": "002", "bg_hist": np.eye(256, dtype=np.int64)[40] * 3, "pair_medians": {"DF": 2.0, "NT": 0.5},
+           "reenc_median": 0.7, "regions": [_entry("NT", a) for a in (30, 90, 300)] + [_entry("DF", 50)]}
+    stats = stats_synth + [st2]
+    paths = []
+    for s in stats:
+        p = tmp_path / f"{s['tid']}.npz"
+        ppf.save_valstats(p, s)
+        paths.append(p)
+    assert ppf.load_valstats(paths[0], regions=False)["regions"] == []
+    assert ppf.thresholds_from_files(paths, cfg) == ppf.thresholds(stats, cfg)

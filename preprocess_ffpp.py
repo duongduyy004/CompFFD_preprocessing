@@ -22,6 +22,7 @@ import subprocess
 import sys
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, Protocol, Sequence
@@ -842,10 +843,12 @@ def save_valstats(path: Path, stats: dict) -> None:
     np.savez_compressed(path, **arrs)
 
 
-def load_valstats(path: Path) -> dict:
+def load_valstats(path: Path, regions: bool = True) -> dict:
+    """Đọc npz thống kê val. regions=False: chỉ phần nhẹ (bg_hist, pair_medians, reenc_median), regions = []."""
     with np.load(Path(path), allow_pickle=False) as z:
         methods, eyes = z["reg_method"], z["reg_eye"]
-        regions = [(str(methods[i]), z[f"de_{i}"], z[f"lab_{i}"], float(eyes[i])) for i in range(len(methods))]
+        regions = ([(str(methods[i]), z[f"de_{i}"], z[f"lab_{i}"], float(eyes[i])) for i in range(len(methods))]
+                   if regions else [])
         return {"tid": str(z["tid"]), "bg_hist": z["bg_hist"].astype(np.int64),
                 "pair_medians": {str(k): float(v) for k, v in zip(z["pm_keys"], z["pm_vals"])},
                 "reenc_median": float(z["reenc_median"]), "regions": regions}
@@ -927,15 +930,24 @@ def val_target_stats(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
 
 def fallback_rates(valstats: list, tau: float, cfg: Config) -> dict:
     """Với mỗi ngưỡng trong lưới: tỉ lệ (frame, method) mà tổng diện tích vùng ∩ D_m < ngưỡng × diện tích crop."""
-    fails = {thr: {} for thr in cfg.min_mask_frac_grid}
+    fails: dict = {thr: {} for thr in cfg.min_mask_frac_grid}
     count: dict[str, int] = {}
     for st in valstats:
-        for m, de_u8, labels, eye_dist in st["regions"]:
-            dm = dm_mask(de_u8.astype(np.float32) / 4.0, tau, scale_px(eye_dist, cfg))  # giải mã uint8/4 (R1)
-            tot = sum(region_areas(labels, dm).values())
-            count[m] = count.get(m, 0) + 1
-            for thr in cfg.min_mask_frac_grid:
-                fails[thr][m] = fails[thr].get(m, 0) + int(tot < thr * labels.size)
+        _fallback_accumulate(st["regions"], tau, cfg, fails, count)
+    return _fallback_finish(fails, count, cfg)
+
+
+def _fallback_accumulate(regions: list, tau: float, cfg: Config, fails: dict, count: dict) -> None:
+    """Cộng dồn số ca fail/tổng theo method cho từng ngưỡng (dùng chung bản trong bộ nhớ và bản streaming)."""
+    for m, de_u8, labels, eye_dist in regions:
+        dm = dm_mask(de_u8.astype(np.float32) / 4.0, tau, scale_px(eye_dist, cfg))  # giải mã uint8/4 (R1)
+        tot = sum(region_areas(labels, dm).values())
+        count[m] = count.get(m, 0) + 1
+        for thr in cfg.min_mask_frac_grid:
+            fails[thr][m] = fails[thr].get(m, 0) + int(tot < thr * labels.size)
+
+
+def _fallback_finish(fails: dict, count: dict, cfg: Config) -> dict:
     return {thr: {m: fails[thr][m] / count[m] for m in count} for thr in cfg.min_mask_frac_grid}
 
 
@@ -948,13 +960,36 @@ def thresholds(stats: list, cfg: Config) -> dict:
     """Ngưỡng từ thống kê val: tau, misaligned_thr, seam_bg_thr, min_mask_frac (+ bảng fallback)."""
     if not stats:
         raise ValueError("Không có thống kê val để tính ngưỡng")
+    tau, pair, reenc = _light_thresholds(stats, cfg)
+    return _finish_thresholds(tau, pair, reenc, fallback_rates(stats, tau, cfg), len(stats), cfg)
+
+
+def thresholds_from_files(paths, cfg: Config) -> dict:
+    """Như `thresholds` nhưng streaming: lượt 1 chỉ đọc phần nhẹ của mọi npz (tính tau), lượt 2 đọc regions
+    từng file một, cộng dồn fail/tổng. Kết quả trùng `thresholds([load_valstats(p) ...], cfg)`."""
+    paths = list(paths)
+    if not paths:
+        raise ValueError("Không có thống kê val để tính ngưỡng")
+    tau, pair, reenc = _light_thresholds([load_valstats(p, regions=False) for p in paths], cfg)
+    fails: dict = {thr: {} for thr in cfg.min_mask_frac_grid}
+    count: dict[str, int] = {}
+    for p in paths:
+        _fallback_accumulate(load_valstats(p)["regions"], tau, cfg, fails, count)
+    return _finish_thresholds(tau, pair, reenc, _fallback_finish(fails, count, cfg), len(paths), cfg)
+
+
+def _light_thresholds(stats: list, cfg: Config) -> tuple:
+    """tau (phân vị histogram nền), list median nền theo cặp, list median reenc."""
     hist = np.sum([np.asarray(s["bg_hist"], np.int64) for s in stats], axis=0)
     cum = np.cumsum(hist) / max(1, hist.sum())
     b = int(np.argmax(cum >= cfg.tau_percentile / 100.0 - 1e-12))
     tau = (b + 1) * HIST_W
     pair = [v for s in stats for v in s.get("pair_medians", {}).values()]
     reenc = [s.get("reenc_median", float("nan")) for s in stats]
-    rates = fallback_rates(stats, tau, cfg)
+    return tau, pair, reenc
+
+
+def _finish_thresholds(tau: float, pair: list, reenc: list, rates: dict, n: int, cfg: Config) -> dict:
     ok = [thr for thr in cfg.min_mask_frac_grid if all(r <= cfg.fallback_max for r in rates[thr].values())]
     mis, seam_bg = cfg.bg_factor * _median_finite(pair), cfg.bg_factor * _median_finite(reenc)
     bad = {k: v for k, v in (("tau", tau), ("misaligned_thr", mis), ("seam_bg_thr", seam_bg)) if not np.isfinite(v)}
@@ -965,7 +1000,7 @@ def thresholds(stats: list, cfg: Config) -> dict:
             "seam_bg_thr": float(seam_bg),
             "min_mask_frac": float(max(ok)) if ok else float(min(cfg.min_mask_frac_grid)),
             "min_mask_frac_rule_met": bool(ok),
-            "n_val_targets": len(stats),
+            "n_val_targets": n,
             "fallback": {str(thr): {m: float(r) for m, r in d.items()} for thr, d in rates.items()}}
 
 
@@ -1252,6 +1287,39 @@ def _celeb_files(cfg: Config, v: Video) -> dict:
             "done": d / f"{v.video_id}.done"}
 
 
+THRESH_KEYS = ("tau", "misaligned_thr", "seam_bg_thr", "min_mask_frac")
+
+
+def _sha_json(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def config_sha256(cfg: Config) -> str:
+    return _sha_json(config_json(cfg))
+
+
+def params_sha256(params: dict) -> str:
+    """SHA-256 của JSON chuẩn (sort_keys) chỉ gồm các khóa ngưỡng dùng cho aug."""
+    return _sha_json({k: params[k] for k in THRESH_KEYS})
+
+
+def _stamp(cfg: Config, params: dict | None = None) -> dict:
+    """Nội dung `.done` (R17): config_sha256; đơn vị train thêm params_sha256."""
+    d = {"config_sha256": config_sha256(cfg)}
+    if params is not None:
+        d["params_sha256"] = params_sha256(params)
+    return d
+
+
+def _is_done(done: Path, stamp: dict) -> bool:
+    """Đơn vị xong khi `.done` là JSON khớp mọi khóa của stamp hiện tại; thiếu/cũ/rỗng/lệch → chưa xong."""
+    try:
+        rec = json.loads(Path(done).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(rec, dict) and all(rec.get(k) == v for k, v in stamp.items())
+
+
 def _write_parquet(path: Path, rows, cols: list) -> None:
     """Ghi parquet nguyên tử (file tạm rồi os.replace). rows: list dict hoặc DataFrame."""
     path = Path(path)
@@ -1325,7 +1393,7 @@ def _ffpp_unit(t: Target, cfg: Config, params: dict | None, reencoder, det: Face
     if t.split == "train":
         _write_parquet(f["aug"], aug_rows, AUG_COLS)
     _write_parquet(f["drops"], drops, DROP_COLS)
-    f["done"].write_text("ok\n", encoding="utf-8")
+    _write_text(f["done"], json.dumps(_stamp(cfg, params if t.split == "train" else None)))
 
 
 def _celeb_unit(v: Video, cfg: Config, det: FaceDetector) -> None:
@@ -1333,7 +1401,7 @@ def _celeb_unit(v: Video, cfg: Config, det: FaceDetector) -> None:
     f = _celeb_files(cfg, v)
     _write_parquet(f["raw"], r.rows, CELEB_COLS)
     _write_parquet(f["drops"], r.drops, DROP_COLS)
-    f["done"].write_text("ok\n", encoding="utf-8")
+    _write_text(f["done"], json.dumps(_stamp(cfg)))
 
 
 def _clean_unit(kind: str, payload: tuple) -> None:
@@ -1397,13 +1465,14 @@ class _Unit(NamedTuple):
     done: Path
     err: Path
     need_parser: bool
+    stamp: dict  # nội dung `.done` mong đợi (R17)
 
 
 def _run_units(units: list, workers: int, models: _Models, cfg: Config, retry_failed: bool, label: str) -> list:
     """Chạy các đơn vị chưa `.done`. Trả list key bị lỗi (lỗi mới + lỗi cũ bị bỏ qua khi không --retry-failed)."""
     errored, todo = [], []
     for u in units:
-        if u.done.exists():
+        if _is_done(u.done, u.stamp):
             continue
         if u.err.exists() and not retry_failed:
             errored.append(u.key)
@@ -1429,15 +1498,28 @@ def _run_units(units: list, workers: int, models: _Models, cfg: Config, retry_fa
         init = (cfg.device, any(u.need_parser for u in todo))
         with ProcessPoolExecutor(workers, initializer=_worker_init, initargs=init) as ex:
             futs = {ex.submit(_worker_exec, u.kind, u.payload): u for u in todo}
-            for fut in as_completed(futs):
-                finish(futs[fut], fut.result())
+            try:
+                for fut in as_completed(futs):
+                    u = futs[fut]
+                    try:
+                        res = fut.result()
+                    except BrokenProcessPool as e:  # worker chết (OOM, lỗi CUDA...): ghi lỗi cho đơn vị này
+                        res = {"type": type(e).__name__, "message": str(e), "traceback": traceback.format_exc()}
+                        try:
+                            _clean_unit(u.kind, u.payload)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    finish(u, res)
+            except GateError:
+                ex.shutdown(wait=True, cancel_futures=True)
+                raise
     return errored
 
 
 def _target_units(cfg: Config, targets: list, params: dict | None, reencoder) -> list:
     errs = _ffpp_dir(cfg) / "_state" / "errors"
     return [_Unit(t.tid, "ffpp", (t, cfg, params, reencoder), _target_files(cfg, t)["done"],
-                  errs / f"{t.tid}.json", t.split != "test") for t in targets]
+                  errs / f"{t.tid}.json", t.split != "test", _stamp(cfg, params)) for t in targets]
 
 
 # ---- params.json ----
@@ -1478,11 +1560,10 @@ def _git_commit() -> str | None:
     return r.stdout.strip() or None if r.returncode == 0 else None
 
 
-def build_params(stats: list, cfg: Config) -> dict:
-    th = thresholds(stats, cfg)
-    conf = config_json(cfg)
-    return {**th, "config": conf,
-            "config_sha256": hashlib.sha256(json.dumps(conf, sort_keys=True).encode("utf-8")).hexdigest(),
+def build_params(valstat_paths: list, cfg: Config) -> dict:
+    """Ngưỡng (streaming qua các npz val) + config, hash, phiên bản, commit."""
+    th = thresholds_from_files(valstat_paths, cfg)
+    return {**th, "config": config_json(cfg), "config_sha256": config_sha256(cfg),
             "versions": _versions(), "git_commit": _git_commit()}
 
 
@@ -1564,6 +1645,8 @@ def final_checks(man_raw: pd.DataFrame, man_aug: pd.DataFrame, cfg: Config, vide
     extra = sorted(set(man_aug.tid) - train_tids) if len(man_aug) else []
     if extra:
         raise GateError(f"manifest_aug có tid không thuộc train: {extra[:10]}")
+    if len(man_raw) and not len(man_aug) and ((man_raw.split == "train") & (man_raw.label == 0)).any():
+        raise GateError("manifest_aug rỗng dù có target train giữ được frame real (nhánh aug không sinh ảnh nào)")
     if video_hashes:
         splits = load_splits(cfg.splits_dir)
         by: dict = {}
@@ -1649,8 +1732,9 @@ def summary_grid(ff: Path, man_aug: pd.DataFrame, out_path: Path, n: int = GRID_
 
 
 def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: list, errors: list,
-                       n_grid: int, cfg: Config) -> None:
-    L = ["# Tóm tắt preprocessing FF++", ""]
+                       n_grid: int, cfg: Config, gate_failed: str | None = None) -> None:
+    L = [f"GATE FAILED: {gate_failed}", ""] if gate_failed else []
+    L += ["# Tóm tắt preprocessing FF++", ""]
     L += ["## Frame giữ theo split × method", ""]
     if len(man_raw):
         g = man_raw.groupby(["split", "method"]).agg(videos=("video_id", "nunique"), frames=("path", "size"))
@@ -1701,20 +1785,12 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
 
     errors += _run_units(_target_units(cfg, targets["val"], None, reencoder), workers, models, cfg, retry_failed,
                          "ffpp val")
-    stats = [load_valstats(_valstats_path(cfg, t.tid)) for t in targets["val"]
-             if _target_files(cfg, t)["done"].exists() and _valstats_path(cfg, t.tid).exists()]
-    if not stats:
+    vs_paths = [_valstats_path(cfg, t.tid) for t in targets["val"]
+                if _is_done(_target_files(cfg, t)["done"], _stamp(cfg)) and _valstats_path(cfg, t.tid).exists()]
+    if not vs_paths:
         raise GateError("không có thống kê val nào (target val lỗi hoặc không giữ được frame) → không tính được params")
-    params = build_params(stats, cfg)
-    del stats
+    params = build_params(vs_paths, cfg)  # streaming, không nạp mọi regions vào RAM
     pp = ff / "params.json"
-    if pp.exists():
-        old = json.loads(pp.read_text(encoding="utf-8"))
-        keys = ("tau", "misaligned_thr", "seam_bg_thr", "min_mask_frac")
-        if any(old.get(k) != params[k] for k in keys) and any(
-                _target_files(cfg, t)["done"].exists() for t in targets["train"]):
-            print("[cảnh báo] ngưỡng khác lần chạy trước; target train đã .done vẫn dùng ngưỡng cũ "
-                  "(xóa ffpp/_state/train và ffpp/aug để chạy lại train)", file=sys.stderr)
     _write_text(pp, json.dumps(params, ensure_ascii=False, indent=2))
 
     errors += _run_units(_target_units(cfg, targets["test"], None, reencoder), workers, models, cfg, retry_failed,
@@ -1722,8 +1798,9 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
     errors += _run_units(_target_units(cfg, targets["train"], params, reencoder), workers, models, cfg,
                          retry_failed, "ffpp train")
 
-    # gộp _state → manifest (chỉ target đã .done)
-    done = [t for s in SPLITS for t in targets[s] if _target_files(cfg, t)["done"].exists()]
+    # gộp _state → manifest (chỉ target có .done khớp config/params hiện tại)
+    done = [t for s in SPLITS for t in targets[s]
+            if _is_done(_target_files(cfg, t)["done"], _stamp(cfg, params if s == "train" else None))]
     man_raw = _concat_parquets([_target_files(cfg, t)["raw"] for t in done], RAW_COLS)
     man_aug = _concat_parquets([_target_files(cfg, t)["aug"] for t in done if t.split == "train"], AUG_COLS)
     drops = _concat_parquets([_target_files(cfg, t)["drops"] for t in done], DROP_COLS)
@@ -1733,12 +1810,19 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
 
     srcs = [v.path for s in SPLITS for t in targets[s] for v in ([t.real] if t.real else []) + list(t.fakes.values())]
     hashes = video_sha256s(srcs, ff / "_state" / "sha256.json")
-    final_checks(man_raw, man_aug, cfg, hashes)
+    gate = None
+    try:
+        final_checks(man_raw, man_aug, cfg, hashes)
+    except GateError as e:
+        gate = e  # vẫn ghi summary (dòng đầu "GATE FAILED") rồi ném tiếp
 
     near = near_duplicates(_real_phashes(ff, man_raw, "train"), _real_phashes(ff, man_raw, "test"),
                            cfg.phash_max_hamming) if len(man_raw) else []
     n_grid = summary_grid(ff, man_aug, ff / "summary_grid.png")
-    write_ffpp_summary(ff, man_raw, man_aug, drops, params, near, errors, n_grid, cfg)
+    write_ffpp_summary(ff, man_raw, man_aug, drops, params, near, errors, n_grid, cfg,
+                       gate_failed=None if gate is None else str(gate))
+    if gate is not None:
+        raise gate
     return errors
 
 
@@ -1793,10 +1877,11 @@ def run_celebdf(cfg: Config, det=None, *, limit: int | None, workers: int, retry
     models = models or _Models(cfg, det, None)
     cd = _celeb_dir(cfg)
     errs = cd / "_state" / "errors"
-    units = [_Unit(v.video_id, "celebdf", (v, cfg), _celeb_files(cfg, v)["done"], errs / f"{v.video_id}.json", False)
-             for v in vids]
+    stamp = _stamp(cfg)
+    units = [_Unit(v.video_id, "celebdf", (v, cfg), _celeb_files(cfg, v)["done"], errs / f"{v.video_id}.json", False,
+                   stamp) for v in vids]
     errors = _run_units(units, workers, models, cfg, retry_failed, "celebdf")
-    done = [v for v in vids if _celeb_files(cfg, v)["done"].exists()]
+    done = [v for v in vids if _is_done(_celeb_files(cfg, v)["done"], stamp)]
     man = _concat_parquets([_celeb_files(cfg, v)["raw"] for v in done], CELEB_COLS)
     drops = _concat_parquets([_celeb_files(cfg, v)["drops"] for v in done], DROP_COLS)
     _write_parquet(cd / "manifest.parquet", man, CELEB_COLS)
