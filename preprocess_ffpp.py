@@ -3,16 +3,23 @@
 Trạng thái: chưa chạy thử trên FF++/GPU.
 
 Task 1: khung script, cấu hình (Config/load_config), split chính thức, item_seed.
-Nguồn tham khảo: compsynth_ff/config.py, pairs.py, composite.py (commit 7b8df72).
+Task 2: đọc video, chọn frame, crop SBI, save_224.
+Nguồn tham khảo: compsynth_ff/config.py, pairs.py, composite.py, video.py, align.py (commit 7b8df72).
 """
 from __future__ import annotations
 
 import dataclasses
 import hashlib
 import json
+import os
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple, Protocol, Sequence
 
+import cv2
+import numpy as np
 import yaml
 
 METHOD_DIRS = {"DF": "Deepfakes", "F2F": "Face2Face", "FS": "FaceSwap", "NT": "NeuralTextures", "FSh": "FaceShifter"}
@@ -156,3 +163,182 @@ def ffpp_videos(cfg: Config) -> list[Video]:
                 raise ValueError(f"Fake {p.stem}: {b} khác split với {a} ({splits[b]} != {splits[a]})")
             vids.append(Video(p.stem, a, splits[a], m, p))
     return vids
+
+
+# ---------------- Video IO ----------------
+# Nguồn: compsynth_ff/video.py (7b8df72). Đọc tuần tự, không seek: seek H.264 bằng OpenCV có thể trả sai frame
+# và CAP_PROP_FRAME_COUNT có thể lệch.
+
+
+def _open(path: Path) -> cv2.VideoCapture:
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        cap.release()
+        raise IOError(f"Không mở được video: {path}")
+    return cap
+
+
+def count_frames(path: Path) -> int:
+    """Đếm frame thật bằng grab() tuần tự. Video rỗng/hỏng -> IOError."""
+    cap = _open(path)
+    n = 0
+    try:
+        while cap.grab():
+            n += 1
+    finally:
+        cap.release()
+    if n == 0:
+        raise IOError(f"Video không có frame nào (hỏng?): {path}")
+    return n
+
+
+def read_frames(path: Path, indices: Sequence[int]) -> dict[int, np.ndarray]:
+    """Đọc các frame theo chỉ số, tuần tự (chỉ decode frame cần lấy). Chỉ số vượt độ dài -> IndexError."""
+    want = sorted(set(int(i) for i in indices))
+    out: dict[int, np.ndarray] = {}
+    if not want:
+        return out
+    cap = _open(path)
+    try:
+        i, k = 0, 0
+        while k < len(want):
+            if not cap.grab():
+                break
+            if i == want[k]:
+                ok, fr = cap.retrieve()
+                if not ok:
+                    raise IOError(f"Không giải mã được frame {i} của {path}")
+                out[i] = fr
+                k += 1
+            i += 1
+    finally:
+        cap.release()
+    missing = [j for j in want if j not in out]
+    if missing:
+        raise IndexError(f"Chỉ số frame vượt quá độ dài video {path}: {missing[:5]}")
+    return out
+
+
+def reencode_x264(src: Path, dst: Path, crf: int) -> None:
+    """Encode lại bằng ffmpeg libx264 (giữ nguyên số frame: -fps_mode passthrough, bỏ audio)."""
+    ff = shutil.which("ffmpeg")
+    if ff is None:
+        raise RuntimeError("Không tìm thấy ffmpeg trong PATH; cài ffmpeg có libx264 rồi chạy lại.")
+    Path(dst).parent.mkdir(parents=True, exist_ok=True)
+    cmd = [ff, "-y", "-loglevel", "error", "-i", str(src), "-fps_mode", "passthrough", "-c:v", "libx264",
+           "-crf", str(crf), "-pix_fmt", "yuv420p", "-an", str(dst)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg lỗi khi encode lại {src}: {r.stderr.strip()[:500]}")
+
+
+def select_candidates(n_usable: int, n: int) -> list[int]:
+    """n chỉ số cách đều trong [0, n_usable); nếu n_usable <= n thì lấy hết."""
+    if n_usable <= n:
+        return list(range(n_usable))
+    return [int(x) for x in np.unique(np.round(np.linspace(0, n_usable - 1, n)).astype(int))]
+
+
+def keep_evenly(passing: list, n_keep: int) -> list:
+    """Giữ tối đa n_keep phần tử cách đều (giữ thứ tự) từ danh sách đã qua kiểm tra."""
+    if len(passing) <= n_keep:
+        return list(passing)
+    idx = np.unique(np.round(np.linspace(0, len(passing) - 1, n_keep)).astype(int))
+    return [passing[i] for i in idx]
+
+
+# ---------------- Mặt: detect protocol, judge ----------------
+# Nguồn: compsynth_ff/align.py (choose_primary + estimate_yaw_deg gộp thành judge_face).
+
+
+class FaceDet(NamedTuple):
+    box: np.ndarray  # (4,) x1, y1, x2, y2
+    score: float
+    kps: np.ndarray  # (5,2): mắt trái, mắt phải, mũi, khóe miệng trái, khóe miệng phải
+
+
+class FaceDetector(Protocol):
+    def detect_batch(self, imgs_bgr: list) -> list[list[FaceDet]]: ...
+
+
+def _area(d: FaceDet) -> float:
+    x1, y1, x2, y2 = d.box
+    return max(0.0, x2 - x1) * max(0.0, y2 - y1)
+
+
+def _yaw_deg(kps: np.ndarray) -> float:
+    """Yaw xấp xỉ từ vị trí mũi so với trung điểm hai mắt (độ)."""
+    el, er, nose = kps[0], kps[1], kps[2]
+    half = abs(er[0] - el[0]) / 2.0
+    if half < 1e-6:
+        return 90.0
+    r = (nose[0] - (el[0] + er[0]) / 2.0) / half
+    return float(np.degrees(np.arcsin(np.clip(r, -1.0, 1.0))))
+
+
+def judge_face(dets: list[FaceDet], cfg: Config) -> tuple[FaceDet | None, str]:
+    """Chọn mặt chính và lý do: ok | no_face | second_face | small_face | yaw."""
+    if not dets:
+        return None, "no_face"
+    ds = sorted(dets, key=_area, reverse=True)
+    main = ds[0]
+    if len(ds) > 1 and _area(ds[1]) > cfg.second_face_ratio * _area(main):
+        return None, "second_face"
+    x1, y1, x2, y2 = main.box
+    if min(x2 - x1, y2 - y1) < cfg.min_face_px:
+        return None, "small_face"
+    if abs(_yaw_deg(main.kps)) > cfg.max_yaw_deg:
+        return None, "yaw"
+    return main, "ok"
+
+
+def select_frames(dets_by_idx: dict[int, list[FaceDet]], cfg: Config) -> tuple[list[int], dict[int, str]]:
+    """Từ detect của các frame ứng viên: trả (frame giữ, lý do mọi ứng viên).
+
+    Giữ <= n_keep frame `ok` cách đều; frame `ok` không được giữ có lý do `not_selected`.
+    Ít hơn min_keep frame `ok` -> keep = [] (lý do giữ nguyên, không có `not_selected`).
+    """
+    reasons = {i: judge_face(d, cfg)[1] for i, d in dets_by_idx.items()}
+    ok = sorted(i for i, r in reasons.items() if r == "ok")
+    if len(ok) < cfg.min_keep:
+        return [], reasons
+    keep = keep_evenly(ok, cfg.n_keep)
+    kept = set(keep)
+    for i in ok:
+        if i not in kept:
+            reasons[i] = "not_selected"
+    return keep, reasons
+
+
+# ---------------- Crop SBI, lưu ảnh ----------------
+
+
+def crop_box(box, W: int, H: int, cfg: Config | None = None) -> tuple[int, int, int, int]:
+    """Hộp crop đúng công thức SBI phase='test' (margin w/8, h/8; x1/y1 +1 vì slice nửa mở).
+
+    Nguồn: SelfBlendedImages retina crop; margin lấy từ cfg.crop_margin_w/h (mặc định 1/8).
+    """
+    mw = cfg.crop_margin_w if cfg else 1 / 8
+    mh = cfg.crop_margin_h if cfg else 1 / 8
+    x0, y0, x1, y1 = (float(v) for v in box[:4])
+    w, h = x1 - x0, y1 - y0
+    return (max(0, int(x0 - w * mw)), max(0, int(y0 - h * mh)),
+            min(W, int(x1 + w * mw) + 1), min(H, int(y1 + h * mh) + 1))
+
+
+def save_224(path: Path, img: np.ndarray, nearest: bool = False, size: int = 224) -> None:
+    """Resize về size x size rồi ghi PNG nguyên tử (file tạm cùng thư mục, rồi os.replace).
+
+    Mọi ảnh ra đĩa đi qua hàm này. Mask 1 kênh dùng nearest=True.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out = cv2.resize(img, (size, size), interpolation=cv2.INTER_NEAREST) if nearest else cv2.resize(img, (size, size))
+    tmp = path.with_name(path.stem + ".tmp.png")
+    try:
+        if not cv2.imwrite(str(tmp), out):
+            raise IOError(f"Không ghi được ảnh: {path}")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
