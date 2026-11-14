@@ -3,6 +3,7 @@ import dataclasses
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import preprocess_ffpp as ppf
@@ -376,8 +377,6 @@ def test_ctx_box_double_and_clamp():
 
 
 # ---------- Task 6: mask và ghép ----------
-import numpy as np
-
 
 def disk(h, w, center, radius):
     yy, xx = np.ogrid[:h, :w]
@@ -451,3 +450,34 @@ def test_erode_mask_thr_too_large_returns_m0(cfg):
     assert k == 0 and np.array_equal(out, m0)
     out, k = ppf.erode_mask(m0, np.random.default_rng(0), cfg2, 1.0)
     assert k >= 3 and out.sum() < m0.sum()
+
+
+def ellipse(h, w, center, axes):
+    """Elip đặc; axes = (nửa trục x, nửa trục y)."""
+    yy, xx = np.ogrid[:h, :w]
+    return ((xx - center[1]) / axes[0]) ** 2 + ((yy - center[0]) / axes[1]) ** 2 <= 1
+
+
+def test_soft_mask_thin_region(cfg):
+    region = ellipse(128, 128, (64, 64), (20, 6))  # kiểu miệng 40x12
+    m0 = region & (np.random.default_rng(0).random((128, 128)) < 0.4)
+    cov = []
+    for seed in range(50):
+        M, p = ppf.soft_mask(m0, region, np.random.default_rng(seed), cfg, s=1.0)
+        cov.append(((M > 0.5 * p["r"]) & region).sum() / region.sum())
+    print("thin", min(cov), np.median(cov))
+    assert min(cov) >= 0.3 and np.median(cov) >= 0.5
+
+
+def test_soft_mask_two_blobs_both_kept(cfg):
+    a = ellipse(128, 128, (64, 44), (7.5, 4))
+    b = ellipse(128, 128, (64, 84), (7.5, 4))
+    region = a | b
+    m0 = region & (np.random.default_rng(0).random((128, 128)) < 0.5)
+    ca, cb = [], []
+    for seed in range(50):
+        M, p = ppf.soft_mask(m0, region, np.random.default_rng(seed), cfg, s=1.0)
+        ca.append(((M > 0.5 * p["r"]) & a).sum() / a.sum())
+        cb.append(((M > 0.5 * p["r"]) & b).sum() / b.sum())
+    print("blobs", min(ca), min(cb))
+    assert min(ca) >= 0.3 and min(cb) >= 0.3

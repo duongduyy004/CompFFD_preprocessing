@@ -726,7 +726,12 @@ def soft_mask(m0: np.ndarray, region_union: np.ndarray, rng: np.random.Generator
               s: float) -> tuple[np.ndarray, dict]:
     """Mask mềm kiểu SBI, đã SỬA LỖI: M₀ lốm đốm mức pixel phải đặc TRƯỚC blur tầng 1.
     Bản cũ (aug_blend.soft_mask, 7b8df72) blur thẳng rồi `M[M<1]=0` nên không cửa sổ nào kín số 1
-    và M co về ~1 px. Thứ tự rng: k1, k2, σ, r. Trả (M float32 ∈ [0, r], params thực dùng)."""
+    và M co về ~1 px. Tầng 1 của SBI (blur rồi giữ pixel == max) thực chất là erode bằng kernel k1;
+    ở đây làm đúng bằng erode ellipse k1 áp dụng riêng từng thành phần liên thông (8-liên thông),
+    vì vùng mỏng (miệng 40x12, mắt 15x8) không chứa cửa sổ k1×k1 nào nên blur-ngưỡng-max chỉ còn
+    1 pixel hoặc mất một mắt. Thành phần mà erode rỗng thì giữ nguyên.
+    Blur tầng 2 và chuẩn hóa max cũng làm riêng từng thành phần rồi lấy max theo pixel: nếu chuẩn hóa
+    chung thì blob mạnh kéo blob yếu (vd một mắt) xuống dưới 0.5·r. Thứ tự rng: k1, k2, σ, r. Trả (M float32 ∈ [0, r], params thực dùng)."""
     k1_raw = _odd(rng, cfg.blur1_k)
     k2_raw = _odd(rng, cfg.blur2_k)
     sig_raw = float(rng.uniform(cfg.blur2_sigma[0], cfg.blur2_sigma[1]))
@@ -740,17 +745,19 @@ def soft_mask(m0: np.ndarray, region_union: np.ndarray, rng: np.random.Generator
     solid = _fill_holes(solid.astype(bool))
     # (2) không tràn ra ngoài vùng đã bốc (nới nhẹ)
     solid &= _dil(region_union, kc // 2)
-    # (3) blur tầng 1, giữ lõi. Dùng dung sai thay vì M == max vì float blur không đảm bảo bằng đúng.
-    M = cv2.GaussianBlur(solid.astype(np.float32), (k1, k1), 0)
-    mx = float(M.max())
-    if mx > 0:
-        M = M / mx
-    M[M < 1 - 1e-6] = 0
-    # (4) blur tầng 2
-    M = cv2.GaussianBlur(M, (k2, k2), sig)
-    # (5) chuẩn hóa max = 1 rồi nhân độ đậm r
-    mx = float(M.max())
-    M = (M / mx if mx > 0 else M) * r
+    # (3)-(5) theo từng thành phần 8-liên thông: lõi = erode(solid_c, k1); blur tầng 2; chuẩn hóa max = 1
+    ker1 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k1, k1))
+    n, cc = cv2.connectedComponents(solid.astype(np.uint8), connectivity=8)
+    M = np.zeros(solid.shape, np.float32)
+    for i in range(1, n):
+        sc = (cc == i).astype(np.uint8)
+        ec = cv2.erode(sc, ker1)
+        core_c = ec if ec.any() else sc
+        Mc = cv2.GaussianBlur(core_c.astype(np.float32), (k2, k2), sig)
+        mx = float(Mc.max())
+        if mx > 0:
+            M = np.maximum(M, Mc / mx)
+    M = M * r
     return M.astype(np.float32), {"r": r, "blur1_k": k1, "blur2_k": k2, "blur2_sigma": sig}
 
 
