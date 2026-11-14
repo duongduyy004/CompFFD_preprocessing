@@ -781,3 +781,155 @@ def paste(base: np.ndarray, src: np.ndarray, M: np.ndarray) -> np.ndarray:
 def mask_frac_final(M: np.ndarray, r: float) -> float:
     """Tỉ lệ pixel có M > 0.5·r (r > 0)."""
     return float(np.mean(M > 0.5 * r))
+
+
+# ---------- Task 7: thống kê val và ngưỡng ----------
+# Ngưỡng chỉ tính trên FF++ val (không dùng test). ΔE lưu uint8 = ΔE × 4, giải mã /4 trước dm_mask (Ruling R1).
+HIST_BINS = 256
+HIST_W = 0.25  # 256 bin rộng 0.25 trên [0, 64)
+
+
+def _valstats_path(cfg: Config, tid: str) -> Path:
+    return Path(cfg.out_root) / "ffpp" / "_state" / "valstats" / f"{tid}.npz"
+
+
+def save_valstats(path: Path, stats: dict) -> None:
+    """Lưu nén một dict thống kê val; `load_valstats` đọc lại đúng từng phần tử."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    regs = stats["regions"]
+    pm = stats["pair_medians"]
+    arrs = {
+        "tid": np.array(str(stats["tid"])),
+        "bg_hist": np.asarray(stats["bg_hist"], np.int64),
+        "pm_keys": np.array(list(pm.keys()), dtype=str),
+        "pm_vals": np.array(list(pm.values()), np.float64),
+        "reenc_median": np.array(float(stats["reenc_median"]), np.float64),
+        "reg_method": np.array([r[0] for r in regs], dtype=str),
+        "reg_eye": np.array([float(r[3]) for r in regs], np.float64),
+    }
+    for i, (_, de, lab, _) in enumerate(regs):
+        arrs[f"de_{i}"] = np.asarray(de, np.uint8)
+        arrs[f"lab_{i}"] = np.asarray(lab, np.uint8)
+    np.savez_compressed(path, **arrs)
+
+
+def load_valstats(path: Path) -> dict:
+    with np.load(Path(path), allow_pickle=False) as z:
+        methods, eyes = z["reg_method"], z["reg_eye"]
+        regions = [(str(methods[i]), z[f"de_{i}"], z[f"lab_{i}"], float(eyes[i])) for i in range(len(methods))]
+        return {"tid": str(z["tid"]), "bg_hist": z["bg_hist"].astype(np.int64),
+                "pair_medians": {str(k): float(v) for k, v in zip(z["pm_keys"], z["pm_vals"])},
+                "reenc_median": float(z["reenc_median"]), "regions": regions}
+
+
+def _crop(img: np.ndarray, box) -> np.ndarray:
+    x0, y0, x1, y1 = box
+    return img[y0:y1, x0:x1]
+
+
+def _hist_add(hist: np.ndarray, de_vals: np.ndarray) -> None:
+    b = np.minimum((de_vals / HIST_W).astype(np.int64), HIST_BINS - 1)
+    hist += np.bincount(b, minlength=HIST_BINS).astype(np.int64)
+
+
+def val_target_stats(tid: str, real: Video, fakes: dict, keep: list, dets: dict, cfg: Config,
+                     parser: FaceParser, reenc_path: Path) -> dict:
+    """Thống kê val cho một target. `keep`/`dets` lấy từ process_raw_video của video real.
+
+    Nền: trên crop ngữ cảnh (ΔE real↔fake, real↔reenc, chỉ pixel nền). Mask: trên crop thường
+    (ΔE uint8 và labels vùng đủ điều kiện). Mỗi video đọc tuần tự một lần. Lưu `_state/valstats/{tid}.npz`.
+    """
+    keep = [int(f) for f in keep]
+    real_fr = read_frames(real.path, keep)
+    reenc_fr = read_frames(Path(reenc_path), keep)
+    fake_fr = {}
+    for m, v in fakes.items():
+        try:
+            fake_fr[m] = read_frames(v.path, keep)
+        except IndexError:  # fake thiếu frame: đọc phần có được, bỏ các (frame, method) thiếu
+            n = count_frames(v.path)
+            fake_fr[m] = read_frames(v.path, [f for f in keep if f < n])
+    bg_hist = np.zeros(HIST_BINS, np.int64)
+    pair_vals: dict[str, list] = {m: [] for m in fakes}
+    reenc_vals: list = []
+    regions: list = []
+    for f in keep:
+        img = real_fr[f]
+        H, W = img.shape[:2]
+        det = dets[f]
+        box = crop_box(det.box, W, H, cfg)
+        cbox = ctx_box(box, W, H, cfg.ctx_scale)
+        eye_dist = float(np.linalg.norm(np.asarray(det.kps[1], float) - np.asarray(det.kps[0], float)))
+        real_ctx, real_crop = _crop(img, cbox), _crop(img, box)
+        avail = [m for m in fakes if f in fake_fr[m]]
+        # nền trên crop ngữ cảnh
+        parse_ctx = parser.parse([real_ctx])[0]
+        bg = background_mask(face_hull(parse_ctx), cfg)
+        if bg.any():
+            de_r = delta_e(real_ctx, _crop(reenc_fr[f], cbox), cfg.de_blur_sigma)
+            reenc_vals.append(float(np.median(de_r[bg])))
+            for m in avail:
+                de = delta_e(real_ctx, _crop(fake_fr[m][f], cbox), cfg.de_blur_sigma)
+                _hist_add(bg_hist, de[bg])
+                pair_vals[m].append(float(np.median(de[bg])))
+        # vùng trên crop thường: một lần parse cho real và mọi fake của frame
+        if not avail:
+            continue
+        crops = [_crop(fake_fr[m][f], box) for m in avail]
+        parsed = parser.parse([real_crop] + crops)
+        parse_real = parsed[0]
+        for m, crop, parse_fake in zip(avail, crops, parsed[1:]):
+            labels = build_regions(parse_real, parse_fake, eye_dist, cfg).labels.copy()
+            for r in SAMPLE_REGIONS:
+                if geo_iou(parse_real, parse_fake, r, eye_dist) < cfg.geo_iou_min:
+                    labels[labels == REGION_ID[r]] = IGNORE
+            de = delta_e(real_crop, crop, cfg.de_blur_sigma)
+            de_u8 = np.clip(np.round(de * 4), 0, 255).astype(np.uint8)
+            regions.append((m, de_u8, labels, eye_dist))
+    stats = {"tid": tid, "bg_hist": bg_hist,
+             "pair_medians": {m: float(np.median(v)) for m, v in pair_vals.items() if v},
+             "reenc_median": float(np.median(reenc_vals)) if reenc_vals else float("nan"),
+             "regions": regions}
+    save_valstats(_valstats_path(cfg, tid), stats)
+    return stats
+
+
+def fallback_rates(valstats: list, tau: float, cfg: Config) -> dict:
+    """Với mỗi ngưỡng trong lưới: tỉ lệ (frame, method) mà tổng diện tích vùng ∩ D_m < ngưỡng × diện tích crop."""
+    fails = {thr: {} for thr in cfg.min_mask_frac_grid}
+    count: dict[str, int] = {}
+    for st in valstats:
+        for m, de_u8, labels, eye_dist in st["regions"]:
+            dm = dm_mask(de_u8.astype(np.float32) / 4.0, tau, scale_px(eye_dist, cfg))  # giải mã uint8/4 (R1)
+            tot = sum(region_areas(labels, dm).values())
+            count[m] = count.get(m, 0) + 1
+            for thr in cfg.min_mask_frac_grid:
+                fails[thr][m] = fails[thr].get(m, 0) + int(tot < thr * labels.size)
+    return {thr: {m: fails[thr][m] / count[m] for m in count} for thr in cfg.min_mask_frac_grid}
+
+
+def _median_finite(vals: list) -> float:
+    v = [x for x in vals if np.isfinite(x)]
+    return float(np.median(v)) if v else float("nan")
+
+
+def thresholds(stats: list, cfg: Config) -> dict:
+    """Ngưỡng từ thống kê val: tau, misaligned_thr, seam_bg_thr, min_mask_frac (+ bảng fallback)."""
+    if not stats:
+        raise ValueError("Không có thống kê val để tính ngưỡng")
+    hist = np.sum([np.asarray(s["bg_hist"], np.int64) for s in stats], axis=0)
+    cum = np.cumsum(hist) / max(1, hist.sum())
+    b = int(np.argmax(cum >= cfg.tau_percentile / 100.0 - 1e-12))
+    tau = (b + 1) * HIST_W
+    pair = [v for s in stats for v in s.get("pair_medians", {}).values()]
+    reenc = [s.get("reenc_median", float("nan")) for s in stats]
+    rates = fallback_rates(stats, tau, cfg)
+    ok = [thr for thr in cfg.min_mask_frac_grid if all(r <= cfg.fallback_max for r in rates[thr].values())]
+    return {"tau": float(tau),
+            "misaligned_thr": cfg.bg_factor * _median_finite(pair),
+            "seam_bg_thr": cfg.bg_factor * _median_finite(reenc),
+            "min_mask_frac": float(max(ok)) if ok else float(min(cfg.min_mask_frac_grid)),
+            "min_mask_frac_rule_met": bool(ok),
+            "n_val_targets": len(stats),
+            "fallback": {str(thr): {m: float(r) for m, r in d.items()} for thr, d in rates.items()}}

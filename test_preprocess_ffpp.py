@@ -495,3 +495,111 @@ def test_soft_mask_drops_stray_pixels(cfg):
         M, p = ppf.soft_mask(m0, region, np.random.default_rng(seed), cfg, s=1.0)
         for (y, x) in strays:
             assert M[y - 7:y + 8, x - 7:x + 8].max() < 0.5 * p["r"]
+
+
+# ---------------- Task 7: thống kê val và ngưỡng ----------------
+def _entry(m, area, eye=66.07, size=100):
+    """Entry regions tổng hợp: ΔE = 10 (uint8 40) trong khối area px, toàn ảnh nhãn skin."""
+    de = np.zeros((size, size), np.uint8)
+    de[:area // 10, :10] = 40
+    lab = np.full((size, size), ppf.REGION_ID["skin"], np.uint8)
+    return (m, de, lab, eye)
+
+
+@pytest.fixture
+def stats_synth():
+    h = np.zeros(256, np.int64)
+    h[20] = 100  # tau = 5.25 < 10
+    # DF: 10 ca diện tích 40, 5 ca 60, 15 ca 90, 70 ca 200 -> fail 10/15/30% ở 0.5/0.75/1%
+    areas = [40] * 10 + [60] * 5 + [90] * 15 + [200] * 70
+    regs = [_entry("DF", a) for a in areas] + [_entry("FSh", 200) for _ in range(100)]
+    return [{"tid": "001", "bg_hist": h, "pair_medians": {"DF": 1.0}, "reenc_median": 0.5, "regions": regs}]
+
+
+def test_thresholds_rule(cfg, stats_synth):
+    rates = ppf.fallback_rates(stats_synth, 5.0, cfg)
+    assert rates[0.005]["DF"] == pytest.approx(0.10) and rates[0.0075]["DF"] == pytest.approx(0.15)
+    assert rates[0.01]["DF"] == pytest.approx(0.30) and rates[0.01]["FSh"] == 0
+    t = ppf.thresholds(stats_synth, cfg)
+    assert t["min_mask_frac"] == 0.0075 and t["min_mask_frac_rule_met"]
+    assert t["misaligned_thr"] == pytest.approx(3.0) and t["seam_bg_thr"] == pytest.approx(1.5)
+    json.dumps(t)
+
+
+def test_thresholds_rule_not_met(cfg):
+    regs = [_entry("DF", 40) for _ in range(10)]
+    t = ppf.thresholds([{"tid": "x", "bg_hist": np.eye(256, dtype=np.int64)[20] * 5, "pair_medians": {},
+                         "reenc_median": 0.0, "regions": regs}], cfg)
+    assert t["min_mask_frac"] == 0.005 and not t["min_mask_frac_rule_met"]
+
+
+def test_tau_percentile(cfg):
+    h = np.zeros(256)
+    h[4] = 99
+    h[40] = 1  # 99% ở bin 1.0–1.25
+    t = ppf.thresholds([{"tid": "a", "bg_hist": h, "pair_medians": {"DF": 0.2}, "reenc_median": 0.1,
+                         "regions": []}], cfg)
+    assert t["tau"] == pytest.approx(1.25) and t["n_val_targets"] == 1
+
+
+def test_thresholds_empty(cfg):
+    with pytest.raises(ValueError):
+        ppf.thresholds([], cfg)
+
+
+def test_valstats_roundtrip(tmp_path, stats_synth):
+    st = dict(stats_synth[0])
+    st["regions"] = st["regions"][:3]
+    ppf.save_valstats(tmp_path / "s" / "001.npz", st)
+    got = ppf.load_valstats(tmp_path / "s" / "001.npz")
+    assert got["tid"] == "001" and got["pair_medians"] == st["pair_medians"] and got["reenc_median"] == 0.5
+    assert np.array_equal(got["bg_hist"], st["bg_hist"])
+    for a, b in zip(got["regions"], st["regions"]):
+        assert a[0] == b[0] and a[3] == b[3] and np.array_equal(a[1], b[1]) and np.array_equal(a[2], b[2])
+        assert a[1].dtype == np.uint8
+
+
+class FakeParser:
+    """Parser giả: nhãn cố định (mặt elip, mắt, mũi, miệng) resize nearest về cỡ từng ảnh vào."""
+
+    def __init__(self):
+        p = np.zeros((128, 128), np.uint8)
+        cv2.ellipse(p, (64, 64), (40, 50), 0, 0, 360, 1, -1)
+        cv2.circle(p, (48, 50), 5, 4, -1)
+        cv2.circle(p, (80, 50), 5, 5, -1)
+        p[60:76, 57:71] = 10
+        p[84:92, 52:76] = 12
+        self.p = p
+
+    def parse(self, imgs_bgr):
+        return [cv2.resize(self.p, (im.shape[1], im.shape[0]), interpolation=cv2.INTER_NEAREST)
+                for im in imgs_bgr]
+
+
+def _write_rect(path: Path, n: int, rect: bool, size: int = 128):
+    w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (size, size))
+    for i in range(n):
+        fr = np.full((size, size, 3), 100, np.uint8)
+        if rect:
+            fr[80:96, 48:80] = 255  # vùng miệng
+        w.write(fr)
+    w.release()
+    return path
+
+
+def test_val_target_stats_integration(tmp_path, cfg):
+    rp = _write_rect(tmp_path / "real.avi", 60, False)
+    fp = _write_rect(tmp_path / "fake.avi", 60, True)
+    real = ppf.Video("071", "071", "val", "real", rp)
+    fake = ppf.Video("071_002", "071", "val", "DF", fp)
+    raw = ppf.process_raw_video(real, cfg, FakeDet(), tmp_path / "raw_out")
+    st = ppf.val_target_stats("071", real, {"DF": fake}, raw.keep, raw.dets, cfg, FakeParser(), rp)
+    assert set(st) == {"tid", "bg_hist", "pair_medians", "reenc_median", "regions"}
+    assert st["bg_hist"].sum() > 0 and st["bg_hist"].dtype == np.int64
+    assert st["pair_medians"]["DF"] == pytest.approx(0.0, abs=0.5) and st["reenc_median"] == pytest.approx(0.0)
+    assert len(st["regions"]) == len(raw.keep)
+    m, de, lab, eye = st["regions"][0]
+    assert m == "DF" and de.dtype == np.uint8 and de.shape == lab.shape and eye == pytest.approx(40.0)
+    assert de.max() > 0  # hình chữ nhật miệng tạo ΔE lớn
+    p = cfg.out_root / "ffpp" / "_state" / "valstats" / "071.npz"
+    assert p.exists() and len(ppf.load_valstats(p)["regions"]) == len(st["regions"])
