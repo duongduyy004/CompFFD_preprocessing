@@ -43,7 +43,8 @@ def test_load_splits_duplicate_id(tmp_path):
 
 def test_split_fake_b_other_split(tmp_path):
     write_splits(tmp_path / "splits", train=[("01", "02")], val=[("03", "04")])
-    cfg = make_cfg(tmp_path)
+    cfg = make_cfg(tmp_path, methods=("DF",))
+    touch(cfg.data_root / "original" / "01.mp4")
     touch(cfg.data_root / "Deepfakes" / "01_03.mp4")
     with pytest.raises(ValueError, match="khác split"):
         ppf.ffpp_videos(cfg)
@@ -55,10 +56,13 @@ def test_ffpp_videos_ok(tmp_path):
     touch(cfg.data_root / "original" / "01.mp4")
     touch(cfg.data_root / "Deepfakes" / "01_02.mp4")
     touch(cfg.data_root / "FaceShifter" / "03_04.mp4")
-    got = {v.video_id: v for v in ppf.ffpp_videos(cfg)}
-    assert got["01"].method == "real" and got["01"].split == "train"
-    assert got["01_02"].method == "DF" and got["01_02"].tid == "01" and got["01_02"].split == "train"
-    assert got["03_04"].method == "FSh" and got["03_04"].split == "val"
+    for m, d in ppf.METHOD_DIRS.items():  # mọi method đều phải có video (thiếu → GateError)
+        if m not in ("DF", "FSh"):
+            touch(cfg.data_root / d / "01_02.mp4")
+    got = {(v.video_id, v.method): v for v in ppf.ffpp_videos(cfg)}
+    assert got["01", "real"].split == "train"
+    assert got["01_02", "DF"].tid == "01" and got["01_02", "DF"].split == "train"
+    assert got["03_04", "FSh"].split == "val"
 
 
 def test_ffpp_videos_unknown_id(tmp_path):
@@ -1062,3 +1066,98 @@ def test_excluded_config_change_keeps_units(tmp_path, synth_ffpp):
     assert after == before  # .done giữ nguyên (không chạy lại)
     assert (tmp_path / "celebdf/manifest.parquet").exists()
     assert ppf.STAMP_EXCLUDE <= {f.name for f in dataclasses.fields(ppf.Config)}
+
+
+# ---------- Sửa theo review cuối ----------
+def _tree_all_methods(tmp_path):
+    write_splits(tmp_path / "splits", train=[("01", "02")])
+    cfg = make_cfg(tmp_path)
+    touch(cfg.data_root / "original" / "01.mp4")
+    for d in ppf.METHOD_DIRS.values():
+        touch(cfg.data_root / d / "01_02.mp4")
+    return cfg
+
+
+def test_ffpp_videos_missing_method_dir(tmp_path):
+    cfg = _tree_all_methods(tmp_path)
+    assert ppf.video_counts(ppf.ffpp_videos(cfg)) == {"real": 1, **{m: 1 for m in ppf.METHOD_DIRS}}
+    shutil.rmtree(cfg.data_root / "FaceShifter")
+    with pytest.raises(ppf.GateError, match="FaceShifter"):
+        ppf.ffpp_videos(cfg)
+
+
+def test_ffpp_videos_empty_method_dir(tmp_path):
+    cfg = _tree_all_methods(tmp_path)
+    (cfg.data_root / "NeuralTextures" / "01_02.mp4").unlink()
+    with pytest.raises(ppf.GateError, match="NeuralTextures"):
+        ppf.ffpp_videos(cfg)
+
+
+def test_ffpp_videos_missing_real_dir(tmp_path):
+    cfg = _tree_all_methods(tmp_path)
+    shutil.rmtree(cfg.data_root / "original")
+    with pytest.raises(ppf.GateError, match="original"):
+        ppf.ffpp_videos(cfg)
+
+
+def test_reenc_frame_mismatch_isolated_error(tmp_path, synth_ffpp):
+    def short_reenc(src, dst, crf):
+        if Path(src).stem == "100":
+            _write_flat_mp4(Path(dst), 20, 40, False)  # ngắn hơn real (40 frame)
+        else:
+            copy_reenc(src, dst, crf)
+    rc = ppf.main(["--config", str(synth_ffpp.cfg)], det=FakeDet(), parser=FakeParser(), reencoder=short_reenc)
+    assert rc == 1
+    err = json.loads((tmp_path / "ffpp/_state/errors/100.json").read_text(encoding="utf-8"))
+    assert err["type"] == "OSError" and "reenc" in err["message"]
+    assert not (tmp_path / "ffpp/_state/errors/101.json").exists()
+    params = json.loads((tmp_path / "ffpp/params.json").read_text())
+    assert params["n_val_targets"] == 3  # target val khác vẫn chạy
+    summ = (tmp_path / "ffpp/summary.md").read_text(encoding="utf-8")
+    assert "reenc" in summ and "pair_all" in summ and "real=" not in summ and "| real |" in summ
+
+
+def test_collect_broken_pool_no_error_files():
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+    broken, pending = Future(), Future()
+    broken.set_exception(BrokenProcessPool("chết"))
+    finished = []
+    with pytest.raises(ppf.WorkerCrash, match="BrokenProcessPool"):
+        ppf._collect({broken: "u1", pending: "u2"}, lambda u, res: finished.append(u))
+    assert finished == [] and pending.cancelled()  # không ghi lỗi cho đơn vị nào, future chờ bị hủy
+
+
+def test_collect_normal_error_recorded():
+    from concurrent.futures import Future
+    f1, f2 = Future(), Future()
+    f1.set_result({"type": "X", "message": "m", "traceback": ""})
+    f2.set_result(None)
+    got = []
+    ppf._collect({f1: "a", f2: "b"}, lambda u, res: got.append((u, res is None)))
+    assert sorted(got) == [("a", False), ("b", True)]
+
+
+def test_main_worker_crash_exit_code_1(synth_ffpp, monkeypatch):
+    def boom(*a, **k):
+        raise ppf.WorkerCrash("worker crash (BrokenProcessPool) — rerun; consider --workers 1")
+    monkeypatch.setattr(ppf, "run_ffpp", boom)
+    assert _run(synth_ffpp) == 1
+
+
+def test_aug_fake_size_mismatch_dropped(tmp_path, synth_target, cfg):
+    tid, real, fakes, keep, dets = synth_target
+    fakes = dict(fakes)
+    fakes["NT"] = ppf.Video("071_NT", "071", "train", "NT",
+                            _write_mouth_video(tmp_path / "NT_small.avi", 60, size=96))
+    rows, drops = ppf.build_aug_target(tid, real, fakes, keep, dets, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    vd = [d for d in drops if d["level"] == "video"]
+    assert [(d["method"], d["reason"], d["frame_idx"], d["kind"]) for d in vd] == [("NT", "misaligned", -1, "rep")]
+    reps = {r["method"] for r in rows if r["kind"] == "rep"}
+    assert "NT" not in reps and reps
+
+
+def test_params_has_git_dirty(tmp_path, synth_ffpp):
+    assert _run(synth_ffpp) == 0
+    params = json.loads((tmp_path / "ffpp/params.json").read_text())
+    assert "git_dirty" in params and params["git_dirty"] in (True, False, None)

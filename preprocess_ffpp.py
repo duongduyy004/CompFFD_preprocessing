@@ -152,17 +152,21 @@ def ffpp_videos(cfg: Config) -> list[Video]:
     splits = load_splits(cfg.splits_dir)
     root = Path(cfg.data_root)
     vids: list[Video] = []
+    # thư mục real hoặc BẤT KỲ method nào trong cfg.methods thiếu/rỗng → GateError (không bỏ qua âm thầm)
     d = root / REAL_DIR
-    if d.is_dir():
-        for p in sorted(d.glob("*.mp4")):
-            if p.stem not in splits:
-                raise ValueError(f"video_id {p.stem} không có trong split ({p})")
-            vids.append(Video(p.stem, p.stem, splits[p.stem], "real", p))
+    files = sorted(d.glob("*.mp4")) if d.is_dir() else []
+    if not files:
+        raise GateError(f"không tìm thấy video FF++ trong thư mục real {d} (thiếu hoặc không có .mp4)")
+    for p in files:
+        if p.stem not in splits:
+            raise ValueError(f"video_id {p.stem} không có trong split ({p})")
+        vids.append(Video(p.stem, p.stem, splits[p.stem], "real", p))
     for m in cfg.methods:
         d = root / METHOD_DIRS[m]
-        if not d.is_dir():
-            continue
-        for p in sorted(d.glob("*.mp4")):
+        files = sorted(d.glob("*.mp4")) if d.is_dir() else []
+        if not files:
+            raise GateError(f"không tìm thấy video FF++ trong thư mục method {m} {d} (thiếu hoặc không có .mp4)")
+        for p in files:
             a, _, b = p.stem.partition("_")
             if not b:
                 raise ValueError(f"Tên fake không có dạng a_b: {p}")
@@ -172,9 +176,15 @@ def ffpp_videos(cfg: Config) -> list[Video]:
             if splits[a] != splits[b]:
                 raise ValueError(f"Fake {p.stem}: {b} khác split với {a} ({splits[b]} != {splits[a]})")
             vids.append(Video(p.stem, a, splits[a], m, p))
-    if not vids:
-        raise GateError(f"không tìm thấy video FF++ nào trong {root} (cần {REAL_DIR}/*.mp4 và thư mục method)")
     return vids
+
+
+def video_counts(vids: list) -> dict:
+    """Số video theo method ("real" + từng method), theo thứ tự xuất hiện."""
+    out: dict = {}
+    for v in vids:
+        out[v.method] = out.get(v.method, 0) + 1
+    return out
 
 
 # ---------------- Video IO ----------------
@@ -1087,6 +1097,13 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     rows: list = []
     n_real = count_frames(real.path)
     L = cfg.lag_shifts
+    # fake khác kích thước frame với real → không căn được: bỏ method (video-level), không làm hỏng cả target
+    sz_real = frame_size(real.path)
+    for m in list(methods):
+        if frame_size(fakes[m].path) != sz_real:
+            methods.remove(m)
+            drops.append(_adrop(real, -1, "video", "rep", "misaligned", m))
+    fakes = {m: fakes[m] for m in methods}
 
     # δ ứng viên và rng_s từng frame (thứ tự rút: ứng viên, rồi m', vùng, erode, soft_mask)
     rng_s, cands = {}, {}
@@ -1401,6 +1418,9 @@ def _ffpp_unit(t: Target, cfg: Config, params: dict | None, reencoder, det: Face
         tmp.parent.mkdir(parents=True, exist_ok=True)
         try:
             reencoder(t.real.path, tmp, cfg.crf)
+            n_re, n_real = count_frames(tmp), count_frames(t.real.path)
+            if n_re != n_real:  # reenc lệch số frame → median reenc sai; target này thành lỗi cô lập
+                raise IOError(f"reenc lệch số frame: {n_re} != {n_real} (tid={t.tid})")
             val_target_stats(t.tid, t.real, t.fakes, rr.keep, rr.dets, cfg, parser, tmp)
         finally:
             tmp.unlink(missing_ok=True)
@@ -1487,6 +1507,30 @@ class _Unit(NamedTuple):
     stamp: dict  # nội dung `.done` mong đợi (R17)
 
 
+class WorkerCrash(RuntimeError):
+    """Worker chết (BrokenProcessPool): các đơn vị chưa xong KHÔNG bị ghi lỗi, để chạy lại ở lần sau."""
+
+
+def _collect(futs: dict, finish) -> None:
+    """Thu kết quả các future. Lỗi riêng của một đơn vị (đã trả dict) → finish. BrokenProcessPool → hủy các
+    future còn lại, không ghi lỗi cho đơn vị đang chờ (không biết đơn vị nào gây chết) rồi ném WorkerCrash."""
+    for fut in as_completed(futs):
+        try:
+            res = fut.result()
+        except BrokenProcessPool as e:
+            for f in futs:
+                f.cancel()
+            raise WorkerCrash("worker crash (BrokenProcessPool) — rerun; consider --workers 1") from e
+        finish(futs[fut], res)
+
+
+def _prefetch_weights(need_parser: bool) -> None:
+    """Dựng detector/parser trên CPU một lần ở process cha để kích hoạt tải trọng số vào cache."""
+    det = RetinaFaceSBI(device="cpu")
+    parser = BiSeNetParser(device="cpu") if need_parser else None
+    del det, parser
+
+
 def _run_units(units: list, workers: int, models: _Models, cfg: Config, retry_failed: bool, label: str) -> list:
     """Chạy các đơn vị chưa `.done`. Trả list key bị lỗi (lỗi mới + lỗi cũ bị bỏ qua khi không --retry-failed)."""
     errored, todo = [], []
@@ -1514,22 +1558,15 @@ def _run_units(units: list, workers: int, models: _Models, cfg: Config, retry_fa
     elif todo:
         if models.injected:
             raise ValueError("--workers > 1 chỉ dùng với detector/parser mặc định (mỗi worker tự nạp model)")
+        # Tải trọng số một lần ở process cha (CPU) để các worker không tải đồng thời, ghi đè lên cùng file cache.
+        # Process cha không bao giờ chạm CUDA; model dựng xong bị xóa ngay.
+        _prefetch_weights(any(u.need_parser for u in todo))
         init = (cfg.device, any(u.need_parser for u in todo))
         with ProcessPoolExecutor(workers, initializer=_worker_init, initargs=init) as ex:
             futs = {ex.submit(_worker_exec, u.kind, u.payload): u for u in todo}
             try:
-                for fut in as_completed(futs):
-                    u = futs[fut]
-                    try:
-                        res = fut.result()
-                    except BrokenProcessPool as e:  # worker chết (OOM, lỗi CUDA...): ghi lỗi cho đơn vị này
-                        res = {"type": type(e).__name__, "message": str(e), "traceback": traceback.format_exc()}
-                        try:
-                            _clean_unit(u.kind, u.payload)
-                        except Exception:  # noqa: BLE001
-                            pass
-                    finish(u, res)
-            except GateError:
+                _collect(futs, finish)
+            except (GateError, WorkerCrash):
                 ex.shutdown(wait=True, cancel_futures=True)
                 raise
     return errored
@@ -1579,12 +1616,22 @@ def _git_commit() -> str | None:
     return r.stdout.strip() or None if r.returncode == 0 else None
 
 
+def _git_dirty() -> bool | None:
+    """True nếu thư mục script có thay đổi chưa commit; None nếu không có git."""
+    try:
+        r = subprocess.run(["git", "status", "--porcelain"], cwd=Path(__file__).resolve().parent,
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return bool(r.stdout.strip()) if r.returncode == 0 else None
+
+
 def build_params(valstat_paths: list, cfg: Config) -> dict:
     """Ngưỡng (streaming qua các npz val) + config, hash, phiên bản, commit."""
     th = thresholds_from_files(valstat_paths, cfg)
     return {**th, "config": config_json(cfg), "config_sha256": config_sha256(cfg),
             "stamp_sha256": stamp_sha256(cfg),
-            "versions": _versions(), "git_commit": _git_commit()}
+            "versions": _versions(), "git_commit": _git_commit(), "git_dirty": _git_dirty()}
 
 
 # ---- SHA-256 video, pHash ----
@@ -1752,9 +1799,13 @@ def summary_grid(ff: Path, man_aug: pd.DataFrame, out_path: Path, n: int = GRID_
 
 
 def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: list, errors: list,
-                       n_grid: int, cfg: Config, gate_failed: str | None = None) -> None:
+                       n_grid: int, cfg: Config, gate_failed: str | None = None, counts: dict | None = None,
+                       val_med: dict | None = None) -> None:
     L = [f"GATE FAILED: {gate_failed}", ""] if gate_failed else []
     L += ["# Tóm tắt preprocessing FF++", ""]
+    if counts:
+        L += ["## Số video nguồn theo method (real + fake)", "",
+              _md_table(pd.DataFrame([counts]))]
     L += ["## Frame giữ theo split × method", ""]
     if len(man_raw):
         g = man_raw.groupby(["split", "method"]).agg(videos=("video_id", "nunique"), frames=("path", "size"))
@@ -1770,6 +1821,11 @@ def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: li
     L += ["## Ngưỡng (ffpp/params.json, chỉ từ val)", ""]
     L.append(_md_table(pd.DataFrame([{k: params[k] for k in ("tau", "misaligned_thr", "seam_bg_thr", "min_mask_frac",
                                                                "min_mask_frac_rule_met", "n_val_targets")}])))
+    if val_med:
+        L += ["Median ΔE nền trên val (median qua các target val): cặp real↔fake theo method và real↔reenc "
+              "(reenc là mốc nhiễu nén của seam):", "",
+              _md_table(pd.DataFrame([{**{f"pair_{m}": v for m, v in val_med["pair"].items()},
+                                       "pair_all": val_med["pair_all"], "reenc": val_med["reenc"]}]))]
     fb = pd.DataFrame(params.get("fallback", {})).T
     fb.index.name = "min_mask_frac"
     L += ["Tỉ lệ fallback (frame không bốc được mask) theo method:", "", _md_table(fb if len(fb) else None)]
@@ -1795,10 +1851,25 @@ def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: li
 # ---- FF++ ----
 
 
+def val_medians(paths: list) -> dict:
+    """Median (qua target val) của median nền cặp theo method, của mọi cặp, và của reenc. Dùng cho summary."""
+    stats = [load_valstats(p, regions=False) for p in paths]
+    by: dict = {}
+    for st in stats:
+        for m, v in st["pair_medians"].items():
+            by.setdefault(m, []).append(v)
+    return {"pair": {m: _median_finite(v) for m, v in sorted(by.items())},
+            "pair_all": _median_finite([v for vs in by.values() for v in vs]),
+            "reenc": _median_finite([st["reenc_median"] for st in stats])}
+
+
 def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers: int, retry_failed: bool) -> list:
     """Toàn bộ FF++: val → params → test → train → gộp → chốt kiểm → summary. Trả list tid lỗi."""
     ff = _ffpp_dir(cfg)
-    targets = ffpp_targets(ffpp_videos(cfg))
+    vids = ffpp_videos(cfg)
+    counts = video_counts(vids)
+    print("[ffpp] số video theo method: " + ", ".join(f"{m}={n}" for m, n in counts.items()), file=sys.stderr)
+    targets = ffpp_targets(vids)
     if limit is not None:
         targets = {s: ts[:limit] for s, ts in targets.items()}
     errors: list = []
@@ -1840,7 +1911,8 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
                            cfg.phash_max_hamming) if len(man_raw) else []
     n_grid = summary_grid(ff, man_aug, ff / "summary_grid.png")
     write_ffpp_summary(ff, man_raw, man_aug, drops, params, near, errors, n_grid, cfg,
-                       gate_failed=None if gate is None else str(gate))
+                       gate_failed=None if gate is None else str(gate), counts=counts,
+                       val_med=val_medians(vs_paths))
     if gate is not None:
         raise gate
     return errors
@@ -1922,7 +1994,7 @@ def run_celebdf(cfg: Config, det=None, *, limit: int | None, workers: int, retry
 
 
 def main(argv=None, *, det=None, parser=None, reencoder=reencode_x264) -> int:
-    """0 = ổn; 1 = có target lỗi (chốt kiểm vẫn chạy trên phần đã xong); 2 = GateError."""
+    """0 = ổn; 1 = có target lỗi hoặc worker crash (chốt kiểm vẫn chạy khi chỉ có target lỗi); 2 = GateError."""
     ap = argparse.ArgumentParser(description="Tiền xử lý FF++ (và Celeb-DF) thành ảnh 224.")
     ap.add_argument("--config", required=True, type=Path)
     ap.add_argument("--limit", type=int, default=None, help="K target đầu mỗi split (Celeb-DF: K video đầu)")
@@ -1942,6 +2014,9 @@ def main(argv=None, *, det=None, parser=None, reencoder=reencode_x264) -> int:
     except GateError as e:
         print(f"[GATE] {e}", file=sys.stderr)
         return 2
+    except WorkerCrash as e:
+        print(f"[crash] {e}", file=sys.stderr)  # đơn vị chưa xong không có .done → lần sau tự dọn và chạy lại
+        return 1
     if errors:
         print(f"[xong, có lỗi] {len(errors)} đơn vị lỗi: {sorted(errors)[:20]}", file=sys.stderr)
         return 1
