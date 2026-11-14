@@ -4,6 +4,7 @@ Trạng thái: chưa chạy thử trên FF++/GPU.
 
 Task 1: khung script, cấu hình (Config/load_config), split chính thức, item_seed.
 Task 2: đọc video, chọn frame, crop SBI, save_224.
+Task 8: nhánh tăng cường rep/seam (build_aug_target, seam_fraction).
 Nguồn tham khảo: compsynth_ff/config.py, pairs.py, composite.py, video.py, align.py (commit 7b8df72).
 """
 from __future__ import annotations
@@ -933,3 +934,194 @@ def thresholds(stats: list, cfg: Config) -> dict:
             "min_mask_frac_rule_met": bool(ok),
             "n_val_targets": len(stats),
             "fallback": {str(thr): {m: float(r) for m, r in d.items()} for thr, d in rates.items()}}
+
+
+# ---------- Task 8: nhánh tăng cường rep/seam cho một target train ----------
+# rep (label FAKE): dán một bộ phận mặt của fake_m[f] lên real[f]. seam (label REAL): dán đúng loại bộ phận đó
+# từ frame lân cận real[f±δ] lên real[f], nên đường ghép xuất hiện ở cả hai lớp.
+
+
+def _adrop(real: Video, frame_idx: int, level: str, kind: str, reason: str, method: str = "") -> dict:
+    return {"level": level, "split": real.split, "method": method, "tid": real.tid, "video_id": real.video_id,
+            "frame_idx": frame_idx, "kind": kind, "reason": reason}
+
+
+def _median_bg(de: np.ndarray, bg: np.ndarray) -> float:
+    """Median ΔE trên nền; nền rỗng → 0 (không có bằng chứng lệch)."""
+    return float(np.median(de[bg])) if bg.any() else 0.0
+
+
+def _build_mask(parse_real, parse_other, real_crop, other_crop, eye_dist, s, rng, cfg, params):
+    """Bước 5: mask từ cặp (real, nguồn). Trả str (lý do bỏ) hoặc dict kết quả. Thứ tự rng: vùng, erode, soft_mask."""
+    labels = build_regions(parse_real, parse_other, eye_dist, cfg).labels.copy()
+    for r in SAMPLE_REGIONS:
+        if geo_iou(parse_real, parse_other, r, eye_dist) < cfg.geo_iou_min:
+            labels[labels == REGION_ID[r]] = IGNORE
+    dm = dm_mask(delta_e(real_crop, other_crop, cfg.de_blur_sigma), params["tau"], s)
+    thr_px = int(np.ceil(params["min_mask_frac"] * labels.size))
+    regs = sample_regions(region_areas(labels, dm), thr_px, rng, cfg)
+    if regs is None:
+        return "no_mask"
+    union = np.zeros(labels.shape, bool)
+    for r in regs:
+        union |= labels == REGION_ID[r]
+    m0 = union & dm
+    m0e, ek = erode_mask(m0, rng, cfg, s, thr_px)
+    M, p = soft_mask(m0e, union, rng, cfg, s)
+    mf = mask_frac_final(M, p["r"])
+    if mf < params["min_mask_frac"]:
+        return "small_mask"
+    return {"M": M, "m0e": m0e, "regs": regs, "erode_k": ek, "p": p, "mask_frac_final": mf}
+
+
+def _aug_row(path, mask_path, kind, tid, real, f, method, res, delta, tries, de_bg, geo_min, seed) -> dict:
+    p = res["p"]
+    return {"path": path, "mask_path": mask_path, "kind": kind, "label": 1 if kind == "rep" else 0, "tid": tid,
+            "video_id": real.video_id, "frame_idx": f, "method": method, "regions": "+".join(res["regs"]),
+            "k_reg": len(res["regs"]), "r": p["r"], "erode_k": res["erode_k"], "blur1_k": p["blur1_k"],
+            "blur2_k": p["blur2_k"], "blur2_sigma": p["blur2_sigma"], "m0_frac": float(res["m0e"].mean()),
+            "mask_frac_final": res["mask_frac_final"], "delta": delta, "tries": tries, "de_bg": de_bg,
+            "geo_min": geo_min, "seed": seed}
+
+
+def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict, cfg: Config,
+                     parser: FaceParser, params: dict, out_dir: Path) -> tuple[list, list]:
+    """Nhánh tăng cường cho một target train (file chốt, bước 3-5). Trả (rows manifest_aug, drops).
+
+    `keep`/`dets` của video real; `out_dir` là gốc dataset (out_root/ffpp). Mỗi video chỉ đọc một lượt tuần tự.
+    Mọi xử lý ở độ phân giải gốc của crop; chỉ save_224 mới resize.
+    """
+    if real.split != "train":
+        raise GateError(f"build_aug_target chỉ chạy cho target thuộc train, nhận split={real.split!r} (tid={tid})")
+    out_dir = Path(out_dir)
+    keep = [int(f) for f in keep]
+    methods = sorted(fakes)
+    drops: list = []
+    rows: list = []
+    n_real = count_frames(real.path)
+    L = cfg.lag_shifts
+
+    # δ ứng viên và rng_s từng frame (thứ tự rút: ứng viên, rồi m', vùng, erode, soft_mask)
+    rng_s, cands = {}, {}
+    for f in keep:
+        rng = np.random.default_rng(item_seed(tid, f, "seam"))
+        lst = []
+        for _ in range(cfg.seam_tries):
+            d = int(rng.integers(cfg.seam_delta[0], cfg.seam_delta[1] + 1))
+            d *= 1 if rng.random() < 0.5 else -1
+            if not 0 <= f + d < n_real:
+                d = -d
+            if 0 <= f + d < n_real:
+                lst.append(d)
+        rng_s[f], cands[f] = rng, lst
+
+    # một lượt đọc mỗi video
+    real_fr = read_frames(real.path, set(keep) | {f + d for f in keep for d in cands[f]})
+    fake_fr = {}
+    for m in methods:
+        n_m = count_frames(fakes[m].path)
+        fake_fr[m] = read_frames(fakes[m].path, {f + sh for f in keep for sh in range(-L, L + 1)
+                                                 if 0 <= f + sh < n_m})
+
+    # hình học và nền từng frame keep
+    geo = {}
+    for f in keep:
+        img = real_fr[f]
+        H, W = img.shape[:2]
+        box = crop_box(dets[f].box, W, H, cfg)
+        cbox = ctx_box(box, W, H, cfg.ctx_scale)
+        eye = float(np.linalg.norm(np.asarray(dets[f].kps[1], float) - np.asarray(dets[f].kps[0], float)))
+        bg = background_mask(face_hull(parser.parse([_crop(img, cbox)])[0]), cfg)
+        geo[f] = (box, cbox, eye, scale_px(eye, cfg), bg)
+
+    # lệch pha (lag) / misaligned theo method
+    dropped = set()
+    for m in methods:
+        e0, flags = [], []
+        for f in keep:
+            if f not in fake_fr[m]:
+                continue
+            box, cbox, eye, s, bg = geo[f]
+            rc = _crop(real_fr[f], cbox)
+            e = np.full(2 * L + 1, np.inf)
+            for sh in range(-L, L + 1):
+                if f + sh in fake_fr[m]:
+                    e[sh + L] = _median_bg(delta_e(rc, _crop(fake_fr[m][f + sh], cbox), cfg.de_blur_sigma), bg)
+            flags.append(frame_lagged(e, cfg.lag_margin))
+            e0.append(e[L])
+        if pair_lagged(flags, cfg.lag_frac):
+            dropped.add(m)
+            drops.append(_adrop(real, -1, "video", "rep", "lag", m))
+        elif e0 and float(np.median(e0)) > params["misaligned_thr"]:
+            dropped.add(m)
+            drops.append(_adrop(real, -1, "video", "rep", "misaligned", m))
+
+    # từng frame: seam trước, rồi rep
+    base = Path("aug") / "train"
+    for f in keep:
+        box, cbox, eye, s, bg = geo[f]
+        rc = _crop(real_fr[f], box)
+        U = [m for m in methods if f in fake_fr[m] and m not in dropped]
+        if not U:
+            drops.append(_adrop(real, f, "frame", "seam", "no_usable_method"))
+            continue
+        fcrops = [_crop(fake_fr[m][f], box) for m in U]
+        parsed = parser.parse([rc] + fcrops)  # một lần gọi cho real và mọi fake của frame
+        parse_real, pf, fc = parsed[0], dict(zip(U, parsed[1:])), dict(zip(U, fcrops))
+
+        rng = rng_s[f]
+        mp = U[int(rng.integers(0, len(U)))]
+        sres = _build_mask(parse_real, pf[mp], rc, fc[mp], eye, s, rng, cfg, params)
+        seam_fail = sres if isinstance(sres, str) else None
+        nb_info = None
+        if seam_fail is None:
+            real_ctx = _crop(real_fr[f], cbox)
+            tries = 0
+            for d in cands[f]:
+                tries += 1
+                nb = real_fr[f + d]
+                de_bg = _median_bg(delta_e(real_ctx, _crop(nb, cbox), cfg.de_blur_sigma), bg)
+                if de_bg > params["seam_bg_thr"]:
+                    continue
+                nb_crop = _crop(nb, box)
+                parse_nb = parser.parse([nb_crop])[0]
+                geo_min = min(geo_iou(parse_real, parse_nb, r, eye) for r in sres["regs"])
+                if geo_min >= cfg.geo_iou_min:
+                    nb_info = (d, tries, de_bg, geo_min, nb_crop)
+                    break
+            if nb_info is None:
+                seam_fail = "no_neighbor"
+        if seam_fail is not None:
+            drops.append(_adrop(real, f, "frame", "seam", seam_fail, mp))
+            drops.extend(_adrop(real, f, "frame", "rep", "no_seam_pair", m) for m in U)
+            continue
+
+        d, tries, de_bg, geo_min, nb_crop = nb_info
+        rel = base / "seam" / tid / f"{f:05d}.png"
+        mrel = base / "masks" / "seam" / tid / f"{f:05d}.png"
+        save_224(out_dir / rel, paste(rc, nb_crop, sres["M"]), size=cfg.save_size)
+        save_224(out_dir / mrel, sres["m0e"].astype(np.uint8) * 255, nearest=True, size=cfg.save_size)
+        rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), "seam", tid, real, f, mp, sres, d, tries, de_bg,
+                             geo_min, item_seed(tid, f, "seam")))
+
+        for m in U:
+            rr = np.random.default_rng(item_seed(tid, f, m, "rep"))
+            res = _build_mask(parse_real, pf[m], rc, fc[m], eye, s, rr, cfg, params)
+            if isinstance(res, str):
+                drops.append(_adrop(real, f, "frame", "rep", res, m))
+                continue
+            rel = base / "rep" / m / tid / f"{f:05d}.png"
+            mrel = base / "masks" / f"rep_{m}" / tid / f"{f:05d}.png"
+            save_224(out_dir / rel, paste(rc, fc[m], res["M"]), size=cfg.save_size)
+            save_224(out_dir / mrel, res["m0e"].astype(np.uint8) * 255, nearest=True, size=cfg.save_size)
+            rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), "rep", tid, real, f, m, res, 0, 0,
+                                 float("nan"), float("nan"), item_seed(tid, f, m, "rep")))
+    return rows, drops
+
+
+def seam_fraction(raw_counts: dict, aug_counts: dict) -> dict:
+    """Tỉ lệ ảnh seam trong lớp real và ảnh rep trong lớp fake (mẫu 0 → 0.0)."""
+    def frac(a, b):
+        return a / (a + b) if (a + b) else 0.0
+    return {"real": frac(aug_counts.get("seam", 0), raw_counts.get("real", 0)),
+            "fake": frac(aug_counts.get("rep", 0), raw_counts.get("fake", 0))}

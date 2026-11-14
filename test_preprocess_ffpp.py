@@ -603,3 +603,93 @@ def test_val_target_stats_integration(tmp_path, cfg):
     assert de.max() > 0  # hình chữ nhật miệng tạo ΔE lớn
     p = cfg.out_root / "ffpp" / "_state" / "valstats" / "071.npz"
     assert p.exists() and len(ppf.load_valstats(p)["regions"]) == len(st["regions"])
+
+
+# ---------- Task 8: nhánh tăng cường rep/seam ----------
+def _write_mouth_video(path: Path, n: int, shift: int = 0, rect: bool = True, size: int = 128):
+    """Video gray-ramp 4*i; fake = real (lệch `shift` frame) + hình chữ nhật sáng/tối vùng miệng."""
+    w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (size, size))
+    for i in range(n):
+        g = min(4 * (i + shift), 255)
+        fr = np.full((size, size, 3), g, np.uint8)
+        if rect:
+            fr[80:96, 48:80] = 255 if g < 128 else 0
+        w.write(fr)
+    w.release()
+    return path
+
+
+PARAMS_SYNTH = {"tau": 2.0, "misaligned_thr": 5.0, "seam_bg_thr": 1000.0, "min_mask_frac": 0.0005}
+FAKE_METHODS = ("DF", "F2F", "FS", "NT", "FSh")
+
+
+@pytest.fixture
+def synth_target(tmp_path, cfg):
+    real_p = _write_mouth_video(tmp_path / "real.avi", 60, rect=False)
+    real = ppf.Video("071", "071", "train", "real", real_p)
+    fakes = {m: ppf.Video(f"071_{m}", "071", "train", m, _write_mouth_video(tmp_path / f"{m}.avi", 60))
+             for m in FAKE_METHODS}
+    raw = ppf.process_raw_video(real, cfg, FakeDet(), tmp_path / "raw_out")
+    return ("071", real, fakes, raw.keep, raw.dets)
+
+
+def test_aug_target_counts(tmp_path, synth_target, cfg):
+    keep = synth_target[3]
+    rows, drops = ppf.build_aug_target(*synth_target, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    reps = [r for r in rows if r["kind"] == "rep"]
+    seams = [r for r in rows if r["kind"] == "seam"]
+    assert len(seams) == len(keep) and len(reps) == 5 * len(keep)
+    assert all(r["label"] == 1 for r in reps) and all(r["label"] == 0 for r in seams)
+    assert all(5 <= abs(r["delta"]) <= 10 and 1 <= r["tries"] <= 4 for r in seams)
+    assert all(r["delta"] == 0 and np.isnan(r["de_bg"]) for r in reps)
+    r0 = reps[0]
+    assert (tmp_path / "o" / r0["path"]).exists() and (tmp_path / "o" / r0["mask_path"]).exists()
+    assert r0["path"].startswith(f"aug/train/rep/{r0['method']}/071/")
+    assert r0["mask_path"].startswith(f"aug/train/masks/rep_{r0['method']}/071/")
+    assert seams[0]["path"].startswith("aug/train/seam/071/")
+    assert set(r0) == {"path", "mask_path", "kind", "label", "tid", "video_id", "frame_idx", "method", "regions",
+                       "k_reg", "r", "erode_k", "blur1_k", "blur2_k", "blur2_sigma", "m0_frac",
+                       "mask_frac_final", "delta", "tries", "de_bg", "geo_min", "seed"}
+    assert r0["seed"] == ppf.item_seed("071", r0["frame_idx"], r0["method"], "rep")
+    assert not [d for d in drops if d["level"] == "video"]
+
+
+def test_aug_no_seam_drops_reps(tmp_path, synth_target, cfg):
+    rows, drops = ppf.build_aug_target(*synth_target, cfg, FakeParser(),
+                                       {**PARAMS_SYNTH, "seam_bg_thr": -1.0}, tmp_path / "o")
+    assert rows == [] and {d["reason"] for d in drops} >= {"no_neighbor", "no_seam_pair"}
+
+
+def test_aug_lag_detected(tmp_path, synth_target, cfg):
+    tid, real, fakes, keep, dets = synth_target
+    fakes = dict(fakes)
+    fakes["NT"] = ppf.Video("071_NT", "071", "train", "NT",
+                            _write_mouth_video(tmp_path / "NT_lag.avi", 58, shift=2))
+    rows, drops = ppf.build_aug_target(tid, real, fakes, keep, dets, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    vd = [d for d in drops if d["level"] == "video"]
+    assert [(d["method"], d["reason"], d["frame_idx"], d["kind"]) for d in vd] == [("NT", "lag", -1, "rep")]
+    assert not [r for r in rows if r["method"] == "NT" and r["kind"] == "rep"]
+    assert len([r for r in rows if r["kind"] == "rep"]) == 4 * len(keep)
+
+
+def test_aug_deterministic(tmp_path, synth_target, cfg):
+    r1, d1 = ppf.build_aug_target(*synth_target, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "a")
+    r2, d2 = ppf.build_aug_target(*synth_target, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "b")
+    assert repr(r1) == repr(r2) and d1 == d2  # repr: NaN != NaN
+    p = next(r["path"] for r in r1 if r["kind"] == "rep")
+    assert (tmp_path / "a" / p).read_bytes() == (tmp_path / "b" / p).read_bytes()
+
+
+def test_aug_rejects_test_tid(tmp_path, synth_target, cfg):
+    tid, real, fakes, keep, dets = synth_target
+    bad = ppf.Video(real.video_id, tid, "test", "real", real.path)
+    with pytest.raises(ppf.GateError, match="train"):
+        ppf.build_aug_target(tid, bad, fakes, keep, dets, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+
+
+def test_seam_balance_synthetic():  # TEST BẮT BUỘC 3
+    raw = {"real": 32, "fake": 160}
+    aug = {"seam": 32, "rep": 160}
+    f = ppf.seam_fraction(raw, aug)
+    assert abs(f["real"] - f["fake"]) < 1e-9
+    assert ppf.seam_fraction({"real": 0, "fake": 0}, {"seam": 0, "rep": 0}) == {"real": 0.0, "fake": 0.0}
