@@ -1,0 +1,17 @@
+# Thư viện cho preprocessing (compsynth_ff). Chạy từ thư mục preprocessing/, trong venv riêng preprocessing/.venv.
+# Phiên bản ghim = bản đã chạy pytest local (CPU, Python 3.15). Độc lập với detector.
+#
+# File chung, KHÔNG có torch/torchvision, facexlib, retinaface-pytorch. Máy GPU cài requirements-gpu.txt (đã gồm file này).
+# Ngoài pip: cần ffmpeg có libx264 trong PATH.
+
+
+numpy==2.5.4
+scipy==1.18.1
+pandas==3.1.1
+pyarrow==26.0.1
+scikit-learn==1.9.1
+opencv-python-headless==5.0.0.93
+PyYAML==6.0.3
+tqdm==4.70.1
+pytest==9.2.0
+

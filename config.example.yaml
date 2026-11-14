@@ -1,50 +1,51 @@
-# Cấu hình CompSynth-FF. Sao thành config.yaml rồi sửa đường dẫn.
-# Mọi ngưỡng là điểm khởi đầu; chỉ được chỉnh trên FF++ val.
+# Cấu hình mẫu cho preprocess_ffpp.py (giá trị theo file chốt).
 data_root: "F:/DeepFakeData/FaceForensics++_C23"
-out_root: "F:/DeepFakeData/compsynth_ff"
-splits_dir: "D:/deepfake-llm/CompFFD/preprocessing/ffpp_splits"
-
+out_root: "out"
+splits_dir: "ffpp_splits"
+celebdf_root: null
 methods: [DF, F2F, FS, NT, FSh]
-real_dir: original
+device: cuda
 
-# extract (P0–P3)
-crop_size: 336
 n_candidates: 48
 n_keep: 32
 min_keep: 16
 min_face_px: 80
 max_yaw_deg: 60
 second_face_ratio: 0.25
+crop_margin_w: 0.125
+crop_margin_h: 0.125
+save_size: 224
 crf: 23
-de_scale: 4
+
 de_blur_sigma: 1.0
 bg_dilate_frac: 0.10
-
-# select (P4): chỉ các tham số làm đổi số đo trong cells.parquet
-tau_percentile: 99
 region_lost_max: 0.5
 nose_min_frac: 0.01
-bg_misalign_factor: 3.0
-boundary_c: 0.20        # cố định (spec 11/11); chỉ quyết định vùng skin co vào bao nhiêu so với hull
+boundary_c: 0.20
+geo_iou_min: 0.5
+tau_percentile: 99
+bg_factor: 3.0
+min_mask_frac_grid: [0.005, 0.0075, 0.01]
+fallback_max: 0.20
 
-# bốc mẫu ghép (build-aug); mọi ngưỡng chỉ chỉnh trên val
-geo_iou_min: 0.5        # bỏ vùng lệch hình học (IoU bộ phận/hull real–fake)
-min_mask_frac: 0.01     # M0 tối thiểu = 1% crop
-k_choices: [1, 2, 3]    # số vùng bốc mỗi mẫu
+k_choices: [1, 2, 3]
+p_full_face: 0.2
 max_tries: 30
-
-# tăng cường lưu sẵn ffpp_aug (T1–T7)
-aug_k: 4                     # số biến thể mỗi frame train
-p_full_face: 0.2             # xác suất k_reg = 4 (cả mặt)
 erode_p: 0.3
-erode_k: [3, 19]             # kernel lẻ
-blend_r: [0.25, 0.5, 0.75, 1.0, 1.0, 1.0]   # độ đậm dán (SBI)
+erode_k: [3, 19]
 blur1_k: [5, 25]
 blur2_k: [5, 25]
-blur2_sigma: [5.0, 45.0]
-seam_delta: [5, 10]          # frame lân cận ±5..±10 cho ảnh real có đường nối
-seam_tries: 4                # số δ thử khi frame lân cận bị loại (lệch nền hoặc lệch hình học)
+blur2_sigma: [5, 45]
+blend_r: [0.25, 0.5, 0.75, 1, 1, 1]
+seam_delta: [5, 10]
+seam_tries: 4
 
-# nén JPEG (ffpp_aug lúc tạo, ffpp_raw lúc train; cùng phân phối q) và seed
-jpeg_q: [75, 95]
-seed: 20261109
+lag_shifts: 3
+lag_margin: 0.5
+lag_frac: 0.5
+ctx_scale: 2.0
+eye_dist_ref: 66.07
+
+phash_max_hamming: 8
+mask_keep_ratio_min: 0.5
+seam_balance_max: 0.05

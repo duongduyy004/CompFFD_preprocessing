@@ -1,0 +1,12 @@
+# Máy GPU: driver hỗ trợ CUDA 13.1 (nvidia-smi), Python 3.14 (win_amd64). Cài: python -m pip install -r requirements-gpu.txt
+# cu130 vì bản build CUDA của torch không được vượt CUDA Version của driver (cu132 cần driver >= 13.2).
+# torch và torchvision phải đúng cặp (lệch -> RuntimeError: operator torchvision::nms does not exist).
+# Đổi driver/Python thì chọn lại cuXXX và phiên bản có wheel tại https://download.pytorch.org/whl/<cuXXX>/torch/
+# Đã kiểm 13/11/2026: toàn bộ gói (kể cả facexlib 0.3.0) giải được cho cp314 win_amd64 (pip --dry-run), chưa cài thật.
+--extra-index-url https://download.pytorch.org/whl/cu130
+torch==2.14.1+cu130
+torchvision==0.29.1+cu130
+-r requirements.txt
+# Chỉ cần cho extract (RetinaFace, BiSeNet). Chưa ghim: chưa cài ở máy local.
+facexlib
+retinaface-pytorch
