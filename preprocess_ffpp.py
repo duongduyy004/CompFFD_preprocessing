@@ -5,22 +5,30 @@ Trạng thái: chưa chạy thử trên FF++/GPU.
 Task 1: khung script, cấu hình (Config/load_config), split chính thức, item_seed.
 Task 2: đọc video, chọn frame, crop SBI, save_224.
 Task 8: nhánh tăng cường rep/seam (build_aug_target, seam_fraction).
+Task 9: main (CLI), chạy tiếp theo target, params.json, gộp manifest, chốt kiểm, summary, Celeb-DF.
 Nguồn tham khảo: compsynth_ff/config.py, pairs.py, composite.py, video.py, align.py (commit 7b8df72).
 """
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import hashlib
+import importlib.metadata
 import json
 import os
+import platform
 import shutil
 import subprocess
+import sys
+import traceback
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, Protocol, Sequence
 
 import cv2
 import numpy as np
+import pandas as pd
 import yaml
 
 METHOD_DIRS = {"DF": "Deepfakes", "F2F": "Face2Face", "FS": "FaceSwap", "NT": "NeuralTextures", "FSh": "FaceShifter"}
@@ -163,6 +171,8 @@ def ffpp_videos(cfg: Config) -> list[Video]:
             if splits[a] != splits[b]:
                 raise ValueError(f"Fake {p.stem}: {b} khác split với {a} ({splits[b]} != {splits[a]})")
             vids.append(Video(p.stem, a, splits[a], m, p))
+    if not vids:
+        raise GateError(f"không tìm thấy video FF++ nào trong {root} (cần {REAL_DIR}/*.mp4 và thư mục method)")
     return vids
 
 
@@ -224,6 +234,8 @@ def read_frames(path: Path, indices: Sequence[int], crop: dict | None = None) ->
                 if crop is not None and i in crop:
                     x0, y0, x1, y1 = crop[i]
                     fr = fr[y0:y1, x0:x1].copy()
+                    if fr.shape[:2] != (y1 - y0, x1 - x0):  # frame nhỏ hơn hộp crop dự kiến
+                        raise IOError(f"Frame {i} của {path} nhỏ hơn hộp crop {crop[i]}: {fr.shape[:2]}")
                 out[i] = fr
                 k += 1
             i += 1
@@ -856,6 +868,8 @@ def val_target_stats(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     Nền: trên crop ngữ cảnh (ΔE real↔fake, real↔reenc, chỉ pixel nền). Mask: trên crop thường
     (ΔE uint8 và labels vùng đủ điều kiện). Mỗi video đọc tuần tự một lần. Lưu `_state/valstats/{tid}.npz`.
     """
+    if real.split != "val":
+        raise GateError(f"val_target_stats chỉ chạy cho target thuộc val, nhận split={real.split!r} (tid={tid})")
     keep = [int(f) for f in keep]
     real_fr = read_frames(real.path, keep)
     reenc_fr = read_frames(Path(reenc_path), keep)
@@ -942,9 +956,13 @@ def thresholds(stats: list, cfg: Config) -> dict:
     reenc = [s.get("reenc_median", float("nan")) for s in stats]
     rates = fallback_rates(stats, tau, cfg)
     ok = [thr for thr in cfg.min_mask_frac_grid if all(r <= cfg.fallback_max for r in rates[thr].values())]
+    mis, seam_bg = cfg.bg_factor * _median_finite(pair), cfg.bg_factor * _median_finite(reenc)
+    bad = {k: v for k, v in (("tau", tau), ("misaligned_thr", mis), ("seam_bg_thr", seam_bg)) if not np.isfinite(v)}
+    if bad:
+        raise GateError(f"Ngưỡng không hữu hạn (thiếu thống kê nền trên val?): {bad}")
     return {"tau": float(tau),
-            "misaligned_thr": cfg.bg_factor * _median_finite(pair),
-            "seam_bg_thr": cfg.bg_factor * _median_finite(reenc),
+            "misaligned_thr": float(mis),
+            "seam_bg_thr": float(seam_bg),
             "min_mask_frac": float(max(ok)) if ok else float(min(cfg.min_mask_frac_grid)),
             "min_mask_frac_rule_met": bool(ok),
             "n_val_targets": len(stats),
@@ -1171,3 +1189,659 @@ def seam_fraction(raw_counts: dict, aug_counts: dict) -> dict:
         return a / (a + b) if (a + b) else 0.0
     return {"real": frac(aug_counts.get("seam", 0), raw_counts.get("real", 0)),
             "fake": frac(aug_counts.get("rep", 0), raw_counts.get("fake", 0))}
+
+
+# ---------- Task 9: main, chạy tiếp, chốt kiểm, Celeb-DF ----------
+# Đơn vị chạy tiếp (R15): FF++ = một target (tid): raw của video real + các fake của nó, cộng valstats (val)
+# hoặc aug (train). State ghi theo thứ tự parquet → .done (cuối cùng). Celeb-DF: đơn vị = một video.
+RAW_COLS = ["path", "split", "label", "method", "tid", "video_id", "frame_idx", "crop_x0", "crop_y0", "crop_x1",
+            "crop_y1", "src_w", "src_h", "det_score", "face_px", "yaw", "eye_dist"]
+AUG_COLS = ["path", "mask_path", "kind", "label", "tid", "video_id", "frame_idx", "method", "regions", "k_reg", "r",
+            "erode_k", "blur1_k", "blur2_k", "blur2_sigma", "m0_frac", "mask_frac_final", "delta", "tries", "de_bg",
+            "geo_min", "seed"]
+DROP_COLS = ["level", "split", "method", "tid", "video_id", "frame_idx", "kind", "reason"]
+CELEB_COLS = ["path", "label", "source_dir", "video_id", "frame_idx", "crop_x0", "crop_y0", "crop_x1", "crop_y1",
+              "src_w", "src_h", "det_score", "face_px", "yaw"]
+CELEB_LIST = "List_of_testing_videos.txt"
+GRID_N = 20
+
+
+@dataclass
+class Target:
+    split: str
+    tid: str
+    real: Video | None
+    fakes: dict  # method -> Video
+
+
+def ffpp_targets(videos: list[Video]) -> dict[str, list[Target]]:
+    """Gom video theo (split, tid); mỗi split một list target theo tid tăng dần."""
+    by: dict = {}
+    for v in videos:
+        d = by.setdefault((v.split, v.tid), {"real": None, "fakes": {}})
+        if v.method == "real":
+            d["real"] = v
+        elif v.method in d["fakes"]:
+            raise ValueError(f"tid {v.tid} có hai video fake cùng method {v.method}: "
+                             f"{d['fakes'][v.method].path}, {v.path}")
+        else:
+            d["fakes"][v.method] = v
+    out: dict[str, list[Target]] = {s: [] for s in SPLITS}
+    for (sp, tid), d in sorted(by.items()):
+        out[sp].append(Target(sp, tid, d["real"], d["fakes"]))
+    return out
+
+
+def _ffpp_dir(cfg: Config) -> Path:
+    return Path(cfg.out_root) / "ffpp"
+
+
+def _celeb_dir(cfg: Config) -> Path:
+    return Path(cfg.out_root) / "celebdf"
+
+
+def _target_files(cfg: Config, t: Target) -> dict:
+    d = _ffpp_dir(cfg) / "_state" / t.split
+    return {"raw": d / f"{t.tid}.parquet", "aug": d / f"{t.tid}_aug.parquet",
+            "drops": d / f"{t.tid}_drops.parquet", "done": d / f"{t.tid}.done"}
+
+
+def _celeb_files(cfg: Config, v: Video) -> dict:
+    d = _celeb_dir(cfg) / "_state"
+    return {"raw": d / f"{v.video_id}.parquet", "drops": d / f"{v.video_id}_drops.parquet",
+            "done": d / f"{v.video_id}.done"}
+
+
+def _write_parquet(path: Path, rows, cols: list) -> None:
+    """Ghi parquet nguyên tử (file tạm rồi os.replace). rows: list dict hoặc DataFrame."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df = rows if isinstance(rows, pd.DataFrame) else pd.DataFrame(rows, columns=cols)
+    tmp = path.with_name(path.name + ".tmp")
+    df.to_parquet(tmp, index=False)
+    os.replace(tmp, path)
+
+
+def _write_text(path: Path, text: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _concat_parquets(paths, cols: list) -> pd.DataFrame:
+    dfs = [pd.read_parquet(p) for p in paths if Path(p).exists()]
+    dfs = [d for d in dfs if len(d)]
+    return pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame(columns=cols)
+
+
+def _clean_target(cfg: Config, t: Target) -> None:
+    """Xóa mọi đầu ra dở của một target: ảnh raw từng video_id, ảnh aug, state, valstats, mp4 reenc tạm."""
+    ff = _ffpp_dir(cfg)
+    for v in ([t.real] if t.real is not None else []) + list(t.fakes.values()):
+        shutil.rmtree(ff / "raw" / t.split / v.method / v.video_id, ignore_errors=True)
+    if t.split == "train":
+        aug = ff / "aug" / "train"
+        for d in [*(aug / "rep").glob(f"*/{t.tid}"), aug / "seam" / t.tid, *(aug / "masks").glob(f"*/{t.tid}")]:
+            shutil.rmtree(d, ignore_errors=True)
+    for p in _target_files(cfg, t).values():
+        p.unlink(missing_ok=True)
+    _valstats_path(cfg, t.tid).unlink(missing_ok=True)
+    (ff / "_state" / "tmp" / f"{t.tid}.mp4").unlink(missing_ok=True)
+
+
+def _clean_celeb(cfg: Config, v: Video) -> None:
+    shutil.rmtree(_celeb_dir(cfg) / "test" / v.method / v.video_id, ignore_errors=True)
+    for p in _celeb_files(cfg, v).values():
+        p.unlink(missing_ok=True)
+
+
+def _ffpp_unit(t: Target, cfg: Config, params: dict | None, reencoder, det: FaceDetector,
+               parser: FaceParser | None) -> None:
+    """Chạy trọn một target FF++ rồi ghi state; `.done` ghi sau cùng."""
+    if t.real is None:
+        raise FileNotFoundError(f"tid {t.tid}: thiếu video real {REAL_DIR}/{t.tid}.mp4")
+    ff = _ffpp_dir(cfg)
+    rr = process_raw_video(t.real, cfg, det, ff)
+    rows, drops, aug_rows = list(rr.rows), list(rr.drops), []
+    for m in sorted(t.fakes):
+        r = process_raw_video(t.fakes[m], cfg, det, ff)
+        rows += r.rows
+        drops += r.drops
+    if t.split == "val" and rr.keep:
+        tmp = ff / "_state" / "tmp" / f"{t.tid}.mp4"  # reenc chỉ ở val (ngưỡng nền seam)
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            reencoder(t.real.path, tmp, cfg.crf)
+            val_target_stats(t.tid, t.real, t.fakes, rr.keep, rr.dets, cfg, parser, tmp)
+        finally:
+            tmp.unlink(missing_ok=True)
+    elif t.split == "train" and rr.keep:
+        aug_rows, ad = build_aug_target(t.tid, t.real, t.fakes, rr.keep, rr.dets, cfg, parser, params, ff)
+        drops += ad
+    f = _target_files(cfg, t)
+    _write_parquet(f["raw"], rows, RAW_COLS)
+    if t.split == "train":
+        _write_parquet(f["aug"], aug_rows, AUG_COLS)
+    _write_parquet(f["drops"], drops, DROP_COLS)
+    f["done"].write_text("ok\n", encoding="utf-8")
+
+
+def _celeb_unit(v: Video, cfg: Config, det: FaceDetector) -> None:
+    r = process_raw_video(v, cfg, det, _celeb_dir(cfg), dataset="celebdf")
+    f = _celeb_files(cfg, v)
+    _write_parquet(f["raw"], r.rows, CELEB_COLS)
+    _write_parquet(f["drops"], r.drops, DROP_COLS)
+    f["done"].write_text("ok\n", encoding="utf-8")
+
+
+def _clean_unit(kind: str, payload: tuple) -> None:
+    (_clean_target if kind == "ffpp" else _clean_celeb)(payload[1], payload[0])
+
+
+def _exec_unit(kind: str, payload: tuple, det, parser) -> dict | None:
+    """Chạy một đơn vị. Lỗi thường → dọn phần dở, trả dict lỗi (chạy tiếp đơn vị khác). GateError ném tiếp."""
+    try:
+        if kind == "ffpp":
+            _ffpp_unit(*payload, det=det, parser=parser)
+        else:
+            _celeb_unit(*payload, det=det)
+        return None
+    except GateError:
+        raise
+    except Exception as e:  # noqa: BLE001 — lỗi một đơn vị không dừng cả lượt chạy
+        tb = traceback.format_exc()
+        try:
+            _clean_unit(kind, payload)
+        except Exception:  # noqa: BLE001
+            pass
+        return {"type": type(e).__name__, "message": str(e), "traceback": tb}
+
+
+# Worker của ProcessPoolExecutor: mỗi process tự nạp model một lần (R3: chỉ dùng factory mặc định).
+_WORKER: dict = {}
+
+
+def _worker_init(device: str, need_parser: bool) -> None:
+    _WORKER["det"] = RetinaFaceSBI(device)
+    _WORKER["parser"] = BiSeNetParser(device) if need_parser else None
+
+
+def _worker_exec(kind: str, payload: tuple) -> dict | None:
+    return _exec_unit(kind, payload, _WORKER["det"], _WORKER["parser"])
+
+
+class _Models:
+    """Detector/parser: dùng bản được tiêm, nếu không thì tạo muộn (chỉ khi có đơn vị cần chạy)."""
+
+    def __init__(self, cfg: Config, det=None, parser=None):
+        self.cfg, self._det, self._parser = cfg, det, parser
+        self.injected = det is not None or parser is not None
+
+    def det(self):
+        if self._det is None:
+            self._det = RetinaFaceSBI(self.cfg.device)
+        return self._det
+
+    def parser(self):
+        if self._parser is None:
+            self._parser = BiSeNetParser(self.cfg.device)
+        return self._parser
+
+
+class _Unit(NamedTuple):
+    key: str
+    kind: str  # "ffpp" | "celebdf"
+    payload: tuple  # (Target|Video, cfg, ...) — phải pickle được khi workers > 1
+    done: Path
+    err: Path
+    need_parser: bool
+
+
+def _run_units(units: list, workers: int, models: _Models, cfg: Config, retry_failed: bool, label: str) -> list:
+    """Chạy các đơn vị chưa `.done`. Trả list key bị lỗi (lỗi mới + lỗi cũ bị bỏ qua khi không --retry-failed)."""
+    errored, todo = [], []
+    for u in units:
+        if u.done.exists():
+            continue
+        if u.err.exists() and not retry_failed:
+            errored.append(u.key)
+            continue
+        _clean_unit(u.kind, u.payload)  # thiếu .done → xóa phần dở rồi chạy lại
+        u.err.unlink(missing_ok=True)
+        todo.append(u)
+    print(f"[{label}] {len(todo)} đơn vị cần chạy / {len(units)}", file=sys.stderr)
+
+    def finish(u: _Unit, res: dict | None) -> None:
+        if res is None:
+            return
+        _write_text(u.err, json.dumps(res, ensure_ascii=False, indent=1))
+        errored.append(u.key)
+        print(f"[lỗi] {label} {u.key}: {res['type']}: {res['message']}", file=sys.stderr)
+
+    if workers <= 1:
+        for u in todo:
+            finish(u, _exec_unit(u.kind, u.payload, models.det(), models.parser() if u.need_parser else None))
+    elif todo:
+        if models.injected:
+            raise ValueError("--workers > 1 chỉ dùng với detector/parser mặc định (mỗi worker tự nạp model)")
+        init = (cfg.device, any(u.need_parser for u in todo))
+        with ProcessPoolExecutor(workers, initializer=_worker_init, initargs=init) as ex:
+            futs = {ex.submit(_worker_exec, u.kind, u.payload): u for u in todo}
+            for fut in as_completed(futs):
+                finish(futs[fut], fut.result())
+    return errored
+
+
+def _target_units(cfg: Config, targets: list, params: dict | None, reencoder) -> list:
+    errs = _ffpp_dir(cfg) / "_state" / "errors"
+    return [_Unit(t.tid, "ffpp", (t, cfg, params, reencoder), _target_files(cfg, t)["done"],
+                  errs / f"{t.tid}.json", t.split != "test") for t in targets]
+
+
+# ---- params.json ----
+
+
+def config_json(cfg: Config) -> dict:
+    """Mọi trường Config dạng JSON (Path → str, tuple → list)."""
+    out = {}
+    for f in dataclasses.fields(Config):
+        v = getattr(cfg, f.name)
+        out[f.name] = str(v) if isinstance(v, Path) else list(v) if isinstance(v, tuple) else v
+    return out
+
+
+def _versions() -> dict:
+    try:
+        torch_v = importlib.metadata.version("torch")  # không import torch
+    except importlib.metadata.PackageNotFoundError:
+        torch_v = None
+    ffv = None
+    ff = shutil.which("ffmpeg")
+    if ff:
+        try:
+            r = subprocess.run([ff, "-version"], capture_output=True, text=True, timeout=60)
+            ffv = r.stdout.splitlines()[0] if r.stdout else None
+        except (OSError, subprocess.SubprocessError):
+            ffv = None
+    return {"python": platform.python_version(), "opencv": cv2.__version__, "numpy": np.__version__,
+            "torch": torch_v, "ffmpeg": ffv}
+
+
+def _git_commit() -> str | None:
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def build_params(stats: list, cfg: Config) -> dict:
+    th = thresholds(stats, cfg)
+    conf = config_json(cfg)
+    return {**th, "config": conf,
+            "config_sha256": hashlib.sha256(json.dumps(conf, sort_keys=True).encode("utf-8")).hexdigest(),
+            "versions": _versions(), "git_commit": _git_commit()}
+
+
+# ---- SHA-256 video, pHash ----
+
+
+def _sha256_file(path: Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while b := fh.read(chunk):
+            h.update(b)
+    return h.hexdigest()
+
+
+def video_sha256s(paths, cache_path: Path) -> dict[str, str]:
+    """path → SHA-256 (đọc theo khối). Cache trong `cache_path`, khóa "path|size|mtime_ns"."""
+    cache_path = Path(cache_path)
+    cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
+    out = {}
+    for p in paths:
+        p = Path(p)
+        if not p.exists():
+            continue
+        st = p.stat()
+        key = f"{p}|{st.st_size}|{st.st_mtime_ns}"
+        if key not in cache:
+            cache[key] = _sha256_file(p)
+        out[str(p)] = cache[key]
+    _write_text(cache_path, json.dumps(cache, indent=0, sort_keys=True))
+    return out
+
+
+def phash64(img: np.ndarray) -> np.uint64:
+    """pHash 64 bit: xám, resize 32×32 INTER_AREA, DCT, khối 8×8 góc trên trái, bit = hệ số > median."""
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    s = cv2.resize(g, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+    d = cv2.dct(s)[:8, :8].ravel()
+    bits = (d > np.median(d)).astype(np.uint8)
+    return np.uint64(int(np.packbits(bits).view(">u8")[0]))
+
+
+def near_duplicates(a: dict, b: dict, max_h: int, chunk: int = 1024) -> list[tuple]:
+    """Các cặp (khóa a, khóa b, Hamming) có Hamming ≤ max_h. XOR + bitwise_count theo khối hàng của a."""
+    ka, kb = list(a), list(b)
+    if not ka or not kb:
+        return []
+    va = np.array([a[k] for k in ka], np.uint64)
+    vb = np.array([b[k] for k in kb], np.uint64)
+    out = []
+    for i0 in range(0, len(ka), chunk):
+        h = np.bitwise_count(va[i0:i0 + chunk, None] ^ vb[None, :])
+        for i, j in zip(*np.nonzero(h <= max_h)):
+            out.append((ka[i0 + int(i)], kb[int(j)], int(h[i, j])))
+    return out
+
+
+def _real_phashes(ff: Path, man_raw: pd.DataFrame, split: str) -> dict:
+    sub = man_raw[(man_raw.split == split) & (man_raw.label == 0)]
+    out = {}
+    for path, vid, f in zip(sub.path, sub.video_id, sub.frame_idx):
+        img = cv2.imread(str(ff / path))
+        if img is not None:
+            out[f"{vid}/{int(f)}"] = phash64(img)
+    return out
+
+
+# ---- chốt kiểm ----
+
+
+def final_checks(man_raw: pd.DataFrame, man_aug: pd.DataFrame, cfg: Config, video_hashes: dict) -> None:
+    """Chốt kiểm FF++ (file chốt, Bước 6 + Chống trùng lớp 1–3). Sai → GateError."""
+    if len(man_raw):
+        for col in ("video_id", "tid"):
+            n = man_raw.groupby(col)["split"].nunique()
+            bad = sorted(n[n > 1].index)
+            if bad:
+                raise GateError(f"{col} xuất hiện ở nhiều split: {bad[:10]}")
+    train_tids = set(man_raw.loc[man_raw.split == "train", "tid"]) if len(man_raw) else set()
+    extra = sorted(set(man_aug.tid) - train_tids) if len(man_aug) else []
+    if extra:
+        raise GateError(f"manifest_aug có tid không thuộc train: {extra[:10]}")
+    if video_hashes:
+        splits = load_splits(cfg.splits_dir)
+        by: dict = {}
+        for p, h in video_hashes.items():
+            sp = splits.get(Path(p).stem.partition("_")[0])  # split theo id target (a của a_b)
+            if sp is not None:
+                by.setdefault(h, []).append((sp, str(p)))
+        bad = [v for v in by.values() if len({sp for sp, _ in v}) > 1]
+        if bad:
+            raise GateError(f"sha256 trùng giữa các split ({len(bad)} nhóm), ví dụ: {bad[0][:4]}")
+    if len(man_aug):
+        ratio = man_aug.mask_frac_final.astype(float).to_numpy() / man_aug.m0_frac.astype(float).to_numpy()
+        ratio = ratio[np.isfinite(ratio)]
+        med = float(np.median(ratio)) if len(ratio) else float("nan")
+        if not med >= cfg.mask_keep_ratio_min:
+            raise GateError(f"mask: median mask_frac_final/m0_frac = {med:.3f} < {cfg.mask_keep_ratio_min}")
+    tr = man_raw[man_raw.split == "train"] if len(man_raw) else man_raw
+    raw_counts = {"real": int((tr.label == 0).sum()), "fake": int((tr.label == 1).sum())} if len(tr) else {}
+    aug_counts = {str(k): int(v) for k, v in man_aug.kind.value_counts().items()} if len(man_aug) else {}
+    sf = seam_fraction(raw_counts, aug_counts)
+    if abs(sf["real"] - sf["fake"]) > cfg.seam_balance_max:
+        raise GateError(f"seam_fraction lệch: real {sf['real']:.4f}, fake {sf['fake']:.4f} "
+                        f"(> {cfg.seam_balance_max})")
+
+
+# ---- summary ----
+
+
+def _md_table(df: pd.DataFrame) -> str:
+    if df is None or not len(df):
+        return "_(không có)_\n"
+    df = df.reset_index() if not isinstance(df.index, pd.RangeIndex) else df
+    cols = [str(c) for c in df.columns]
+    lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
+    for row in df.itertuples(index=False):
+        lines.append("| " + " | ".join(f"{v:.4g}" if isinstance(v, float) else str(v) for v in row) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def _counts(df: pd.DataFrame, by: list) -> pd.DataFrame:
+    if not len(df):
+        return pd.DataFrame()
+    return df.groupby(by, dropna=False).size().rename("n").reset_index()
+
+
+def summary_grid(ff: Path, man_aug: pd.DataFrame, out_path: Path, n: int = GRID_N, tile: int = 224) -> int:
+    """Lưới tối đa n cặp [rep (method bất kỳ), seam] cùng (tid, frame), mỗi ô 224 px, 4 cặp/hàng.
+
+    Ảnh báo cáo (không phải dữ liệu) nên ghi trực tiếp bằng cv2, không qua save_224. Trả số cặp."""
+    if not len(man_aug):
+        return 0
+    rep = man_aug[man_aug.kind == "rep"]
+    seam = {(t, int(f)): p for t, f, p in zip(*(man_aug[man_aug.kind == "seam"][c] for c in ("tid", "frame_idx", "path")))}
+    reps: dict = {}
+    for t, f, p, m in zip(rep.tid, rep.frame_idx, rep.path, rep.method):
+        if (t, int(f)) in seam:
+            reps.setdefault((t, int(f)), []).append((p, m))
+    keys = sorted(reps)
+    if not keys:
+        return 0
+    rng = np.random.default_rng(item_seed("grid"))  # Config không có trường seed
+    pick = sorted(int(i) for i in rng.choice(len(keys), size=min(n, len(keys)), replace=False))
+    pairs = []
+    for i in pick:
+        k = keys[i]
+        p, m = sorted(reps[k])[int(rng.integers(len(reps[k])))]
+        cells = []
+        for path, txt in ((p, f"rep {m} {k[0]}/{k[1]}"), (seam[k], "seam")):
+            img = cv2.imread(str(ff / path))
+            img = np.zeros((tile, tile, 3), np.uint8) if img is None else cv2.resize(img, (tile, tile))
+            cv2.putText(img, txt, (4, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1, cv2.LINE_AA)
+            cells.append(img)
+        pairs.append(np.hstack(cells))
+    cols = 4
+    blank = np.zeros_like(pairs[0])
+    rows = [np.hstack(pairs[r:r + cols] + [blank] * (cols - len(pairs[r:r + cols]))) for r in range(0, len(pairs), cols)]
+    out_path = Path(out_path)
+    tmp = out_path.with_name(out_path.stem + ".tmp.png")
+    if not cv2.imwrite(str(tmp), np.vstack(rows)):
+        raise IOError(f"Không ghi được {out_path}")
+    os.replace(tmp, out_path)
+    return len(pairs)
+
+
+def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: list, errors: list,
+                       n_grid: int, cfg: Config) -> None:
+    L = ["# Tóm tắt preprocessing FF++", ""]
+    L += ["## Frame giữ theo split × method", ""]
+    if len(man_raw):
+        g = man_raw.groupby(["split", "method"]).agg(videos=("video_id", "nunique"), frames=("path", "size"))
+        L.append(_md_table(g))
+    else:
+        L.append(_md_table(None))
+    L += ["## Ảnh tăng cường (train)", "", _md_table(_counts(man_aug, ["kind", "method"]))]
+    L += ["## Loại bỏ theo level / reason / split", "", _md_table(_counts(drops, ["level", "reason", "split"]))]
+    lm = drops[(drops.level == "video") & drops.reason.isin(["lag", "misaligned"])] if len(drops) else drops
+    L += ["## Cặp (tid, method) bị loại khỏi rep vì lag / misaligned", "", _md_table(_counts(lm, ["method", "reason"]))]
+    if len(lm):
+        L.append("tid: " + ", ".join(f"{t}/{m}/{r}" for t, m, r in zip(lm.tid, lm.method, lm.reason)) + "\n")
+    L += ["## Ngưỡng (ffpp/params.json, chỉ từ val)", ""]
+    L.append(_md_table(pd.DataFrame([{k: params[k] for k in ("tau", "misaligned_thr", "seam_bg_thr", "min_mask_frac",
+                                                               "min_mask_frac_rule_met", "n_val_targets")}])))
+    fb = pd.DataFrame(params.get("fallback", {})).T
+    fb.index.name = "min_mask_frac"
+    L += ["Tỉ lệ fallback (frame không bốc được mask) theo method:", "", _md_table(fb if len(fb) else None)]
+    tr = man_raw[man_raw.split == "train"] if len(man_raw) else man_raw
+    sf = seam_fraction({"real": int((tr.label == 0).sum()), "fake": int((tr.label == 1).sum())} if len(tr) else {},
+                       {str(k): int(v) for k, v in man_aug.kind.value_counts().items()} if len(man_aug) else {})
+    L += ["## seam_fraction (tỉ lệ ảnh có đường ghép)", "",
+          f"real: {sf['real']:.4f}; fake: {sf['fake']:.4f}; chênh {abs(sf['real'] - sf['fake']):.4f} "
+          f"(ngưỡng {cfg.seam_balance_max})", ""]
+    vp: dict = {}
+    for ka, kb, h in near:
+        k = (ka.split("/")[0], kb.split("/")[0])
+        vp[k] = min(h, vp.get(k, 99))
+    L += [f"## Cặp pHash gần nhau train–test (crop real, Hamming ≤ {cfg.phash_max_hamming}; chỉ báo cáo)", "",
+          f"{len(near)} cặp frame, {len(vp)} cặp video.", ""]
+    L.append(_md_table(pd.DataFrame([{"train_video": a, "test_video": b, "min_hamming": h}
+                                     for (a, b), h in sorted(vp.items())])))
+    L += ["## Target lỗi", "", (", ".join(sorted(errors)) if errors else "_(không có)_"), ""]
+    L += [f"## Lưới xem tay ({n_grid} cặp rep | seam)", "", "![summary_grid](summary_grid.png)", ""]
+    _write_text(ff / "summary.md", "\n".join(L))
+
+
+# ---- FF++ ----
+
+
+def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers: int, retry_failed: bool) -> list:
+    """Toàn bộ FF++: val → params → test → train → gộp → chốt kiểm → summary. Trả list tid lỗi."""
+    ff = _ffpp_dir(cfg)
+    targets = ffpp_targets(ffpp_videos(cfg))
+    if limit is not None:
+        targets = {s: ts[:limit] for s, ts in targets.items()}
+    errors: list = []
+
+    errors += _run_units(_target_units(cfg, targets["val"], None, reencoder), workers, models, cfg, retry_failed,
+                         "ffpp val")
+    stats = [load_valstats(_valstats_path(cfg, t.tid)) for t in targets["val"]
+             if _target_files(cfg, t)["done"].exists() and _valstats_path(cfg, t.tid).exists()]
+    if not stats:
+        raise GateError("không có thống kê val nào (target val lỗi hoặc không giữ được frame) → không tính được params")
+    params = build_params(stats, cfg)
+    del stats
+    pp = ff / "params.json"
+    if pp.exists():
+        old = json.loads(pp.read_text(encoding="utf-8"))
+        keys = ("tau", "misaligned_thr", "seam_bg_thr", "min_mask_frac")
+        if any(old.get(k) != params[k] for k in keys) and any(
+                _target_files(cfg, t)["done"].exists() for t in targets["train"]):
+            print("[cảnh báo] ngưỡng khác lần chạy trước; target train đã .done vẫn dùng ngưỡng cũ "
+                  "(xóa ffpp/_state/train và ffpp/aug để chạy lại train)", file=sys.stderr)
+    _write_text(pp, json.dumps(params, ensure_ascii=False, indent=2))
+
+    errors += _run_units(_target_units(cfg, targets["test"], None, reencoder), workers, models, cfg, retry_failed,
+                         "ffpp test")
+    errors += _run_units(_target_units(cfg, targets["train"], params, reencoder), workers, models, cfg,
+                         retry_failed, "ffpp train")
+
+    # gộp _state → manifest (chỉ target đã .done)
+    done = [t for s in SPLITS for t in targets[s] if _target_files(cfg, t)["done"].exists()]
+    man_raw = _concat_parquets([_target_files(cfg, t)["raw"] for t in done], RAW_COLS)
+    man_aug = _concat_parquets([_target_files(cfg, t)["aug"] for t in done if t.split == "train"], AUG_COLS)
+    drops = _concat_parquets([_target_files(cfg, t)["drops"] for t in done], DROP_COLS)
+    _write_parquet(ff / "manifest_raw.parquet", man_raw, RAW_COLS)
+    _write_parquet(ff / "manifest_aug.parquet", man_aug, AUG_COLS)
+    _write_parquet(ff / "drops.parquet", drops, DROP_COLS)
+
+    srcs = [v.path for s in SPLITS for t in targets[s] for v in ([t.real] if t.real else []) + list(t.fakes.values())]
+    hashes = video_sha256s(srcs, ff / "_state" / "sha256.json")
+    final_checks(man_raw, man_aug, cfg, hashes)
+
+    near = near_duplicates(_real_phashes(ff, man_raw, "train"), _real_phashes(ff, man_raw, "test"),
+                           cfg.phash_max_hamming) if len(man_raw) else []
+    n_grid = summary_grid(ff, man_aug, ff / "summary_grid.png")
+    write_ffpp_summary(ff, man_raw, man_aug, drops, params, near, errors, n_grid, cfg)
+    return errors
+
+
+# ---- Celeb-DF ----
+
+
+def parse_celebdf_list(path: Path, root: Path) -> list[Video]:
+    """Đọc List_of_testing_videos.txt: mỗi dòng "<nhãn> <đường_dẫn_tương_đối>".
+
+    Nhãn theo thư mục (`*-real` → real/0, `Celeb-synthesis` → fake/1). Nhãn file khớp hết hoặc đảo hết → nhận
+    (quy ước nhãn file chưa kiểm chứng); lẫn lộn hoặc sai format → ValueError."""
+    vids, agree = [], []
+    for ln, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 2 or parts[0] not in ("0", "1"):
+            raise ValueError(f"{path}:{ln}: dòng không đúng dạng '<0|1> <đường_dẫn>': {line!r}")
+        rel = parts[1].replace("\\", "/")
+        top = rel.split("/", 1)[0]
+        if top.endswith("-real"):
+            folder = 0
+        elif top == "Celeb-synthesis":
+            folder = 1
+        else:
+            raise ValueError(f"{path}:{ln}: thư mục lạ {top!r} (cần *-real hoặc Celeb-synthesis)")
+        agree.append(int(parts[0]) == folder)
+        vid = rel.rsplit(".", 1)[0].replace("/", "__")
+        vids.append(Video(vid, vid, "test", "real" if folder == 0 else "fake", Path(root) / rel))
+    if not vids:
+        raise ValueError(f"{path}: danh sách rỗng")
+    if any(agree) and not all(agree):
+        raise ValueError(f"{path}: nhãn trong file lẫn lộn so với nhãn theo thư mục "
+                         f"({sum(agree)} khớp, {len(agree) - sum(agree)} ngược)")
+    ids = [v.video_id for v in vids]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"{path}: video_id lặp")
+    return vids
+
+
+def run_celebdf(cfg: Config, det=None, *, limit: int | None, workers: int, retry_failed: bool,
+                models: _Models | None = None) -> list:
+    """Celeb-DF (chỉ đánh giá): raw cho từng video, không đọc/ghi params. Trả list video_id lỗi."""
+    pp = _ffpp_dir(cfg) / "params.json"
+    if not pp.exists():
+        raise GateError(f"Celeb-DF chỉ chạy sau FF++: chưa có {pp} (params.json)")
+    params_sha = _sha256_file(pp)
+    root = Path(cfg.celebdf_root)
+    vids = parse_celebdf_list(root / CELEB_LIST, root)
+    if limit is not None:
+        vids = vids[:limit]
+    models = models or _Models(cfg, det, None)
+    cd = _celeb_dir(cfg)
+    errs = cd / "_state" / "errors"
+    units = [_Unit(v.video_id, "celebdf", (v, cfg), _celeb_files(cfg, v)["done"], errs / f"{v.video_id}.json", False)
+             for v in vids]
+    errors = _run_units(units, workers, models, cfg, retry_failed, "celebdf")
+    done = [v for v in vids if _celeb_files(cfg, v)["done"].exists()]
+    man = _concat_parquets([_celeb_files(cfg, v)["raw"] for v in done], CELEB_COLS)
+    drops = _concat_parquets([_celeb_files(cfg, v)["drops"] for v in done], DROP_COLS)
+    _write_parquet(cd / "manifest.parquet", man, CELEB_COLS)
+    _write_parquet(cd / "drops.parquet", drops, DROP_COLS)
+    L = ["# Tóm tắt preprocessing Celeb-DF (chỉ đánh giá)", "",
+         f"SHA-256 của ffpp/params.json lúc chạy: `{params_sha}`", "",
+         f"Video trong danh sách (sau --limit): {len(vids)}; xong: {len(done)}; lỗi: {len(errors)}", ""]
+    L += ["## Frame giữ theo source_dir × label", ""]
+    L.append(_md_table(man.groupby(["source_dir", "label"]).agg(videos=("video_id", "nunique"),
+                                                                frames=("path", "size")) if len(man) else None))
+    L += ["## Loại bỏ theo level / reason / method", "", _md_table(_counts(drops, ["level", "reason", "method"]))]
+    L += ["## Video lỗi", "", (", ".join(sorted(errors)) if errors else "_(không có)_"), ""]
+    _write_text(cd / "summary.md", "\n".join(L))
+    return errors
+
+
+# ---- CLI ----
+
+
+def main(argv=None, *, det=None, parser=None, reencoder=reencode_x264) -> int:
+    """0 = ổn; 1 = có target lỗi (chốt kiểm vẫn chạy trên phần đã xong); 2 = GateError."""
+    ap = argparse.ArgumentParser(description="Tiền xử lý FF++ (và Celeb-DF) thành ảnh 224.")
+    ap.add_argument("--config", required=True, type=Path)
+    ap.add_argument("--limit", type=int, default=None, help="K target đầu mỗi split (Celeb-DF: K video đầu)")
+    ap.add_argument("--workers", type=int, default=1, help="số process (mỗi process tự nạp detector/parser)")
+    ap.add_argument("--retry-failed", action="store_true", help="chạy lại target đã lỗi ở lần trước")
+    a = ap.parse_args(argv)
+    if a.workers < 1:
+        raise ValueError("--workers phải ≥ 1")
+    if a.workers > 1 and (det is not None or parser is not None):
+        raise ValueError("--workers > 1 chỉ dùng với detector/parser mặc định; det/parser tiêm vào thì workers = 1")
+    cfg = load_config(a.config)
+    models = _Models(cfg, det, parser)
+    try:
+        errors = run_ffpp(cfg, models, reencoder, a.limit, a.workers, a.retry_failed)
+        if cfg.celebdf_root is not None:
+            errors += run_celebdf(cfg, limit=a.limit, workers=a.workers, retry_failed=a.retry_failed, models=models)
+    except GateError as e:
+        print(f"[GATE] {e}", file=sys.stderr)
+        return 2
+    if errors:
+        print(f"[xong, có lỗi] {len(errors)} đơn vị lỗi: {sorted(errors)[:20]}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

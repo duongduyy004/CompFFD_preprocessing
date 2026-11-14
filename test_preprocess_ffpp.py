@@ -528,7 +528,7 @@ def test_thresholds_rule(cfg, stats_synth):
 
 def test_thresholds_rule_not_met(cfg):
     regs = [_entry("DF", 40) for _ in range(10)]
-    t = ppf.thresholds([{"tid": "x", "bg_hist": np.eye(256, dtype=np.int64)[20] * 5, "pair_medians": {},
+    t = ppf.thresholds([{"tid": "x", "bg_hist": np.eye(256, dtype=np.int64)[20] * 5, "pair_medians": {"DF": 1.0},
                          "reenc_median": 0.0, "regions": regs}], cfg)
     assert t["min_mask_frac"] == 0.005 and not t["min_mask_frac_rule_met"]
 
@@ -725,3 +725,239 @@ def test_read_frames_crop(synth_video):
     assert np.array_equal(cr[3], full[3]) and cr[3].shape == full[3].shape
     assert cr[7].shape == (40, 40, 3) and np.array_equal(cr[7], full[7][20:60, 10:50])
     assert cr[7].base is None  # bản copy, không giữ cả frame
+
+
+# ---------- Task 9: main, chạy tiếp, chốt kiểm, Celeb-DF ----------
+import hashlib  # noqa: E402
+import shutil  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+import pandas as pd  # noqa: E402
+
+E2E_SPLITS = {"train": [("000", "001"), ("002", "003")], "val": [("100", "101"), ("102", "103")],
+              "test": [("200", "201"), ("202", "203")]}
+
+
+def _write_flat_mp4(path: Path, n: int, gray: int, rect: bool, size: int = 128):
+    """Video tĩnh nền xám `gray` (mỗi id một mức → SHA-256 khác nhau); fake = real + chữ nhật sáng vùng miệng.
+
+    Cảnh tĩnh: frame lân cận trùng nhau (seam có láng giềng ΔE nền 0), không lệch pha."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (size, size))
+    if not w.isOpened():
+        pytest.skip("OpenCV build không ghi được mp4")
+    fr = np.full((size, size, 3), gray, np.uint8)
+    if rect:
+        fr[80:96, 48:80] = 255
+    for _ in range(n):
+        w.write(fr)
+    w.release()
+    return path
+
+
+def copy_reenc(src, dst, crf):
+    """Reencoder giả: chép file (máy test không có ffmpeg)."""
+    Path(dst).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+
+
+@pytest.fixture
+def synth_ffpp(tmp_path):
+    """Cây FF++ tổng hợp: 2 cặp/split, original + 5 method cho cả hai chiều a_b, b_a; Celeb-DF 2 video."""
+    data, splits = tmp_path / "data", tmp_path / "splits"
+    write_splits(splits, **E2E_SPLITS)
+    ids = [i for pairs in E2E_SPLITS.values() for p in pairs for i in p]
+    gray = {i: 40 + 7 * k for k, i in enumerate(ids)}
+    for pairs in E2E_SPLITS.values():
+        for a, b in pairs:
+            for x, y in ((a, b), (b, a)):
+                _write_flat_mp4(data / "original" / f"{x}.mp4", 40, gray[x], False)
+                for d in ppf.METHOD_DIRS.values():
+                    _write_flat_mp4(data / d / f"{x}_{y}.mp4", 40, gray[x], True)
+    celeb = tmp_path / "celeb"
+    _write_flat_mp4(celeb / "Celeb-real" / "id0_0000.mp4", 40, 150, False)
+    _write_flat_mp4(celeb / "Celeb-synthesis" / "id0_id1_0000.mp4", 40, 150, True)
+    (celeb / "List_of_testing_videos.txt").write_text(
+        "1 Celeb-real/id0_0000.mp4\n0 Celeb-synthesis/id0_id1_0000.mp4\n", encoding="utf-8")
+    cfgp = tmp_path / "cfg.yaml"
+    cfgp.write_text("\n".join([f"data_root: '{data.as_posix()}'", f"out_root: '{tmp_path.as_posix()}'",
+                               f"splits_dir: '{splits.as_posix()}'", f"celebdf_root: '{celeb.as_posix()}'",
+                               "device: cpu", "n_candidates: 16", "n_keep: 8", "min_keep: 4", ""]),
+                    encoding="utf-8")
+    return SimpleNamespace(cfg=cfgp, root=tmp_path)
+
+
+def _run(synth, *extra):
+    return ppf.main(["--config", str(synth.cfg), *extra], det=FakeDet(), parser=FakeParser(), reencoder=copy_reenc)
+
+
+def test_e2e_synthetic(tmp_path, synth_ffpp):
+    assert _run(synth_ffpp) == 0
+    raw = pd.read_parquet(tmp_path / "ffpp/manifest_raw.parquet")
+    aug = pd.read_parquet(tmp_path / "ffpp/manifest_aug.parquet")
+    assert set(raw.split) == {"train", "val", "test"} and set(aug.tid) <= set(raw[raw.split == "train"].tid)
+    assert set(aug.kind) == {"rep", "seam"} and len(raw) == 72 * 8
+    params = json.loads((tmp_path / "ffpp/params.json").read_text())
+    assert params["tau"] > 0 and params["n_val_targets"] == 4
+    assert {"config", "config_sha256", "versions", "git_commit", "fallback"} <= set(params)
+    assert params["versions"]["torch"] is None or isinstance(params["versions"]["torch"], str)
+    assert (tmp_path / "ffpp/drops.parquet").exists() and (tmp_path / "ffpp/summary_grid.png").exists()
+    summ = (tmp_path / "ffpp/summary.md").read_text(encoding="utf-8")
+    assert "summary_grid.png" in summ and "pHash" in summ
+    tmpd = tmp_path / "ffpp/_state/tmp"
+    assert not tmpd.exists() or not list(tmpd.iterdir())  # mp4 reenc tạm đã xóa
+    cel = pd.read_parquet(tmp_path / "celebdf/manifest.parquet")
+    assert set(cel.label) == {0, 1} and (tmp_path / "celebdf/drops.parquet").exists()
+    h = hashlib.sha256((tmp_path / "ffpp/params.json").read_bytes()).hexdigest()
+    assert h in (tmp_path / "celebdf/summary.md").read_text(encoding="utf-8")
+
+
+def _pngs(root: Path) -> set:
+    return {p.relative_to(root).as_posix() for sub in ("raw", "aug") for p in (root / sub).rglob("*.png")}
+
+
+def test_resume_no_duplicates(tmp_path, synth_ffpp):
+    assert _run(synth_ffpp) == 0
+    ff = tmp_path / "ffpp"
+    raw1 = pd.read_parquet(ff / "manifest_raw.parquet")
+    aug1 = pd.read_parquet(ff / "manifest_aug.parquet")
+    # giả lập target train chạy dở: mất .done, còn file thừa trong thư mục ảnh của nó
+    (ff / "_state/train/000.done").unlink()
+    ppf.save_224(ff / "aug/train/seam/000/09999.png", np.zeros((10, 10, 3), np.uint8))
+    ppf.save_224(ff / "raw/train/DF/000_001/09999.png", np.zeros((10, 10, 3), np.uint8))
+    assert _run(synth_ffpp) == 0
+    raw2 = pd.read_parquet(ff / "manifest_raw.parquet")
+    aug2 = pd.read_parquet(ff / "manifest_aug.parquet")
+    assert len(raw2) == len(raw1) and raw2.path.is_unique and len(aug2) == len(aug1) and aug2.path.is_unique
+    assert _pngs(ff) == set(raw2.path) | set(aug2.path) | set(aug2.mask_path)  # không thừa, không thiếu
+
+
+def test_main_target_error_continues(tmp_path, synth_ffpp):
+    (tmp_path / "data/Deepfakes/002_003.mp4").write_bytes(b"hong")  # aug train 002 đọc fake hỏng → lỗi target
+    assert _run(synth_ffpp) == 1
+    err = json.loads((tmp_path / "ffpp/_state/errors/002.json").read_text(encoding="utf-8"))
+    assert {"type", "message", "traceback"} <= set(err)
+    raw = pd.read_parquet(tmp_path / "ffpp/manifest_raw.parquet")
+    assert "002" not in set(raw.tid) and "000" in set(raw.tid)
+    assert not (tmp_path / "ffpp/raw/train/real/002").exists()  # dọn phần dở của target lỗi
+    assert _run(synth_ffpp) == 1  # không --retry-failed: bỏ qua target lỗi, vẫn báo mã 1
+
+
+def test_main_workers_with_injected_models(synth_ffpp):
+    with pytest.raises(ValueError, match="workers"):
+        _run(synth_ffpp, "--workers", "2")
+
+
+def _ok_raw():
+    rows = []
+    for sp, tid in (("train", "000"), ("val", "100"), ("test", "200")):
+        rows += [(f"raw/{sp}/real/{tid}/{f:05d}.png", sp, 0, "real", tid, tid, f) for f in range(4)]
+        rows += [(f"raw/{sp}/DF/{tid}_x/{f:05d}.png", sp, 1, "DF", tid, f"{tid}_x", f) for f in range(4)]
+    return pd.DataFrame(rows, columns=["path", "split", "label", "method", "tid", "video_id", "frame_idx"])
+
+
+def _ok_aug(n_seam=4, n_rep=4, tid="000"):
+    rows = [{"kind": k, "tid": tid, "m0_frac": 0.1, "mask_frac_final": 0.09}
+            for k, n in (("seam", n_seam), ("rep", n_rep)) for _ in range(n)]
+    return pd.DataFrame(rows)
+
+
+@pytest.fixture
+def man_raw_leak():
+    r = _ok_raw()
+    extra = r[r.video_id == "100"].copy()
+    extra["split"] = "test"
+    return pd.concat([r, extra], ignore_index=True)
+
+
+def test_final_checks_ok(cfg):
+    ppf.final_checks(_ok_raw(), _ok_aug(), cfg, {})
+
+
+def test_final_checks_leak(man_raw_leak, cfg):
+    with pytest.raises(ppf.GateError, match="split"):
+        ppf.final_checks(man_raw_leak, _ok_aug(), cfg, {})
+
+
+def test_final_checks_aug_not_train(cfg):
+    with pytest.raises(ppf.GateError, match="train"):
+        ppf.final_checks(_ok_raw(), _ok_aug(tid="200"), cfg, {})
+
+
+def test_final_checks_sha256(tmp_path, cfg):
+    write_splits(cfg.splits_dir, train=[("000", "001")], test=[("200", "201")])
+    hashes = {str(tmp_path / "original/000.mp4"): "ab", str(tmp_path / "Deepfakes/200_201.mp4"): "ab"}
+    with pytest.raises(ppf.GateError, match="sha256"):
+        ppf.final_checks(_ok_raw(), _ok_aug(), cfg, hashes)
+
+
+def test_final_checks_mask_ratio(cfg):
+    aug = _ok_aug()
+    aug["mask_frac_final"] = 0.02
+    with pytest.raises(ppf.GateError, match="mask"):
+        ppf.final_checks(_ok_raw(), aug, cfg, {})
+
+
+def test_final_checks_seam_imbalance(cfg):
+    with pytest.raises(ppf.GateError, match="seam"):
+        ppf.final_checks(_ok_raw(), _ok_aug(n_seam=1, n_rep=4), cfg, {})
+
+
+def test_phash_near_duplicates():
+    rng = np.random.default_rng(0)
+    a = rng.integers(0, 255, (64, 64, 3), dtype=np.uint8)
+    b = rng.integers(0, 255, (64, 64, 3), dtype=np.uint8)
+    ha, hb = ppf.phash64(a), ppf.phash64(b)
+    assert isinstance(ha, np.uint64) and ha == ppf.phash64(a.copy()) and ha != hb
+    got = ppf.near_duplicates({"t/0": ha, "t/1": hb}, {"x/0": ppf.phash64(a.copy())}, 8)
+    assert ("t/0", "x/0", 0) in got and all(h <= 8 for _, _, h in got)
+
+
+def test_celebdf_list_parse(tmp_path):
+    n = iter(range(100))
+
+    def write(s):
+        p = tmp_path / f"l{next(n)}.txt"
+        p.write_text(s, encoding="utf-8")
+        return p
+    ok = "1 Celeb-real/id0_0000.mp4\n0 Celeb-synthesis/id0_id1_0000.mp4\n"  # nhãn file đảo toàn bộ
+    vs = ppf.parse_celebdf_list(write(ok), tmp_path)
+    assert [v.method for v in vs] == ["real", "fake"]
+    assert vs[0].video_id == "Celeb-real__id0_0000" and vs[0].split == "test" and vs[0].tid == vs[0].video_id
+    assert vs[1].path == tmp_path / "Celeb-synthesis/id0_id1_0000.mp4"
+    same = "0 YouTube-real/00001.mp4\n1 Celeb-synthesis/id0_id1_0000.mp4\n"
+    assert [v.method for v in ppf.parse_celebdf_list(write(same), tmp_path)] == ["real", "fake"]
+    with pytest.raises(ValueError):
+        ppf.parse_celebdf_list(write("Celeb-real/x.mp4\n"), tmp_path)
+    with pytest.raises(ValueError):  # nhãn file lẫn lộn
+        ppf.parse_celebdf_list(write("0 Celeb-real/a.mp4\n0 Celeb-synthesis/b.mp4\n"), tmp_path)
+
+
+def test_celebdf_needs_params(synth_ffpp):
+    cfg = ppf.load_config(synth_ffpp.cfg)
+    with pytest.raises(ppf.GateError, match="params"):
+        ppf.run_celebdf(cfg, FakeDet(), limit=None, workers=1, retry_failed=False)
+
+
+# R16: các sửa mang theo
+def test_ffpp_videos_empty_gate(tmp_path):
+    write_splits(tmp_path / "splits", train=[("01", "02")])
+    with pytest.raises(ppf.GateError, match="không tìm thấy video"):
+        ppf.ffpp_videos(make_cfg(tmp_path))
+
+
+def test_val_target_stats_rejects_train(synth_target, cfg):
+    tid, real, fakes, keep, dets = synth_target
+    with pytest.raises(ppf.GateError, match="val"):
+        ppf.val_target_stats(tid, real, fakes, keep, dets, cfg, FakeParser(), real.path)
+
+
+def test_thresholds_nonfinite_gate(cfg):
+    with pytest.raises(ppf.GateError):
+        ppf.thresholds([{"tid": "x", "bg_hist": np.eye(256, dtype=np.int64)[20], "pair_medians": {},
+                         "reenc_median": 0.0, "regions": []}], cfg)
+
+
+def test_read_frames_crop_too_small(synth_video):
+    with pytest.raises(IOError):
+        ppf.read_frames(synth_video, [3], crop={3: (100, 100, 200, 200)})  # frame chỉ 128x128
