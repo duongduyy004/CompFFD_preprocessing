@@ -220,13 +220,16 @@ def test_faces_from_jsons_filters_invalid():
 
 
 class FakeDet:
-    """Detector giả: mặt cố định (100 px, chính diện) cho mọi frame, trừ frame có giá trị xám nằm trong `no_face`."""
+    """Detector giả: mặt cố định (100 px, chính diện), trừ các vị trí trong batch ở `no_face_pos` (trả []).
 
-    def __init__(self, no_face_gray=()):
-        self.no_face_gray = set(no_face_gray)
+    Khóa theo vị trí trong batch (= thứ tự ứng viên) nên không phụ thuộc nội dung frame sau nén codec.
+    """
+
+    def __init__(self, no_face_pos=()):
+        self.no_face_pos = set(no_face_pos)
 
     def detect_batch(self, imgs_bgr):
-        return [[] if int(round(im.mean() / 4)) in self.no_face_gray else [fd()] for im in imgs_bgr]
+        return [[] if k in self.no_face_pos else [fd()] for k in range(len(imgs_bgr))]
 
 
 def test_raw_video_outputs(tmp_path, synth_video, cfg):
@@ -238,24 +241,27 @@ def test_raw_video_outputs(tmp_path, synth_video, cfg):
     assert set(r.dets) == set(r.keep)
     assert r.rows[0]["path"] == f"raw/val/real/071/{r.keep[0]:05d}.png"
     assert cv2.imread(str(tmp_path / r.rows[0]["path"])).shape == (224, 224, 3)
-    assert r.rows[0]["label"] == 0 and r.rows[0]["src_w"] == 128 and r.rows[0]["face_px"] == 100
-    assert abs(r.rows[0]["eye_dist"] - 40.0) < 1e-3
-    # 48 ứng viên, 32 giữ, 16 not_selected -> drop mức frame
-    assert len(r.drops) == 16 and all(d["level"] == "frame" and d["reason"] == "not_selected" for d in r.drops)
+    assert r.rows[0]["label"] == 0 and r.rows[0]["src_w"] == 128
+    assert r.rows[0]["face_px"] == pytest.approx(100.0)
+    assert r.rows[0]["eye_dist"] == pytest.approx(40.0, abs=1e-3)
+    # video sạch: not_selected không phải drop
+    assert r.drops == []
 
 
 def test_raw_video_no_face_drops(tmp_path, synth_video, cfg):
-    # frame 0 (xám 0) không mặt
-    r = ppf.process_raw_video(ppf.Video("071_054", "071", "val", "DF", synth_video), cfg, FakeDet({0}), tmp_path)
-    assert 0 not in r.keep and r.rows[0]["label"] == 1
-    assert any(d["frame_idx"] == 0 and d["reason"] == "no_face" and d["kind"] == "" for d in r.drops)
-    nf = sum(d["reason"] == "no_face" for d in r.drops)  # nén video có thể làm frame sát 0 cũng bị coi là không mặt
-    assert nf >= 1 and sum(d["reason"] == "not_selected" for d in r.drops) == 48 - nf - 32
+    cands = ppf.select_candidates(60, cfg.n_candidates)
+    marked = [0, 5, 20]
+    r = ppf.process_raw_video(ppf.Video("071_054", "071", "val", "DF", synth_video), cfg, FakeDet(marked), tmp_path)
+    want = sorted(cands[k] for k in marked)
+    assert r.rows[0]["label"] == 1
+    assert [d["frame_idx"] for d in r.drops] == want
+    assert all(d["reason"] == "no_face" and d["level"] == "frame" and d["kind"] == "" for d in r.drops)
+    assert not set(want) & set(r.keep) and len(r.keep) == 32
 
 
 def test_raw_video_short_fake(tmp_path, synth_video_10, cfg):  # 10 frame < min_keep
     r = ppf.process_raw_video(ppf.Video("071_054", "071", "val", "DF", synth_video_10), cfg, FakeDet(), tmp_path)
-    assert r.rows == [] and r.drops[-1]["reason"] == "too_few_frames"
+    assert r.rows == [] and r.keep == [] and r.dets == {} and r.drops[-1]["reason"] == "too_few_frames"
     assert r.drops[-1]["level"] == "video" and r.drops[-1]["frame_idx"] == -1
 
 
@@ -263,7 +269,8 @@ def test_raw_video_unreadable(tmp_path, cfg):
     bad = tmp_path / "bad.mp4"
     bad.write_bytes(b"not a video")
     r = ppf.process_raw_video(ppf.Video("1", "1", "train", "real", bad), cfg, FakeDet(), tmp_path)
-    assert r.rows == [] and [d["reason"] for d in r.drops] == ["too_few_frames"]
+    assert r.rows == [] and r.keep == [] and r.dets == {}
+    assert [d["reason"] for d in r.drops] == ["too_few_frames"]
 
 
 def test_raw_video_celebdf(tmp_path, synth_video, cfg):
@@ -274,3 +281,10 @@ def test_raw_video_celebdf(tmp_path, synth_video, cfg):
     assert r.rows[0]["source_dir"] == "Celeb-real" and r.rows[0]["label"] == 0
     assert r.rows[0]["path"].startswith("test/real/Celeb-real__id0_0000/")
     assert (tmp_path / r.rows[0]["path"]).exists()
+
+
+def test_raw_video_celebdf_fake_label(tmp_path, synth_video, cfg):
+    v = ppf.Video("Celeb-synthesis__id0_id1_0000", "id0", "test", "fake", synth_video)
+    r = ppf.process_raw_video(v, cfg, FakeDet(), tmp_path, dataset="celebdf")
+    assert r.rows[0]["label"] == 1 and r.rows[0]["source_dir"] == "Celeb-synthesis"
+    assert r.rows[0]["path"].startswith("test/fake/Celeb-synthesis__id0_id1_0000/")

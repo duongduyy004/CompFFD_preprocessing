@@ -468,7 +468,7 @@ def process_raw_video(v: Video, cfg: Config, det: FaceDetector, out_dir: Path, d
     dets_all = det.detect_batch([frames[i] for i in cands])
     dets_by_idx = {i: d for i, d in zip(cands, dets_all)}
     keep, reasons = select_frames(dets_by_idx, cfg)
-    drops = [_drop(v, i, "frame", r) for i, r in sorted(reasons.items()) if r != "ok"]
+    drops = [_drop(v, i, "frame", r) for i, r in sorted(reasons.items()) if r not in ("ok", "not_selected")]
     if not keep:
         drops.append(_drop(v, -1, "video", "too_few_frames"))
         return RawResult([], drops, [], {})
