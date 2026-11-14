@@ -435,3 +435,64 @@ class BiSeNetParser:
             lab = self.model(t)[0].argmax(1).cpu().numpy().astype(np.uint8)
         return [cv2.resize(l, (im.shape[1], im.shape[0]), interpolation=cv2.INTER_NEAREST)
                 for l, im in zip(lab, imgs_bgr)]
+
+
+# ---------------- Nhánh raw cho một video ----------------
+
+
+class RawResult(NamedTuple):
+    rows: list  # dòng manifest cho từng frame giữ
+    drops: list  # dòng drops (mức frame và mức video)
+    keep: list  # chỉ số frame giữ
+    dets: dict  # frame_idx -> FaceDet, chỉ frame giữ
+
+
+def _drop(v: Video, frame_idx: int, level: str, reason: str) -> dict:
+    return {"level": level, "split": v.split, "method": v.method, "tid": v.tid, "video_id": v.video_id,
+            "frame_idx": frame_idx, "kind": "", "reason": reason}
+
+
+def process_raw_video(v: Video, cfg: Config, det: FaceDetector, out_dir: Path, dataset: str = "ffpp") -> RawResult:
+    """Nhánh raw: đếm frame của chính video, 48 ứng viên, chọn frame, crop bbox của chính frame, lưu 224.
+
+    `out_dir` là gốc dataset. FF++: raw/{split}/{method}/{video_id}/{f:05d}.png;
+    Celeb-DF: test/{real|fake}/{video_id}/{f:05d}.png. `path` trong row là posix tương đối so với out_dir.
+    """
+    out_dir = Path(out_dir)
+    try:
+        n = count_frames(v.path)
+        cands = select_candidates(n, cfg.n_candidates)
+        frames = read_frames(v.path, cands)
+    except (IOError, IndexError):
+        return RawResult([], [_drop(v, -1, "video", "too_few_frames")], [], {})
+    dets_all = det.detect_batch([frames[i] for i in cands])
+    dets_by_idx = {i: d for i, d in zip(cands, dets_all)}
+    keep, reasons = select_frames(dets_by_idx, cfg)
+    drops = [_drop(v, i, "frame", r) for i, r in sorted(reasons.items()) if r != "ok"]
+    if not keep:
+        drops.append(_drop(v, -1, "video", "too_few_frames"))
+        return RawResult([], drops, [], {})
+    celeb = dataset == "celebdf"
+    rel_dir = Path("test") / v.method / v.video_id if celeb else Path("raw") / v.split / v.method / v.video_id
+    rows, kept = [], {}
+    for f in keep:
+        img = frames[f]
+        H, W = img.shape[:2]
+        main, _ = judge_face(dets_by_idx[f], cfg)
+        x0, y0, x1, y1 = crop_box(main.box, W, H, cfg)
+        rel = rel_dir / f"{f:05d}.png"
+        save_224(out_dir / rel, img[y0:y1, x0:x1], size=cfg.save_size)
+        bx0, by0, bx1, by1 = (float(t) for t in main.box[:4])
+        row = {"path": rel.as_posix()}
+        if celeb:
+            row.update(label=0 if v.method == "real" else 1, source_dir=v.video_id.split("__", 1)[0])
+        else:
+            row.update(split=v.split, label=0 if v.method == "real" else 1, method=v.method, tid=v.tid)
+        row.update(video_id=v.video_id, frame_idx=f, crop_x0=x0, crop_y0=y0, crop_x1=x1, crop_y1=y1,
+                   src_w=W, src_h=H, det_score=float(main.score), face_px=min(bx1 - bx0, by1 - by0),
+                   yaw=_yaw_deg(main.kps))
+        if not celeb:
+            row["eye_dist"] = float(np.linalg.norm(main.kps[1] - main.kps[0]))
+        rows.append(row)
+        kept[f] = main
+    return RawResult(rows, drops, list(keep), kept)

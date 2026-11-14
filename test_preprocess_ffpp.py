@@ -96,16 +96,15 @@ def cfg(tmp_path):
     return make_cfg(tmp_path)
 
 
-@pytest.fixture
-def synth_video(tmp_path):
-    """Video 60 frame 32x32; frame i có giá trị xám = 4*i (đủ margin chịu nén)."""
+def _write_synth(path_stem: Path, n: int, size: int = 128):
+    """Video n frame size x size; frame i có giá trị xám = 4*i (đủ margin chịu nén)."""
     for ext, fourcc in (("mp4", "mp4v"), ("avi", "MJPG")):
-        p = tmp_path / f"synth.{ext}"
-        w = cv2.VideoWriter(str(p), cv2.VideoWriter_fourcc(*fourcc), 10, (32, 32))
+        p = path_stem.with_suffix("." + ext)
+        w = cv2.VideoWriter(str(p), cv2.VideoWriter_fourcc(*fourcc), 10, (size, size))
         if not w.isOpened():
             continue
-        for i in range(60):
-            w.write(np.full((32, 32, 3), 4 * i, np.uint8))
+        for i in range(n):
+            w.write(np.full((size, size, 3), 4 * i, np.uint8))
         w.release()
         cap = cv2.VideoCapture(str(p))
         ok = cap.isOpened() and cap.grab()
@@ -113,6 +112,18 @@ def synth_video(tmp_path):
         if ok:
             return p
     pytest.skip("OpenCV build không ghi/đọc được video tổng hợp")
+
+
+@pytest.fixture
+def synth_video(tmp_path):
+    """Video 60 frame 128x128 (đủ chứa mặt giả 100 px)."""
+    return _write_synth(tmp_path / "synth", 60)
+
+
+@pytest.fixture
+def synth_video_10(tmp_path):
+    """Video 10 frame, ít hơn min_keep."""
+    return _write_synth(tmp_path / "synth10", 10)
 
 
 def fd(w=100, h=100, x=10, y=10, yaw_off=0.0, score=0.99):
@@ -206,3 +217,59 @@ def test_faces_from_jsons_filters_invalid():
     got = ppf._faces_from_jsons(items)
     assert len(got) == 1 and got[0].kps.shape == (5, 2) and got[0].box.tolist() == [10, 20, 110, 140]
     assert ppf._faces_from_jsons([]) == [] and ppf._faces_from_jsons(None) == []
+
+
+class FakeDet:
+    """Detector giả: mặt cố định (100 px, chính diện) cho mọi frame, trừ frame có giá trị xám nằm trong `no_face`."""
+
+    def __init__(self, no_face_gray=()):
+        self.no_face_gray = set(no_face_gray)
+
+    def detect_batch(self, imgs_bgr):
+        return [[] if int(round(im.mean() / 4)) in self.no_face_gray else [fd()] for im in imgs_bgr]
+
+
+def test_raw_video_outputs(tmp_path, synth_video, cfg):
+    r = ppf.process_raw_video(ppf.Video("071", "071", "val", "real", synth_video), cfg, FakeDet(), tmp_path)
+    assert len(r.keep) == 32 and len(r.rows) == 32
+    assert set(r.rows[0]) == {"path", "split", "label", "method", "tid", "video_id", "frame_idx",
+                              "crop_x0", "crop_y0", "crop_x1", "crop_y1", "src_w", "src_h", "det_score",
+                              "face_px", "yaw", "eye_dist"}
+    assert set(r.dets) == set(r.keep)
+    assert r.rows[0]["path"] == f"raw/val/real/071/{r.keep[0]:05d}.png"
+    assert cv2.imread(str(tmp_path / r.rows[0]["path"])).shape == (224, 224, 3)
+    assert r.rows[0]["label"] == 0 and r.rows[0]["src_w"] == 128 and r.rows[0]["face_px"] == 100
+    assert abs(r.rows[0]["eye_dist"] - 40.0) < 1e-3
+    # 48 ứng viên, 32 giữ, 16 not_selected -> drop mức frame
+    assert len(r.drops) == 16 and all(d["level"] == "frame" and d["reason"] == "not_selected" for d in r.drops)
+
+
+def test_raw_video_no_face_drops(tmp_path, synth_video, cfg):
+    # frame 0 (xám 0) không mặt
+    r = ppf.process_raw_video(ppf.Video("071_054", "071", "val", "DF", synth_video), cfg, FakeDet({0}), tmp_path)
+    assert 0 not in r.keep and r.rows[0]["label"] == 1
+    assert any(d["frame_idx"] == 0 and d["reason"] == "no_face" and d["kind"] == "" for d in r.drops)
+    assert sum(d["reason"] == "not_selected" for d in r.drops) == 15  # 47 ok - 32 giữ
+
+
+def test_raw_video_short_fake(tmp_path, synth_video_10, cfg):  # 10 frame < min_keep
+    r = ppf.process_raw_video(ppf.Video("071_054", "071", "val", "DF", synth_video_10), cfg, FakeDet(), tmp_path)
+    assert r.rows == [] and r.drops[-1]["reason"] == "too_few_frames"
+    assert r.drops[-1]["level"] == "video" and r.drops[-1]["frame_idx"] == -1
+
+
+def test_raw_video_unreadable(tmp_path, cfg):
+    bad = tmp_path / "bad.mp4"
+    bad.write_bytes(b"not a video")
+    r = ppf.process_raw_video(ppf.Video("1", "1", "train", "real", bad), cfg, FakeDet(), tmp_path)
+    assert r.rows == [] and [d["reason"] for d in r.drops] == ["too_few_frames"]
+
+
+def test_raw_video_celebdf(tmp_path, synth_video, cfg):
+    v = ppf.Video("Celeb-real__id0_0000", "id0", "test", "real", synth_video)
+    r = ppf.process_raw_video(v, cfg, FakeDet(), tmp_path, dataset="celebdf")
+    assert set(r.rows[0]) == {"path", "label", "source_dir", "video_id", "frame_idx", "crop_x0", "crop_y0",
+                              "crop_x1", "crop_y1", "src_w", "src_h", "det_score", "face_px", "yaw"}
+    assert r.rows[0]["source_dir"] == "Celeb-real" and r.rows[0]["label"] == 0
+    assert r.rows[0]["path"].startswith("test/real/Celeb-real__id0_0000/")
+    assert (tmp_path / r.rows[0]["path"]).exists()
