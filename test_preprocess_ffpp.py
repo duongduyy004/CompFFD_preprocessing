@@ -799,7 +799,7 @@ def test_e2e_synthetic(tmp_path, synth_ffpp):
     assert set(aug.kind) == {"rep", "seam"} and len(raw) == 72 * 8
     params = json.loads((tmp_path / "ffpp/params.json").read_text())
     assert params["tau"] > 0 and params["n_val_targets"] == 4
-    assert {"config", "config_sha256", "versions", "git_commit", "fallback"} <= set(params)
+    assert {"config", "config_sha256", "stamp_sha256", "versions", "git_commit", "fallback"} <= set(params)
     assert params["versions"]["torch"] is None or isinstance(params["versions"]["torch"], str)
     assert (tmp_path / "ffpp/drops.parquet").exists() and (tmp_path / "ffpp/summary_grid.png").exists()
     summ = (tmp_path / "ffpp/summary.md").read_text(encoding="utf-8")
@@ -970,16 +970,16 @@ def _done_json(p: Path) -> dict:
 
 def test_is_done_stamp(tmp_path):
     d = tmp_path / "x.done"
-    st = {"config_sha256": "a", "params_sha256": "b"}
+    st = {"stamp_sha256": "a", "params_sha256": "b"}
     assert not ppf._is_done(d, st)  # thiếu
     d.write_text("ok\n", encoding="utf-8")
     assert not ppf._is_done(d, st)  # định dạng cũ
     d.write_text("", encoding="utf-8")
     assert not ppf._is_done(d, st)  # rỗng
-    d.write_text(json.dumps({"config_sha256": "a", "params_sha256": "c"}), encoding="utf-8")
+    d.write_text(json.dumps({"stamp_sha256": "a", "params_sha256": "c"}), encoding="utf-8")
     assert not ppf._is_done(d, st)  # params lệch
     d.write_text(json.dumps(st), encoding="utf-8")
-    assert ppf._is_done(d, st) and ppf._is_done(d, {"config_sha256": "a"})
+    assert ppf._is_done(d, st) and ppf._is_done(d, {"stamp_sha256": "a"})
 
 
 def test_params_change_rebuilds_train(tmp_path, synth_ffpp):
@@ -1010,14 +1010,14 @@ def test_config_change_invalidates(tmp_path, synth_ffpp):
     assert _run(synth_ffpp) == 0
     ff = tmp_path / "ffpp"
     with open(synth_ffpp.cfg, "a", encoding="utf-8") as fh:
-        fh.write("phash_max_hamming: 7\n")
+        fh.write("crop_margin_w: 0.13\n")  # trường ảnh hưởng nội dung (hộp crop)
     stray = ff / "raw/test/real/200/09999.png"
     ppf.save_224(stray, np.zeros((10, 10, 3), np.uint8))
     assert _run(synth_ffpp) == 0
-    sha = json.loads((ff / "params.json").read_text())["config_sha256"]
-    assert sha == ppf.config_sha256(ppf.load_config(synth_ffpp.cfg))
+    sha = json.loads((ff / "params.json").read_text())["stamp_sha256"]
+    assert sha == ppf.stamp_sha256(ppf.load_config(synth_ffpp.cfg))
     dones = list((ff / "_state").rglob("*.done")) + list((tmp_path / "celebdf/_state").rglob("*.done"))
-    assert len(dones) == 12 + 2 and all(_done_json(d)["config_sha256"] == sha for d in dones)
+    assert len(dones) == 12 + 2 and all(_done_json(d)["stamp_sha256"] == sha for d in dones)
     assert not stray.exists()
 
 
@@ -1045,3 +1045,20 @@ def test_thresholds_streaming_equal(tmp_path, stats_synth, cfg):
         paths.append(p)
     assert ppf.load_valstats(paths[0], regions=False)["regions"] == []
     assert ppf.thresholds_from_files(paths, cfg) == ppf.thresholds(stats, cfg)
+
+
+def test_excluded_config_change_keeps_units(tmp_path, synth_ffpp):
+    # lần 1 không có Celeb-DF; lần 2 bật celebdf_root và đổi phash_max_hamming → không đơn vị FF++ nào chạy lại
+    lines = synth_ffpp.cfg.read_text(encoding="utf-8").splitlines()
+    synth_ffpp.cfg.write_text("\n".join(x for x in lines if not x.startswith("celebdf_root")) + "\n", encoding="utf-8")
+    assert _run(synth_ffpp) == 0
+    ff = tmp_path / "ffpp"
+    assert not (tmp_path / "celebdf").exists()
+    before = {d: (d.stat().st_mtime_ns, d.read_bytes()) for d in (ff / "_state").rglob("*.done")}
+    assert len(before) == 12
+    synth_ffpp.cfg.write_text("\n".join(lines) + "\nphash_max_hamming: 7\n", encoding="utf-8")
+    assert _run(synth_ffpp) == 0
+    after = {d: (d.stat().st_mtime_ns, d.read_bytes()) for d in (ff / "_state").rglob("*.done")}
+    assert after == before  # .done giữ nguyên (không chạy lại)
+    assert (tmp_path / "celebdf/manifest.parquet").exists()
+    assert ppf.STAMP_EXCLUDE <= {f.name for f in dataclasses.fields(ppf.Config)}

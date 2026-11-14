@@ -1298,14 +1298,33 @@ def config_sha256(cfg: Config) -> str:
     return _sha_json(config_json(cfg))
 
 
+# R18: trường KHÔNG vào stamp của `.done` (không đổi nội dung đầu ra của một đơn vị):
+STAMP_EXCLUDE = frozenset({
+    "device",               # chỉ chọn thiết bị chạy model, không đổi luật xử lý
+    "celebdf_root",         # chỉ bật/tắt Bước 7; không ảnh hưởng đơn vị FF++
+    "data_root",            # vị trí dữ liệu nguồn (chuyển ổ đĩa không đổi nội dung; trùng nội dung kiểm bằng SHA-256)
+    "out_root",             # vị trí đầu ra (đường dẫn trong manifest là tương đối)
+    "splits_dir",           # vị trí file split; nội dung split được kiểm lại mỗi lần chạy (ffpp_videos, final_checks)
+    "seam_balance_max",     # chỉ là ngưỡng chốt kiểm sau gộp
+    "mask_keep_ratio_min",  # chỉ là ngưỡng chốt kiểm sau gộp
+    "phash_max_hamming",    # chỉ dùng cho báo cáo pHash trong summary
+})
+# fallback_max, min_mask_frac_grid vẫn ở trong: chúng quyết định params, đơn vị train còn stamp thêm params_sha256.
+
+
+def stamp_sha256(cfg: Config) -> str:
+    """SHA-256 của các trường Config ảnh hưởng nội dung đầu ra (mọi trường trừ STAMP_EXCLUDE)."""
+    return _sha_json({k: v for k, v in config_json(cfg).items() if k not in STAMP_EXCLUDE})
+
+
 def params_sha256(params: dict) -> str:
     """SHA-256 của JSON chuẩn (sort_keys) chỉ gồm các khóa ngưỡng dùng cho aug."""
     return _sha_json({k: params[k] for k in THRESH_KEYS})
 
 
 def _stamp(cfg: Config, params: dict | None = None) -> dict:
-    """Nội dung `.done` (R17): config_sha256; đơn vị train thêm params_sha256."""
-    d = {"config_sha256": config_sha256(cfg)}
+    """Nội dung `.done` (R17/R18): stamp_sha256; đơn vị train thêm params_sha256."""
+    d = {"stamp_sha256": stamp_sha256(cfg)}
     if params is not None:
         d["params_sha256"] = params_sha256(params)
     return d
@@ -1564,6 +1583,7 @@ def build_params(valstat_paths: list, cfg: Config) -> dict:
     """Ngưỡng (streaming qua các npz val) + config, hash, phiên bản, commit."""
     th = thresholds_from_files(valstat_paths, cfg)
     return {**th, "config": config_json(cfg), "config_sha256": config_sha256(cfg),
+            "stamp_sha256": stamp_sha256(cfg),
             "versions": _versions(), "git_commit": _git_commit()}
 
 
