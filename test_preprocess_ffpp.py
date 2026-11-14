@@ -186,3 +186,23 @@ def test_read_frames_sequential(synth_video):
         assert abs(int(fr[i].mean()) - 4 * i) <= 6
     with pytest.raises(IndexError):
         ppf.read_frames(synth_video, [60])
+
+
+def test_adapters_exist_without_torch():
+    assert callable(getattr(ppf.RetinaFaceSBI, "detect_batch"))
+    assert callable(getattr(ppf.BiSeNetParser, "parse"))
+    assert ppf.FACE >= ppf.EYES | ppf.NOSE | ppf.MOUTH
+    assert ppf.OCCLUDERS == {6, 17, 18}
+
+
+def test_faces_from_jsons_filters_invalid():
+    lm = [[1, 2], [3, 4], [5, 6], [7, 8], [9, 10]]
+    items = [
+        {"bbox": [10, 20, 110, 140], "score": 0.99, "landmarks": lm},
+        {"bbox": [], "score": 0.9, "landmarks": lm},
+        {"bbox": [1, 2, 3, 4], "score": -1, "landmarks": lm},
+        {"score": 0.9, "landmarks": lm},
+    ]
+    got = ppf._faces_from_jsons(items)
+    assert len(got) == 1 and got[0].kps.shape == (5, 2) and got[0].box.tolist() == [10, 20, 110, 140]
+    assert ppf._faces_from_jsons([]) == [] and ppf._faces_from_jsons(None) == []

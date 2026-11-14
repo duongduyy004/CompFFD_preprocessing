@@ -342,3 +342,96 @@ def save_224(path: Path, img: np.ndarray, nearest: bool = False, size: int = 224
     finally:
         if tmp.exists():
             tmp.unlink()
+
+
+# ---------------- Adapter GPU (chỉ chạy trên máy có torch) ----------------
+# Mọi import nặng nằm trong __init__/method để `import preprocess_ffpp` chạy được khi không có torch.
+# Trạng thái: chưa chạy thử (không có torch/retinaface/facexlib trên máy local).
+
+
+def _faces_from_jsons(items) -> list[FaceDet]:
+    """Đổi một kết quả `predict_jsons` thành list[FaceDet]; bỏ phần tử bbox rỗng/thiếu hoặc score < 0.
+
+    Đầu ra của thư viện khi không có mặt CHƯA KIỂM CHỨNG (có thể là [] hoặc một dict bbox=[], score=-1)
+    nên xử lý phòng thủ cả hai dạng.
+    """
+    out: list[FaceDet] = []
+    for it in items or []:
+        bbox = it.get("bbox") if isinstance(it, dict) else None
+        if bbox is None or len(bbox) < 4:
+            continue
+        score = float(it.get("score", -1.0))
+        if score < 0:
+            continue
+        lm = it.get("landmarks")
+        if lm is None or len(lm) < 5:
+            continue
+        out.append(FaceDet(np.asarray(bbox[:4], np.float32), score, np.asarray(lm[:5], np.float32).reshape(5, 2)))
+    return out
+
+
+class RetinaFaceSBI:
+    """RetinaFace đúng như SelfBlendedImages (package `retinaface-pytorch`), KHÔNG dùng facexlib.
+
+    `get_model("resnet50_2020-07-20", max_size=2048, device=device)`.
+    Thứ tự 5 landmark (mắt trái, mắt phải, mũi, mép trái, mép phải) CHƯA KIỂM CHỨNG: kiểm ở smoke.
+    Thư viện dự đoán từng ảnh một nên `detect_batch` lặp từng ảnh (hành vi batch chưa kiểm chứng).
+    """
+
+    def __init__(self, device: str = "cuda"):
+        from retinaface.pre_trained_models import get_model  # noqa: import muộn
+
+        self.device = device
+        self.model = get_model("resnet50_2020-07-20", max_size=2048, device=device)
+        self.model.eval()
+
+    def detect_batch(self, imgs_bgr: list) -> list[list[FaceDet]]:
+        import torch
+
+        res = []
+        with torch.no_grad():
+            for im in imgs_bgr:
+                rgb = np.ascontiguousarray(im[:, :, ::-1])
+                res.append(_faces_from_jsons(self.model.predict_jsons(rgb)))
+        return res
+
+
+# Nguồn: compsynth_ff/parsing.py (git show 7b8df72). Nhãn CelebAMask-HQ 19 lớp:
+# 0 nền, 1 skin, 2 l_brow, 3 r_brow, 4 l_eye, 5 r_eye, 6 eye_g, 7 l_ear, 8 r_ear, 9 ear_r, 10 nose,
+# 11 mouth, 12 u_lip, 13 l_lip, 14 neck, 15 neck_l, 16 cloth, 17 hair, 18 hat.
+# Thứ tự nhãn của facexlib bisenet CHƯA KIỂM CHỨNG; kiểm ở smoke.
+FACE = {1, 2, 3, 4, 5, 10, 11, 12, 13}
+EYES = {2, 3, 4, 5}
+NOSE = {10}
+MOUTH = {11, 12, 13}
+OCCLUDERS = {6, 17, 18}
+
+
+class FaceParser(Protocol):
+    def parse(self, imgs_bgr: list) -> list[np.ndarray]: ...
+
+
+class BiSeNetParser:
+    """BiSeNet (facexlib), chép từ compsynth_ff/parsing.py: resize 512, nearest về cỡ ảnh vào."""
+
+    def __init__(self, device: str = "cuda"):
+        from facexlib.parsing import init_parsing_model  # noqa: import muộn
+
+        self.device = device
+        self.model = init_parsing_model(model_name="bisenet", device=device)
+        self.model.eval()
+
+    def parse(self, imgs_bgr: list) -> list[np.ndarray]:
+        import torch
+
+        mean = np.array([0.485, 0.456, 0.406], np.float32)
+        std = np.array([0.229, 0.224, 0.225], np.float32)
+        batch = []
+        for im in imgs_bgr:
+            x = cv2.resize(im, (512, 512), interpolation=cv2.INTER_LINEAR)[:, :, ::-1].astype(np.float32) / 255.0
+            batch.append(((x - mean) / std).transpose(2, 0, 1))
+        with torch.no_grad():
+            t = torch.from_numpy(np.stack(batch)).to(self.device)
+            lab = self.model(t)[0].argmax(1).cpu().numpy().astype(np.uint8)
+        return [cv2.resize(l, (im.shape[1], im.shape[0]), interpolation=cv2.INTER_NEAREST)
+                for l, im in zip(lab, imgs_bgr)]
