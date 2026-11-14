@@ -193,8 +193,20 @@ def count_frames(path: Path) -> int:
     return n
 
 
-def read_frames(path: Path, indices: Sequence[int]) -> dict[int, np.ndarray]:
-    """Đọc các frame theo chỉ số, tuần tự (chỉ decode frame cần lấy). Chỉ số vượt độ dài -> IndexError."""
+def frame_size(path: Path) -> tuple[int, int]:
+    """(W, H) của video theo thuộc tính của capture (không decode)."""
+    cap = _open(path)
+    try:
+        return int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    finally:
+        cap.release()
+
+
+def read_frames(path: Path, indices: Sequence[int], crop: dict | None = None) -> dict[int, np.ndarray]:
+    """Đọc các frame theo chỉ số, tuần tự (chỉ decode frame cần lấy). Chỉ số vượt độ dài -> IndexError.
+
+    `crop` (tùy chọn): idx -> (x0, y0, x1, y1); chỉ số có trong crop thì lưu bản copy của
+    frame[y0:y1, x0:x1] thay vì cả frame (giảm bộ nhớ đỉnh). Mặc định giữ nguyên hành vi cũ."""
     want = sorted(set(int(i) for i in indices))
     out: dict[int, np.ndarray] = {}
     if not want:
@@ -209,6 +221,9 @@ def read_frames(path: Path, indices: Sequence[int]) -> dict[int, np.ndarray]:
                 ok, fr = cap.retrieve()
                 if not ok:
                     raise IOError(f"Không giải mã được frame {i} của {path}")
+                if crop is not None and i in crop:
+                    x0, y0, x1, y1 = crop[i]
+                    fr = fr[y0:y1, x0:x1].copy()
                 out[i] = fr
                 k += 1
             i += 1
@@ -947,8 +962,23 @@ def _adrop(real: Video, frame_idx: int, level: str, kind: str, reason: str, meth
 
 
 def _median_bg(de: np.ndarray, bg: np.ndarray) -> float:
-    """Median ΔE trên nền; nền rỗng → 0 (không có bằng chứng lệch)."""
-    return float(np.median(de[bg])) if bg.any() else 0.0
+    """Median ΔE trên nền (người gọi phải bảo đảm bg không rỗng; nền rỗng → inf)."""
+    return float(np.median(de[bg])) if bg.any() else float("inf")
+
+
+def _read_cropped(path: Path, need: dict) -> dict:
+    """need: idx -> list hộp. Đọc một lượt, mỗi idx lưu crop hợp của các hộp: idx -> (hộp_hợp, mảng)."""
+    ub = {i: (min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs))
+          for i, bs in need.items()}
+    fr = read_frames(path, list(need), crop=ub)
+    return {i: (ub[i], fr[i]) for i in need}
+
+
+def _view(store: dict, idx: int, box) -> np.ndarray:
+    """Cắt hộp `box` (toạ độ frame gốc) từ crop hợp đã lưu của chỉ số idx."""
+    (ux0, uy0, _, _), arr = store[idx]
+    x0, y0, x1, y1 = box
+    return arr[y0 - uy0:y1 - uy0, x0 - ux0:x1 - ux0]
 
 
 def _build_mask(parse_real, parse_other, real_crop, other_crop, eye_dist, s, rng, cfg, params):
@@ -989,7 +1019,11 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     """Nhánh tăng cường cho một target train (file chốt, bước 3-5). Trả (rows manifest_aug, drops).
 
     `keep`/`dets` của video real; `out_dir` là gốc dataset (out_root/ffpp). Mỗi video chỉ đọc một lượt tuần tự.
-    Mọi xử lý ở độ phân giải gốc của crop; chỉ save_224 mới resize.
+    Mọi xử lý ở độ phân giải gốc của crop; chỉ save_224 mới resize. Chỉ crop ngữ cảnh được giữ trong bộ nhớ.
+
+    Ghi chú cột: `m0_frac` tính SAU erode; `tries` chỉ đếm ứng viên δ nằm trong khung; với seam, `method` = m'
+    (nguồn hình dạng mask, label vẫn là REAL). Frame có nền rỗng bị bỏ qua khi kiểm lag/misaligned và làm
+    ứng viên seam bị loại (de_bg = inf). Lý do "no_usable_method" (U_f rỗng) là phần mở rộng được chấp nhận (R13).
     """
     if real.split != "train":
         raise GateError(f"build_aug_target chỉ chạy cho target thuộc train, nhận split={real.split!r} (tid={tid})")
@@ -1015,38 +1049,48 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
                 lst.append(d)
         rng_s[f], cands[f] = rng, lst
 
-    # một lượt đọc mỗi video
-    real_fr = read_frames(real.path, set(keep) | {f + d for f in keep for d in cands[f]})
-    fake_fr = {}
-    for m in methods:
-        n_m = count_frames(fakes[m].path)
-        fake_fr[m] = read_frames(fakes[m].path, {f + sh for f in keep for sh in range(-L, L + 1)
-                                                 if 0 <= f + sh < n_m})
-
-    # hình học và nền từng frame keep
+    # hộp crop biết trước từ dets: chỉ giữ crop ngữ cảnh của từng (video, chỉ số) cần dùng, không giữ cả frame
+    W, H = frame_size(real.path)
     geo = {}
     for f in keep:
-        img = real_fr[f]
-        H, W = img.shape[:2]
         box = crop_box(dets[f].box, W, H, cfg)
         cbox = ctx_box(box, W, H, cfg.ctx_scale)
         eye = float(np.linalg.norm(np.asarray(dets[f].kps[1], float) - np.asarray(dets[f].kps[0], float)))
-        bg = background_mask(face_hull(parser.parse([_crop(img, cbox)])[0]), cfg)
-        geo[f] = (box, cbox, eye, scale_px(eye, cfg), bg)
+        geo[f] = (box, cbox, eye, scale_px(eye, cfg))
 
-    # lệch pha (lag) / misaligned theo method
+    # một lượt đọc mỗi video; một chỉ số có thể cần nhiều cbox (của các f khác nhau) nên lưu hộp hợp
+    real_need: dict = {}
+    for f in keep:
+        for i in [f] + [f + d for d in cands[f]]:
+            real_need.setdefault(i, []).append(geo[f][1])
+    real_st = _read_cropped(real.path, real_need)
+    fake_st = {}
+    for m in methods:
+        n_m = count_frames(fakes[m].path)
+        need: dict = {}
+        for f in keep:
+            for sh in range(-L, L + 1):
+                if 0 <= f + sh < n_m:
+                    need.setdefault(f + sh, []).append(geo[f][1])
+        fake_st[m] = _read_cropped(fakes[m].path, need)
+
+    # nền từng frame keep (parse crop ngữ cảnh của real)
+    bgs = {f: background_mask(face_hull(parser.parse([_view(real_st, f, geo[f][1])])[0]), cfg) for f in keep}
+
+    # lệch pha (lag) / misaligned theo method; frame có nền rỗng bị bỏ qua (như val_target_stats)
     dropped = set()
     for m in methods:
         e0, flags = [], []
         for f in keep:
-            if f not in fake_fr[m]:
+            if f not in fake_st[m] or not bgs[f].any():
                 continue
-            box, cbox, eye, s, bg = geo[f]
-            rc = _crop(real_fr[f], cbox)
+            box, cbox, eye, s = geo[f]
+            bg = bgs[f]
+            rc = _view(real_st, f, cbox)
             e = np.full(2 * L + 1, np.inf)
             for sh in range(-L, L + 1):
-                if f + sh in fake_fr[m]:
-                    e[sh + L] = _median_bg(delta_e(rc, _crop(fake_fr[m][f + sh], cbox), cfg.de_blur_sigma), bg)
+                if f + sh in fake_st[m]:
+                    e[sh + L] = _median_bg(delta_e(rc, _view(fake_st[m], f + sh, cbox), cfg.de_blur_sigma), bg)
             flags.append(frame_lagged(e, cfg.lag_margin))
             e0.append(e[L])
         if pair_lagged(flags, cfg.lag_frac):
@@ -1059,13 +1103,14 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     # từng frame: seam trước, rồi rep
     base = Path("aug") / "train"
     for f in keep:
-        box, cbox, eye, s, bg = geo[f]
-        rc = _crop(real_fr[f], box)
-        U = [m for m in methods if f in fake_fr[m] and m not in dropped]
+        box, cbox, eye, s = geo[f]
+        bg = bgs[f]
+        rc = _view(real_st, f, box)
+        U = [m for m in methods if f in fake_st[m] and m not in dropped]
         if not U:
             drops.append(_adrop(real, f, "frame", "seam", "no_usable_method"))
             continue
-        fcrops = [_crop(fake_fr[m][f], box) for m in U]
+        fcrops = [_view(fake_st[m], f, box) for m in U]
         parsed = parser.parse([rc] + fcrops)  # một lần gọi cho real và mọi fake của frame
         parse_real, pf, fc = parsed[0], dict(zip(U, parsed[1:])), dict(zip(U, fcrops))
 
@@ -1075,15 +1120,16 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
         seam_fail = sres if isinstance(sres, str) else None
         nb_info = None
         if seam_fail is None:
-            real_ctx = _crop(real_fr[f], cbox)
+            real_ctx = _view(real_st, f, cbox)
             tries = 0
             for d in cands[f]:
                 tries += 1
-                nb = real_fr[f + d]
-                de_bg = _median_bg(delta_e(real_ctx, _crop(nb, cbox), cfg.de_blur_sigma), bg)
+                # nền rỗng → de_bg = inf → ứng viên bị loại
+                de_bg = (_median_bg(delta_e(real_ctx, _view(real_st, f + d, cbox), cfg.de_blur_sigma), bg)
+                         if bg.any() else float("inf"))
                 if de_bg > params["seam_bg_thr"]:
                     continue
-                nb_crop = _crop(nb, box)
+                nb_crop = _view(real_st, f + d, box)
                 parse_nb = parser.parse([nb_crop])[0]
                 geo_min = min(geo_iou(parse_real, parse_nb, r, eye) for r in sres["regs"])
                 if geo_min >= cfg.geo_iou_min:

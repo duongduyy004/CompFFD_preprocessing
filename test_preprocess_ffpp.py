@@ -619,7 +619,7 @@ def _write_mouth_video(path: Path, n: int, shift: int = 0, rect: bool = True, si
     return path
 
 
-PARAMS_SYNTH = {"tau": 2.0, "misaligned_thr": 5.0, "seam_bg_thr": 1000.0, "min_mask_frac": 0.0005}
+PARAMS_SYNTH = {"tau": 2.0, "misaligned_thr": 5.0, "seam_bg_thr": 1000.0, "min_mask_frac": 0.005}
 FAKE_METHODS = ("DF", "F2F", "FS", "NT", "FSh")
 
 
@@ -638,7 +638,12 @@ def test_aug_target_counts(tmp_path, synth_target, cfg):
     rows, drops = ppf.build_aug_target(*synth_target, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
     reps = [r for r in rows if r["kind"] == "rep"]
     seams = [r for r in rows if r["kind"] == "seam"]
-    assert len(seams) == len(keep) and len(reps) == 5 * len(keep)
+    fd_ = [d for d in drops if d["kind"] == "rep" and d["level"] == "frame"]
+    assert {d["reason"] for d in fd_} <= {"small_mask", "no_mask"}
+    assert len(reps) + len(fd_) == 5 * len(keep)  # mẫu rep không mất âm thầm
+    for d in fd_:  # mẫu bị bỏ thì không có file rep trên đĩa
+        assert not (tmp_path / "o" / "aug" / "train" / "rep" / d["method"] / "071" / f"{d['frame_idx']:05d}.png").exists()
+    assert len(seams) + len([d for d in drops if d["kind"] == "seam"]) == len(keep)
     assert all(r["label"] == 1 for r in reps) and all(r["label"] == 0 for r in seams)
     assert all(5 <= abs(r["delta"]) <= 10 and 1 <= r["tries"] <= 4 for r in seams)
     assert all(r["delta"] == 0 and np.isnan(r["de_bg"]) for r in reps)
@@ -669,7 +674,9 @@ def test_aug_lag_detected(tmp_path, synth_target, cfg):
     vd = [d for d in drops if d["level"] == "video"]
     assert [(d["method"], d["reason"], d["frame_idx"], d["kind"]) for d in vd] == [("NT", "lag", -1, "rep")]
     assert not [r for r in rows if r["method"] == "NT" and r["kind"] == "rep"]
-    assert len([r for r in rows if r["kind"] == "rep"]) == 4 * len(keep)
+    nrep = len([r for r in rows if r["kind"] == "rep"])
+    nfd = len([d for d in drops if d["kind"] == "rep" and d["level"] == "frame"])
+    assert nrep + nfd == 4 * len(keep)
 
 
 def test_aug_deterministic(tmp_path, synth_target, cfg):
@@ -693,3 +700,28 @@ def test_seam_balance_synthetic():  # TEST BẮT BUỘC 3
     f = ppf.seam_fraction(raw, aug)
     assert abs(f["real"] - f["fake"]) < 1e-9
     assert ppf.seam_fraction({"real": 0, "fake": 0}, {"seam": 0, "rep": 0}) == {"real": 0.0, "fake": 0.0}
+
+
+class _EmptyBgParser(FakeParser):
+    """Lời gọi một ảnh (crop ngữ cảnh) trả toàn nhãn mặt → hull phủ hết → nền rỗng."""
+
+    def parse(self, imgs_bgr):
+        if len(imgs_bgr) == 1:
+            return [np.ones(im.shape[:2], np.uint8) for im in imgs_bgr]
+        return super().parse(imgs_bgr)
+
+
+def test_aug_empty_background_fails_seam(tmp_path, synth_target, cfg):
+    rows, drops = ppf.build_aug_target(*synth_target, cfg, _EmptyBgParser(), PARAMS_SYNTH, tmp_path / "o")
+    assert rows == []
+    reasons = {d["reason"] for d in drops}
+    assert reasons >= {"no_neighbor", "no_seam_pair"}
+    assert not [d for d in drops if d["level"] == "video"]  # không method nào bị bỏ vì lag/misaligned
+
+
+def test_read_frames_crop(synth_video):
+    full = ppf.read_frames(synth_video, [3, 7])
+    cr = ppf.read_frames(synth_video, [3, 7], crop={7: (10, 20, 50, 60)})
+    assert np.array_equal(cr[3], full[3]) and cr[3].shape == full[3].shape
+    assert cr[7].shape == (40, 40, 3) and np.array_equal(cr[7], full[7][20:60, 10:50])
+    assert cr[7].base is None  # bản copy, không giữ cả frame
