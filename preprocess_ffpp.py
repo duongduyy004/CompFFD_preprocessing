@@ -82,7 +82,8 @@ class Config:
     blur2_sigma: tuple = (5, 45)
     blend_r: tuple = (0.25, 0.5, 0.75, 1, 1, 1)
     seam_delta: tuple = (5, 10)
-    seam_tries: int = 4
+    seam_tries: int = 8
+    mask_tries: int = 5  # số lần bốc lại vùng/mask khi small_mask (1 = hành vi cũ)
     # lag / context
     lag_shifts: int = 3
     lag_margin: float = 0.5
@@ -1045,26 +1046,29 @@ def _view(store: dict, idx: int, box) -> np.ndarray:
 
 
 def _build_mask(parse_real, parse_other, real_crop, other_crop, eye_dist, s, rng, cfg, params):
-    """Bước 5: mask từ cặp (real, nguồn). Trả str (lý do bỏ) hoặc dict kết quả. Thứ tự rng: vùng, erode, soft_mask."""
+    """Bước 5: mask từ cặp (real, nguồn). Trả str (lý do bỏ) hoặc dict kết quả. Thứ tự rng: [vùng, erode, soft_mask] × (≤ mask_tries)."""
     labels = build_regions(parse_real, parse_other, eye_dist, cfg).labels.copy()
     for r in SAMPLE_REGIONS:
         if geo_iou(parse_real, parse_other, r, eye_dist) < cfg.geo_iou_min:
             labels[labels == REGION_ID[r]] = IGNORE
     dm = dm_mask(delta_e(real_crop, other_crop, cfg.de_blur_sigma), params["tau"], s)
     thr_px = int(np.ceil(params["min_mask_frac"] * labels.size))
-    regs = sample_regions(region_areas(labels, dm), thr_px, rng, cfg)
-    if regs is None:
-        return "no_mask"
-    union = np.zeros(labels.shape, bool)
-    for r in regs:
-        union |= labels == REGION_ID[r]
-    m0 = union & dm
-    m0e, ek = erode_mask(m0, rng, cfg, s, thr_px)
-    M, p = soft_mask(m0e, union, rng, cfg, s)
-    mf = mask_frac_final(M, p["r"])
-    if mf < params["min_mask_frac"]:
-        return "small_mask"
-    return {"M": M, "m0e": m0e, "regs": regs, "erode_k": ek, "p": p, "mask_frac_final": mf}
+    # bốc lại (vùng → erode → soft_mask) trên CHÍNH rng khi small_mask, tối đa mask_tries lần; no_mask drop ngay
+    for n_try in range(1, max(1, cfg.mask_tries) + 1):
+        regs = sample_regions(region_areas(labels, dm), thr_px, rng, cfg)
+        if regs is None:
+            return "no_mask"
+        union = np.zeros(labels.shape, bool)
+        for r in regs:
+            union |= labels == REGION_ID[r]
+        m0 = union & dm
+        m0e, ek = erode_mask(m0, rng, cfg, s, thr_px)
+        M, p = soft_mask(m0e, union, rng, cfg, s)
+        mf = mask_frac_final(M, p["r"])
+        if mf >= params["min_mask_frac"]:
+            return {"M": M, "m0e": m0e, "regs": regs, "erode_k": ek, "p": p, "mask_frac_final": mf,
+                    "mask_tries": n_try}
+    return "small_mask"
 
 
 def _aug_row(path, mask_path, kind, tid, real, f, method, res, delta, tries, de_bg, geo_min, seed) -> dict:
@@ -1074,7 +1078,7 @@ def _aug_row(path, mask_path, kind, tid, real, f, method, res, delta, tries, de_
             "k_reg": len(res["regs"]), "r": p["r"], "erode_k": res["erode_k"], "blur1_k": p["blur1_k"],
             "blur2_k": p["blur2_k"], "blur2_sigma": p["blur2_sigma"], "m0_frac": float(res["m0e"].mean()),
             "mask_frac_final": res["mask_frac_final"], "delta": delta, "tries": tries, "de_bg": de_bg,
-            "geo_min": geo_min, "seed": seed}
+            "geo_min": geo_min, "seed": seed, "mask_tries": res["mask_tries"]}
 
 
 def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict, cfg: Config,
@@ -1250,7 +1254,7 @@ RAW_COLS = ["path", "split", "label", "method", "tid", "video_id", "frame_idx", 
             "crop_y1", "src_w", "src_h", "det_score", "face_px", "yaw", "eye_dist"]
 AUG_COLS = ["path", "mask_path", "kind", "label", "tid", "video_id", "frame_idx", "method", "regions", "k_reg", "r",
             "erode_k", "blur1_k", "blur2_k", "blur2_sigma", "m0_frac", "mask_frac_final", "delta", "tries", "de_bg",
-            "geo_min", "seed"]
+            "geo_min", "seed", "mask_tries"]
 DROP_COLS = ["level", "split", "method", "tid", "video_id", "frame_idx", "kind", "reason"]
 CELEB_COLS = ["path", "label", "source_dir", "video_id", "frame_idx", "crop_x0", "crop_y0", "crop_x1", "crop_y1",
               "src_w", "src_h", "det_score", "face_px", "yaw"]
@@ -1697,6 +1701,45 @@ def _real_phashes(ff: Path, man_raw: pd.DataFrame, split: str) -> dict:
     return out
 
 
+def balance_aug(man_raw_train: pd.DataFrame, man_aug: pd.DataFrame) -> tuple[pd.DataFrame, list]:
+    """Cân bằng toàn cục seam_fraction (file chốt, Bước 6). Hàm thuần, xác định.
+
+    p_real = S/(R+S), p_fake = P/(F+P). Bên cao hơn bị bỏ bớt về mức bên kia: seam có item_seed(tid, f, "balance")
+    nhỏ nhất, hoặc rep có item_seed(tid, f, method, "balance") nhỏ nhất. Ảnh/mask giữ trên đĩa.
+    Trả (man_aug đã giữ, list drops reason "balance").
+    """
+    tr = man_raw_train[man_raw_train.split == "train"] if len(man_raw_train) else man_raw_train
+    R = int((tr.label == 0).sum()) if len(tr) else 0
+    F = int((tr.label == 1).sum()) if len(tr) else 0
+    if not len(man_aug):
+        return man_aug, []
+    S = int((man_aug.kind == "seam").sum())
+    P = int((man_aug.kind == "rep").sum())
+    p_real = S / (R + S) if (R + S) else 0.0
+    p_fake = P / (F + P) if (F + P) else 0.0
+    # dung sai một mẫu: bên cao hơn chỉ bị bỏ khi vẫn cao hơn bên kia dù bên kia thêm một mẫu; nhờ vậy gọi lại
+    # trên manifest đã cân bằng (bên thấp hơn do floor chỉ kém < 1 mẫu) không bỏ thêm (idempotent)
+    if p_real > p_fake and p_real > (P + 1) / (F + P + 1):
+        kind, keep_n, total = "seam", int(np.floor(p_fake * R / (1 - p_fake))), S
+    elif p_fake > p_real and p_fake > (S + 1) / (R + S + 1):
+        kind, keep_n, total = "rep", int(np.floor(p_real * F / (1 - p_real))), P
+    else:
+        return man_aug, []
+
+    def key(i):
+        r = man_aug.loc[i]
+        parts = (r.tid, int(r.frame_idx)) if kind == "seam" else (r.tid, int(r.frame_idx), r.method)
+        return (item_seed(*parts, "balance"), *parts)
+    idx = [i for i, k in zip(man_aug.index, man_aug.kind) if k == kind]
+    drop_idx = sorted(idx, key=key)[:max(0, total - keep_n)]
+    drops = []
+    for i in drop_idx:
+        r = man_aug.loc[i]
+        drops.append({"level": "sample", "split": "train", "method": r.method, "tid": r.tid,
+                      "video_id": r.video_id, "frame_idx": int(r.frame_idx), "kind": kind, "reason": "balance"})
+    return man_aug.drop(index=drop_idx).reset_index(drop=True), drops
+
+
 # ---- chốt kiểm ----
 
 
@@ -1800,7 +1843,7 @@ def summary_grid(ff: Path, man_aug: pd.DataFrame, out_path: Path, n: int = GRID_
 
 def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: list, errors: list,
                        n_grid: int, cfg: Config, gate_failed: str | None = None, counts: dict | None = None,
-                       val_med: dict | None = None) -> None:
+                       val_med: dict | None = None, man_aug_pre=None) -> None:
     L = [f"GATE FAILED: {gate_failed}", ""] if gate_failed else []
     L += ["# Tóm tắt preprocessing FF++", ""]
     if counts:
@@ -1830,11 +1873,19 @@ def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: li
     fb.index.name = "min_mask_frac"
     L += ["Tỉ lệ fallback (frame không bốc được mask) theo method:", "", _md_table(fb if len(fb) else None)]
     tr = man_raw[man_raw.split == "train"] if len(man_raw) else man_raw
-    sf = seam_fraction({"real": int((tr.label == 0).sum()), "fake": int((tr.label == 1).sum())} if len(tr) else {},
-                       {str(k): int(v) for k, v in man_aug.kind.value_counts().items()} if len(man_aug) else {})
+    raw_c = {"real": int((tr.label == 0).sum()), "fake": int((tr.label == 1).sum())} if len(tr) else {}
+
+    def _sf(m):
+        return seam_fraction(raw_c, {str(k): int(v) for k, v in m.kind.value_counts().items()} if len(m) else {})
+    pre = man_aug if man_aug_pre is None else man_aug_pre
+    sf0, sf = _sf(pre), _sf(man_aug)
+    nb = {k: int((pre.kind == k).sum() - (man_aug.kind == k).sum()) if len(pre) else 0 for k in ("seam", "rep")}
     L += ["## seam_fraction (tỉ lệ ảnh có đường ghép)", "",
-          f"real: {sf['real']:.4f}; fake: {sf['fake']:.4f}; chênh {abs(sf['real'] - sf['fake']):.4f} "
-          f"(ngưỡng {cfg.seam_balance_max})", ""]
+          f"trước cân bằng: real {sf0['real']:.4f}; fake {sf0['fake']:.4f}; chênh {abs(sf0['real'] - sf0['fake']):.4f}",
+          "",
+          f"sau cân bằng: real: {sf['real']:.4f}; fake: {sf['fake']:.4f}; chênh {abs(sf['real'] - sf['fake']):.4f} "
+          f"(ngưỡng {cfg.seam_balance_max})", "",
+          f"bỏ vì balance: {nb['seam']} seam, {nb['rep']} rep", ""]
     vp: dict = {}
     for ka, kb, h in near:
         k = (ka.split("/")[0], kb.split("/")[0])
@@ -1895,6 +1946,10 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
     man_raw = _concat_parquets([_target_files(cfg, t)["raw"] for t in done], RAW_COLS)
     man_aug = _concat_parquets([_target_files(cfg, t)["aug"] for t in done if t.split == "train"], AUG_COLS)
     drops = _concat_parquets([_target_files(cfg, t)["drops"] for t in done], DROP_COLS)
+    man_aug_pre = man_aug
+    man_aug, bdrops = balance_aug(man_raw, man_aug)  # drops balance chỉ sinh ở đây, không lưu vào _state
+    if bdrops:
+        drops = pd.concat([drops, pd.DataFrame(bdrops, columns=DROP_COLS)], ignore_index=True)
     _write_parquet(ff / "manifest_raw.parquet", man_raw, RAW_COLS)
     _write_parquet(ff / "manifest_aug.parquet", man_aug, AUG_COLS)
     _write_parquet(ff / "drops.parquet", drops, DROP_COLS)
@@ -1912,7 +1967,7 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
     n_grid = summary_grid(ff, man_aug, ff / "summary_grid.png")
     write_ffpp_summary(ff, man_raw, man_aug, drops, params, near, errors, n_grid, cfg,
                        gate_failed=None if gate is None else str(gate), counts=counts,
-                       val_med=val_medians(vs_paths))
+                       val_med=val_medians(vs_paths), man_aug_pre=man_aug_pre)
     if gate is not None:
         raise gate
     return errors

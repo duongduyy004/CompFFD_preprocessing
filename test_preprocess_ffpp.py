@@ -658,7 +658,7 @@ def test_aug_target_counts(tmp_path, synth_target, cfg):
     assert seams[0]["path"].startswith("aug/train/seam/071/")
     assert set(r0) == {"path", "mask_path", "kind", "label", "tid", "video_id", "frame_idx", "method", "regions",
                        "k_reg", "r", "erode_k", "blur1_k", "blur2_k", "blur2_sigma", "m0_frac",
-                       "mask_frac_final", "delta", "tries", "de_bg", "geo_min", "seed"}
+                       "mask_frac_final", "delta", "tries", "de_bg", "geo_min", "seed", "mask_tries"}
     assert r0["seed"] == ppf.item_seed("071", r0["frame_idx"], r0["method"], "rep")
     assert not [d for d in drops if d["level"] == "video"]
 
@@ -704,6 +704,86 @@ def test_seam_balance_synthetic():  # TEST BẮT BUỘC 3
     f = ppf.seam_fraction(raw, aug)
     assert abs(f["real"] - f["fake"]) < 1e-9
     assert ppf.seam_fraction({"real": 0, "fake": 0}, {"seam": 0, "rep": 0}) == {"real": 0.0, "fake": 0.0}
+
+
+# ---------- hướng A: bốc lại mask + cân bằng toàn cục ----------
+def _bal_manifests(R, F, S, P, ntid=8):
+    """MINH HỌA: manifest tổng hợp (không phải dữ liệu thật) để thử balance_aug."""
+    raw = pd.DataFrame({"split": "train", "label": [0] * R + [1] * F})
+    seam = [{"kind": "seam", "tid": f"{i % ntid:03d}", "video_id": f"{i % ntid:03d}", "frame_idx": i, "method": "DF"}
+            for i in range(S)]
+    rep = [{"kind": "rep", "tid": f"{i % ntid:03d}", "video_id": f"{i % ntid:03d}", "frame_idx": i // 5,
+            "method": FAKE_METHODS[i % 5]} for i in range(P)]
+    return raw, pd.DataFrame(seam + rep)
+
+
+def _frac(raw, aug):
+    R, F = int((raw.label == 0).sum()), int((raw.label == 1).sum())
+    S, P = int((aug.kind == "seam").sum()), int((aug.kind == "rep").sum())
+    return S / (R + S), P / (F + P)
+
+
+def test_balance_drops_seams_when_real_higher():
+    raw, aug = _bal_manifests(96, 480, 57, 195)
+    pf = 195 / (480 + 195)
+    kept, drops = ppf.balance_aug(raw, aug)
+    n_drop = 57 - int(np.floor(pf * 96 / (1 - pf)))
+    assert n_drop > 0 and len(drops) == n_drop and len(kept) == len(aug) - n_drop
+    assert {(d["reason"], d["kind"], d["level"], d["split"]) for d in drops} == {("balance", "seam", "sample", "train")}
+    assert set(drops[0]) == set(ppf.DROP_COLS)
+    pr, pf2 = _frac(raw, kept)
+    assert abs(pr - pf2) <= 1 / 96
+    assert (kept.kind == "rep").sum() == 195
+    # seam bị bỏ là những seam có seed "balance" nhỏ nhất
+    dropped = {(d["tid"], d["frame_idx"]) for d in drops}
+    seeds = {(r.tid, r.frame_idx): ppf.item_seed(r.tid, r.frame_idx, "balance") for r in aug[aug.kind == "seam"].itertuples()}
+    kept_seeds = [v for k, v in seeds.items() if k not in dropped]
+    assert max(seeds[k] for k in dropped) <= min(kept_seeds)
+
+
+def test_balance_drops_reps_when_fake_higher():
+    raw, aug = _bal_manifests(96, 480, 20, 400)
+    pr0 = 20 / (96 + 20)
+    kept, drops = ppf.balance_aug(raw, aug)
+    n_drop = 400 - int(np.floor(pr0 * 480 / (1 - pr0)))
+    assert n_drop > 0 and len(drops) == n_drop
+    assert {(d["reason"], d["kind"]) for d in drops} == {("balance", "rep")}
+    assert {d["method"] for d in drops} <= set(FAKE_METHODS)
+    assert (kept.kind == "seam").sum() == 20
+    pr, pf = _frac(raw, kept)
+    assert abs(pr - pf) <= 1 / 480
+
+
+def test_balance_deterministic_and_idempotent():
+    raw, aug = _bal_manifests(96, 480, 57, 195)
+    k1, d1 = ppf.balance_aug(raw, aug)
+    k2, d2 = ppf.balance_aug(raw, aug)
+    assert d1 == d2 and k1.equals(k2)
+    k3, d3 = ppf.balance_aug(raw, k1)
+    assert d3 == [] and k3.equals(k1)
+    raw, aug = _bal_manifests(96, 480, 20, 400)
+    k1, d1 = ppf.balance_aug(raw, aug)
+    k3, d3 = ppf.balance_aug(raw, k1)
+    assert d3 == [] and len(k3) == len(k1)
+    e, de = ppf.balance_aug(raw, aug.iloc[0:0])
+    assert de == [] and len(e) == 0
+
+
+def test_rep_mask_retry(tmp_path, synth_target, cfg):
+    import dataclasses
+    pr = {**PARAMS_SYNTH, "min_mask_frac": 0.015}  # sát ngưỡng: lần bốc đầu thường small_mask
+    r1, _ = ppf.build_aug_target(*synth_target, dataclasses.replace(cfg, mask_tries=1), FakeParser(), pr, tmp_path / "a")
+    r5, _ = ppf.build_aug_target(*synth_target, dataclasses.replace(cfg, mask_tries=5), FakeParser(), pr, tmp_path / "b")
+    n1 = len([r for r in r1 if r["kind"] == "rep"])
+    n5 = len([r for r in r5 if r["kind"] == "rep"])
+    assert n5 > n1
+    assert all(r["mask_tries"] == 1 for r in r1) and max(r["mask_tries"] for r in r5) > 1
+    assert all(1 <= r["mask_tries"] <= 5 for r in r5)
+    # hành vi cũ giữ nguyên: bản mask_tries=5 chứa mọi dòng rep của bản mask_tries=1 với mask_tries=1 giống hệt
+    k5 = {(r["frame_idx"], r["method"]): r for r in r5 if r["kind"] == "rep"}
+    for r in r1:
+        if r["kind"] == "rep":
+            assert k5[(r["frame_idx"], r["method"])]["mask_frac_final"] == r["mask_frac_final"]
 
 
 class _EmptyBgParser(FakeParser):
@@ -808,6 +888,8 @@ def test_e2e_synthetic(tmp_path, synth_ffpp):
     assert (tmp_path / "ffpp/drops.parquet").exists() and (tmp_path / "ffpp/summary_grid.png").exists()
     summ = (tmp_path / "ffpp/summary.md").read_text(encoding="utf-8")
     assert "summary_grid.png" in summ and "pHash" in summ
+    assert "sau cân bằng" in summ and "trước cân bằng" in summ
+    assert "mask_tries" in aug.columns and (aug.mask_tries >= 1).all()
     tmpd = tmp_path / "ffpp/_state/tmp"
     assert not tmpd.exists() or not list(tmpd.iterdir())  # mp4 reenc tạm đã xóa
     cel = pd.read_parquet(tmp_path / "celebdf/manifest.parquet")

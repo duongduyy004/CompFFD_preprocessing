@@ -38,7 +38,8 @@ blur2_k: [5, 25]
 blur2_sigma: [5, 45]
 blend_r: [0.25, 0.5, 0.75, 1, 1, 1]
 seam_delta: [5, 10]
-seam_tries: 4
+seam_tries: 8
+mask_tries: 5  # bốc lại vùng/mask khi small_mask (1 = hành vi cũ)
 
 lag_shifts: 3
 lag_margin: 0.5
