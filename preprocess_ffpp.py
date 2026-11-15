@@ -1440,7 +1440,10 @@ def _tick(key: str) -> None:
     """Báo xong một bước của đơn vị `key` (không ảnh hưởng kết quả xử lý)."""
     cb = _PROGRESS_CB
     if cb is not None:
-        cb(key)
+        try:
+            cb(key)
+        except Exception:  # lỗi hiển thị (vd stderr đóng) không được thành lỗi của đơn vị
+            pass
 
 
 def _ffpp_unit(t: Target, cfg: Config, params: dict | None, reencoder, det: FaceDetector,
