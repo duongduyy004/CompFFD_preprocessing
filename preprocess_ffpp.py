@@ -11,6 +11,7 @@ Nguồn tham khảo: compsynth_ff/config.py, pairs.py, composite.py, video.py, a
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import importlib.metadata
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import traceback
+import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
@@ -411,6 +413,20 @@ def _faces_from_jsons(items) -> list[FaceDet]:
     return out
 
 
+@contextlib.contextmanager
+def _quiet_model_load():
+    """Tắt đúng 3 cảnh báo deprecation vô hại khi nạp model.
+
+    Chúng phát ra từ bên trong torchvision / torch.hub (không phải code của ta), trọng số vẫn nạp đúng,
+    code cũ cũng làm vậy; chỉ làm rối console và thanh tqdm (mỗi worker in lại). Không lọc gì khác.
+    """
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"The parameter 'pretrained' is deprecated", category=UserWarning)
+        warnings.filterwarnings("ignore", message=r"Arguments other than a weight enum", category=UserWarning)
+        warnings.filterwarnings("ignore", message=r"Falling back to the old format < 1\.6", category=FutureWarning)
+        yield
+
+
 class RetinaFaceSBI:
     """RetinaFace đúng như SelfBlendedImages (package `retinaface-pytorch`), KHÔNG dùng facexlib.
 
@@ -420,10 +436,11 @@ class RetinaFaceSBI:
     """
 
     def __init__(self, device: str = "cuda"):
-        from retinaface.pre_trained_models import get_model  # noqa: import muộn
-
         self.device = device
-        self.model = get_model("resnet50_2020-07-20", max_size=2048, device=device)
+        with _quiet_model_load():
+            from retinaface.pre_trained_models import get_model  # noqa: import muộn
+
+            self.model = get_model("resnet50_2020-07-20", max_size=2048, device=device)
         self.model.eval()
 
     def detect_batch(self, imgs_bgr: list) -> list[list[FaceDet]]:
@@ -456,10 +473,11 @@ class BiSeNetParser:
     """BiSeNet (facexlib), chép từ compsynth_ff/parsing.py: resize 512, nearest về cỡ ảnh vào."""
 
     def __init__(self, device: str = "cuda"):
-        from facexlib.parsing import init_parsing_model  # noqa: import muộn
-
         self.device = device
-        self.model = init_parsing_model(model_name="bisenet", device=device)
+        with _quiet_model_load():
+            from facexlib.parsing import init_parsing_model  # noqa: import muộn
+
+            self.model = init_parsing_model(model_name="bisenet", device=device)
         self.model.eval()
 
     def parse(self, imgs_bgr: list) -> list[np.ndarray]:

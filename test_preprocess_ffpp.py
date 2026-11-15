@@ -1274,3 +1274,20 @@ def test_e2e_progress_same_outputs(tmp_path, synth_ffpp):
         a = a.sort_values(key).reset_index(drop=True)
         b = b.sort_values(key).reset_index(drop=True)
         pd.testing.assert_frame_equal(a, b)
+
+
+def test_quiet_model_load_filters_only_known_warnings():
+    import warnings
+
+    known = [
+        ("The parameter 'pretrained' is deprecated since 0.13 and may be removed", UserWarning),
+        ("Arguments other than a weight enum or `None` for 'weights' are deprecated since 0.13", UserWarning),
+        ("Falling back to the old format < 1.6. This support will be deprecated", FutureWarning),
+    ]
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        with ppf._quiet_model_load():
+            for msg, cat in known:
+                warnings.warn(msg, cat)
+            warnings.warn("unrelated warning", UserWarning)
+    assert [str(w.message) for w in rec] == ["unrelated warning"]
