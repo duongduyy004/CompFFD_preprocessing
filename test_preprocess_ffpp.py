@@ -725,9 +725,9 @@ def _frac(raw, aug):
 
 def test_balance_drops_seams_when_real_higher():
     raw, aug = _bal_manifests(96, 480, 57, 195)
-    pf = 195 / (480 + 195)
     kept, drops = ppf.balance_aug(raw, aug)
-    n_drop = 57 - int(np.floor(pf * 96 / (1 - pf)))
+    n_drop = 57 - 195 * 96 // 480  # số nguyên: S' = 39
+    assert n_drop == 18
     assert n_drop > 0 and len(drops) == n_drop and len(kept) == len(aug) - n_drop
     assert {(d["reason"], d["kind"], d["level"], d["split"]) for d in drops} == {("balance", "seam", "sample", "train")}
     assert set(drops[0]) == set(ppf.DROP_COLS)
@@ -743,9 +743,8 @@ def test_balance_drops_seams_when_real_higher():
 
 def test_balance_drops_reps_when_fake_higher():
     raw, aug = _bal_manifests(96, 480, 20, 400)
-    pr0 = 20 / (96 + 20)
     kept, drops = ppf.balance_aug(raw, aug)
-    n_drop = 400 - int(np.floor(pr0 * 480 / (1 - pr0)))
+    n_drop = 400 - 20 * 480 // 96  # = 300
     assert n_drop > 0 and len(drops) == n_drop
     assert {(d["reason"], d["kind"]) for d in drops} == {("balance", "rep")}
     assert {d["method"] for d in drops} <= set(FAKE_METHODS)

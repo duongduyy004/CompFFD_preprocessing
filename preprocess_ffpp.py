@@ -1717,12 +1717,14 @@ def balance_aug(man_raw_train: pd.DataFrame, man_aug: pd.DataFrame) -> tuple[pd.
     P = int((man_aug.kind == "rep").sum())
     p_real = S / (R + S) if (R + S) else 0.0
     p_fake = P / (F + P) if (F + P) else 0.0
-    # dung sai một mẫu: bên cao hơn chỉ bị bỏ khi vẫn cao hơn bên kia dù bên kia thêm một mẫu; nhờ vậy gọi lại
-    # trên manifest đã cân bằng (bên thấp hơn do floor chỉ kém < 1 mẫu) không bỏ thêm (idempotent)
+    # Giữ S' = floor(P·R/F) (seam) hoặc P' = floor(S·F/R) (rep) bằng số nguyên (tương đương công thức p_fake·R/(1−p_fake)
+    # nhưng không dính sai số float). Dung sai một mẫu: bên cao hơn chỉ bị bỏ khi vẫn cao hơn bên kia dù bên kia thêm
+    # một mẫu. Lý do: sau floor nguyên, khi tỉ lệ không nguyên bên bị cắt có thể thấp hơn hẳn bên kia, nên gọi lại sẽ
+    # cắt chiều ngược lại (mất idempotent). Phía rep chênh còn lại tối đa ~1/R.
     if p_real > p_fake and p_real > (P + 1) / (F + P + 1):
-        kind, keep_n, total = "seam", int(np.floor(p_fake * R / (1 - p_fake))), S
+        kind, keep_n, total = "seam", (P * R // F if F else 0), S
     elif p_fake > p_real and p_fake > (S + 1) / (R + S + 1):
-        kind, keep_n, total = "rep", int(np.floor(p_real * F / (1 - p_real))), P
+        kind, keep_n, total = "rep", (S * F // R if R else 0), P
     else:
         return man_aug, []
 
