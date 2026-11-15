@@ -31,6 +31,7 @@ import cv2
 import numpy as np
 import pandas as pd
 import yaml
+from tqdm import tqdm
 
 METHOD_DIRS = {"DF": "Deepfakes", "F2F": "Face2Face", "FS": "FaceSwap", "NT": "NeuralTextures", "FSh": "FaceShifter"}
 REAL_DIR = "original"
@@ -1535,11 +1536,34 @@ def _prefetch_weights(need_parser: bool) -> None:
     del det, parser
 
 
-def _run_units(units: list, workers: int, models: _Models, cfg: Config, retry_failed: bool, label: str) -> list:
-    """Chạy các đơn vị chưa `.done`. Trả list key bị lỗi (lỗi mới + lỗi cũ bị bỏ qua khi không --retry-failed)."""
+class _ProgressCounts:
+    """Đếm ok/lỗi của các đơn vị vừa chạy xong (chỉ phục vụ hiển thị thanh tiến trình)."""
+
+    def __init__(self) -> None:
+        self.ok = 0
+        self.err = 0
+
+    def add(self, res: dict | None) -> dict:
+        """Nhận kết quả một đơn vị (None = ok, dict = lỗi), trả postfix cho tqdm."""
+        if res is None:
+            self.ok += 1
+        else:
+            self.err += 1
+        return self.postfix()
+
+    def postfix(self) -> dict:
+        return {"ok": self.ok, "lỗi": self.err}
+
+
+def _run_units(units: list, workers: int, models: _Models, cfg: Config, retry_failed: bool, label: str,
+               progress: bool = True) -> list:
+    """Chạy các đơn vị chưa `.done`. Trả list key bị lỗi (lỗi mới + lỗi cũ bị bỏ qua khi không --retry-failed).
+    Thanh tqdm (stderr) chỉ là giao diện: không ảnh hưởng kết quả; tự tắt khi stderr không phải TTY."""
     errored, todo = [], []
+    n_done = 0
     for u in units:
         if _is_done(u.done, u.stamp):
+            n_done += 1
             continue
         if u.err.exists() and not retry_failed:
             errored.append(u.key)
@@ -1547,32 +1571,41 @@ def _run_units(units: list, workers: int, models: _Models, cfg: Config, retry_fa
         _clean_unit(u.kind, u.payload)  # thiếu .done → xóa phần dở rồi chạy lại
         u.err.unlink(missing_ok=True)
         todo.append(u)
-    print(f"[{label}] {len(todo)} đơn vị cần chạy / {len(units)}", file=sys.stderr)
+    skipped = f", bỏ qua {n_done} đã xong" if n_done else ""
+    if errored:
+        skipped += f", {len(errored)} lỗi cũ"
+    counts = _ProgressCounts()
 
-    def finish(u: _Unit, res: dict | None) -> None:
-        if res is None:
-            return
-        _write_text(u.err, json.dumps(res, ensure_ascii=False, indent=1))
-        errored.append(u.key)
-        print(f"[lỗi] {label} {u.key}: {res['type']}: {res['message']}", file=sys.stderr)
+    with tqdm(total=len(todo), desc=f"{label}{skipped}", unit="video" if label == "celebdf" else "target",
+              file=sys.stderr, disable=True if not progress else None, dynamic_ncols=True) as bar:
+        # with: đóng thanh đúng cách cả khi GateError/WorkerCrash
 
-    if workers <= 1:
-        for u in todo:
-            finish(u, _exec_unit(u.kind, u.payload, models.det(), models.parser() if u.need_parser else None))
-    elif todo:
-        if models.injected:
-            raise ValueError("--workers > 1 chỉ dùng với detector/parser mặc định (mỗi worker tự nạp model)")
-        # Tải trọng số một lần ở process cha (CPU) để các worker không tải đồng thời, ghi đè lên cùng file cache.
-        # Process cha không bao giờ chạm CUDA; model dựng xong bị xóa ngay.
-        _prefetch_weights(any(u.need_parser for u in todo))
-        init = (cfg.device, any(u.need_parser for u in todo))
-        with ProcessPoolExecutor(workers, initializer=_worker_init, initargs=init) as ex:
-            futs = {ex.submit(_worker_exec, u.kind, u.payload): u for u in todo}
-            try:
-                _collect(futs, finish)
-            except (GateError, WorkerCrash):
-                ex.shutdown(wait=True, cancel_futures=True)
-                raise
+        def finish(u: _Unit, res: dict | None) -> None:
+            bar.set_postfix(counts.add(res), refresh=False)
+            bar.update(1)
+            if res is None:
+                return
+            _write_text(u.err, json.dumps(res, ensure_ascii=False, indent=1))
+            errored.append(u.key)
+            tqdm.write(f"[lỗi] {label} {u.key}: {res['type']}: {res['message']}", file=sys.stderr)
+
+        if workers <= 1:
+            for u in todo:
+                finish(u, _exec_unit(u.kind, u.payload, models.det(), models.parser() if u.need_parser else None))
+        elif todo:
+            if models.injected:
+                raise ValueError("--workers > 1 chỉ dùng với detector/parser mặc định (mỗi worker tự nạp model)")
+            # Tải trọng số một lần ở process cha (CPU) để các worker không tải đồng thời, ghi đè lên cùng file cache.
+            # Process cha không bao giờ chạm CUDA; model dựng xong bị xóa ngay.
+            _prefetch_weights(any(u.need_parser for u in todo))
+            init = (cfg.device, any(u.need_parser for u in todo))
+            with ProcessPoolExecutor(workers, initializer=_worker_init, initargs=init) as ex:
+                futs = {ex.submit(_worker_exec, u.kind, u.payload): u for u in todo}
+                try:
+                    _collect(futs, finish)
+                except (GateError, WorkerCrash):
+                    ex.shutdown(wait=True, cancel_futures=True)
+                    raise
     return errored
 
 
@@ -1916,7 +1949,8 @@ def val_medians(paths: list) -> dict:
             "reenc": _median_finite([st["reenc_median"] for st in stats])}
 
 
-def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers: int, retry_failed: bool) -> list:
+def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers: int, retry_failed: bool,
+             progress: bool = True) -> list:
     """Toàn bộ FF++: val → params → test → train → gộp → chốt kiểm → summary. Trả list tid lỗi."""
     ff = _ffpp_dir(cfg)
     vids = ffpp_videos(cfg)
@@ -1928,7 +1962,7 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
     errors: list = []
 
     errors += _run_units(_target_units(cfg, targets["val"], None, reencoder), workers, models, cfg, retry_failed,
-                         "ffpp val")
+                         "ffpp val", progress)
     vs_paths = [_valstats_path(cfg, t.tid) for t in targets["val"]
                 if _is_done(_target_files(cfg, t)["done"], _stamp(cfg)) and _valstats_path(cfg, t.tid).exists()]
     if not vs_paths:
@@ -1938,9 +1972,9 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
     _write_text(pp, json.dumps(params, ensure_ascii=False, indent=2))
 
     errors += _run_units(_target_units(cfg, targets["test"], None, reencoder), workers, models, cfg, retry_failed,
-                         "ffpp test")
+                         "ffpp test", progress)
     errors += _run_units(_target_units(cfg, targets["train"], params, reencoder), workers, models, cfg,
-                         retry_failed, "ffpp train")
+                         retry_failed, "ffpp train", progress)
 
     # gộp _state → manifest (chỉ target có .done khớp config/params hiện tại)
     done = [t for s in SPLITS for t in targets[s]
@@ -2013,7 +2047,7 @@ def parse_celebdf_list(path: Path, root: Path) -> list[Video]:
 
 
 def run_celebdf(cfg: Config, det=None, *, limit: int | None, workers: int, retry_failed: bool,
-                models: _Models | None = None) -> list:
+                models: _Models | None = None, progress: bool = True) -> list:
     """Celeb-DF (chỉ đánh giá): raw cho từng video, không đọc/ghi params. Trả list video_id lỗi."""
     pp = _ffpp_dir(cfg) / "params.json"
     if not pp.exists():
@@ -2029,7 +2063,7 @@ def run_celebdf(cfg: Config, det=None, *, limit: int | None, workers: int, retry
     stamp = _stamp(cfg)
     units = [_Unit(v.video_id, "celebdf", (v, cfg), _celeb_files(cfg, v)["done"], errs / f"{v.video_id}.json", False,
                    stamp) for v in vids]
-    errors = _run_units(units, workers, models, cfg, retry_failed, "celebdf")
+    errors = _run_units(units, workers, models, cfg, retry_failed, "celebdf", progress)
     done = [v for v in vids if _is_done(_celeb_files(cfg, v)["done"], stamp)]
     man = _concat_parquets([_celeb_files(cfg, v)["raw"] for v in done], CELEB_COLS)
     drops = _concat_parquets([_celeb_files(cfg, v)["drops"] for v in done], DROP_COLS)
@@ -2057,6 +2091,7 @@ def main(argv=None, *, det=None, parser=None, reencoder=reencode_x264) -> int:
     ap.add_argument("--limit", type=int, default=None, help="K target đầu mỗi split (Celeb-DF: K video đầu)")
     ap.add_argument("--workers", type=int, default=1, help="số process (mỗi process tự nạp detector/parser)")
     ap.add_argument("--retry-failed", action="store_true", help="chạy lại target đã lỗi ở lần trước")
+    ap.add_argument("--no-progress", action="store_true", help="tắt thanh tiến trình")
     a = ap.parse_args(argv)
     if a.workers < 1:
         raise ValueError("--workers phải ≥ 1")
@@ -2065,9 +2100,11 @@ def main(argv=None, *, det=None, parser=None, reencoder=reencode_x264) -> int:
     cfg = load_config(a.config)
     models = _Models(cfg, det, parser)
     try:
-        errors = run_ffpp(cfg, models, reencoder, a.limit, a.workers, a.retry_failed)
+        errors = run_ffpp(cfg, models, reencoder, a.limit, a.workers, a.retry_failed,
+                          not a.no_progress)
         if cfg.celebdf_root is not None:
-            errors += run_celebdf(cfg, limit=a.limit, workers=a.workers, retry_failed=a.retry_failed, models=models)
+            errors += run_celebdf(cfg, limit=a.limit, workers=a.workers, retry_failed=a.retry_failed, models=models,
+                                  progress=not a.no_progress)
     except GateError as e:
         print(f"[GATE] {e}", file=sys.stderr)
         return 2

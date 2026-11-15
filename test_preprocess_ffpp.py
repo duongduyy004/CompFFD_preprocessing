@@ -1242,3 +1242,35 @@ def test_params_has_git_dirty(tmp_path, synth_ffpp):
     assert _run(synth_ffpp) == 0
     params = json.loads((tmp_path / "ffpp/params.json").read_text())
     assert "git_dirty" in params and params["git_dirty"] in (True, False, None)
+
+
+# ---- thanh tiến trình (chỉ giao diện) ----
+
+
+def test_progress_counts():
+    c = ppf._ProgressCounts()
+    assert c.postfix() == {"ok": 0, "lỗi": 0}
+    seq = [None, None, {"type": "X", "message": "m"}, None, {"type": "Y", "message": "n"}]
+    out = [c.add(r) for r in seq]
+    assert out[0] == {"ok": 1, "lỗi": 0} and out[2] == {"ok": 2, "lỗi": 1}
+    assert out[-1] == {"ok": 3, "lỗi": 2} and c.postfix() == out[-1]
+
+
+def test_e2e_progress_same_outputs(tmp_path, synth_ffpp):
+    # lần 1: --no-progress ghi vào out_root gốc; lần 2: mặc định ghi vào out_root khác (cùng data/splits)
+    out2 = tmp_path / "out2"
+    out2.mkdir()
+    cfg2 = tmp_path / "cfg2.yaml"
+    txt = synth_ffpp.cfg.read_text(encoding="utf-8")
+    cfg2.write_text(txt.replace(f"out_root: '{tmp_path.as_posix()}'", f"out_root: '{out2.as_posix()}'"),
+                    encoding="utf-8")
+    assert str(out2.as_posix()) in cfg2.read_text(encoding="utf-8")
+    assert _run(synth_ffpp, "--no-progress") == 0
+    assert ppf.main(["--config", str(cfg2)], det=FakeDet(), parser=FakeParser(), reencoder=copy_reenc) == 0
+    for name in ("manifest_raw", "manifest_aug", "drops"):
+        a = pd.read_parquet(tmp_path / f"ffpp/{name}.parquet")
+        b = pd.read_parquet(out2 / f"ffpp/{name}.parquet")
+        key = "path" if "path" in a.columns else list(a.columns)
+        a = a.sort_values(key).reset_index(drop=True)
+        b = b.sort_values(key).reset_index(drop=True)
+        pd.testing.assert_frame_equal(a, b)
