@@ -1257,6 +1257,86 @@ def test_progress_counts():
     assert out[-1] == {"ok": 3, "lỗi": 2} and c.postfix() == out[-1]
 
 
+class _FakeBar:
+    """Thanh giả thay tqdm: ghi lại total và các lần update (bật cưỡng bức, không cần TTY)."""
+
+    bars: list = []
+
+    def __init__(self, *a, total=None, **kw):
+        self.total, self.updates, self.disable = total, [], False
+        _FakeBar.bars.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def update(self, n=1):
+        self.updates.append(n)
+
+    def set_postfix(self, *a, **k):
+        pass
+
+    def refresh(self):
+        pass
+
+    @staticmethod
+    def write(*a, **k):
+        pass
+
+
+@pytest.fixture
+def fake_bars(monkeypatch):
+    _FakeBar.bars = []
+    monkeypatch.setattr(ppf, "tqdm", _FakeBar)
+    return _FakeBar.bars
+
+
+def test_unit_n_steps(synth_ffpp, monkeypatch):
+    cfg = ppf.load_config(synth_ffpp.cfg)
+    targets = ppf.ffpp_targets(ppf.ffpp_videos(cfg))
+    steps = {s: {u.n_steps for u in ppf._target_units(cfg, targets[s], None, copy_reenc)} for s in targets}
+    # 1 real + 5 fake; val/train thêm 1 bước hậu xử lý, test thì không
+    assert steps == {"val": {7}, "train": {7}, "test": {6}}
+    seen = []
+    orig = ppf._run_units
+    monkeypatch.setattr(ppf, "_run_units", lambda units, *a, **k: (seen.append(units), orig(units, *a, **k))[1])
+    assert _run(synth_ffpp, "--no-progress") == 0
+    celeb = [u for us in seen for u in us if u.kind == "celebdf"]
+    assert len(celeb) == 2 and {u.n_steps for u in celeb} == {1}
+
+
+def test_progress_ticks_total(synth_ffpp, fake_bars):
+    assert _run(synth_ffpp) == 0
+    assert len(fake_bars) == 4  # val, test, train, celebdf
+    for b in fake_bars:
+        assert sum(b.updates) == b.total and b.total > 0
+        assert set(b.updates) == {1}  # mọi bước đến từ _tick, không cần bù
+    assert ppf._PROGRESS_CB is None  # đã khôi phục
+
+
+def test_progress_topup_on_error(tmp_path, synth_ffpp, fake_bars):
+    (tmp_path / "data/Deepfakes/002_003.mp4").write_bytes(b"hong")  # target train 002 lỗi giữa chừng
+    assert _run(synth_ffpp) == 1
+    for b in fake_bars:
+        assert sum(b.updates) == b.total
+    train = fake_bars[2]
+    assert train.total == 4 * 7  # 002 lỗi ở bước aug: bước thiếu được bù khi finish (bù nhiều bước: test_step_progress)
+    assert ppf._PROGRESS_CB is None
+
+
+def test_step_progress_ignores_late_ticks():
+    bar = _FakeBar(total=3)
+    u = ppf._Unit("a", "celebdf", (), Path("d"), Path("e"), False, {}, 3)
+    p = ppf._StepProgress(bar, [u])
+    p.tick("a")
+    p.finish("a")  # bù 2 bước còn lại
+    p.tick("a")  # tick muộn: bỏ qua
+    p.tick("zzz")  # key lạ: bỏ qua
+    assert sum(bar.updates) == 3
+
+
 def test_e2e_progress_same_outputs(tmp_path, synth_ffpp):
     # lần 1: --no-progress ghi vào out_root gốc; lần 2: mặc định ghi vào out_root khác (cùng data/splits)
     out2 = tmp_path / "out2"

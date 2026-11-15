@@ -16,11 +16,14 @@ import dataclasses
 import hashlib
 import importlib.metadata
 import json
+import multiprocessing
 import os
 import platform
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 import traceback
 import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -1428,6 +1431,18 @@ def _clean_celeb(cfg: Config, v: Video) -> None:
         p.unlink(missing_ok=True)
 
 
+# Callback báo tiến độ (chỉ giao diện): mặc định None → _tick không làm gì. Đặt bởi _run_units (workers=1)
+# hoặc _worker_init (workers>1, đẩy key vào queue của process cha).
+_PROGRESS_CB = None
+
+
+def _tick(key: str) -> None:
+    """Báo xong một bước của đơn vị `key` (không ảnh hưởng kết quả xử lý)."""
+    cb = _PROGRESS_CB
+    if cb is not None:
+        cb(key)
+
+
 def _ffpp_unit(t: Target, cfg: Config, params: dict | None, reencoder, det: FaceDetector,
                parser: FaceParser | None) -> None:
     """Chạy trọn một target FF++ rồi ghi state; `.done` ghi sau cùng."""
@@ -1435,9 +1450,11 @@ def _ffpp_unit(t: Target, cfg: Config, params: dict | None, reencoder, det: Face
         raise FileNotFoundError(f"tid {t.tid}: thiếu video real {REAL_DIR}/{t.tid}.mp4")
     ff = _ffpp_dir(cfg)
     rr = process_raw_video(t.real, cfg, det, ff)
+    _tick(t.tid)
     rows, drops, aug_rows = list(rr.rows), list(rr.drops), []
     for m in sorted(t.fakes):
         r = process_raw_video(t.fakes[m], cfg, det, ff)
+        _tick(t.tid)
         rows += r.rows
         drops += r.drops
     if t.split == "val" and rr.keep:
@@ -1449,11 +1466,13 @@ def _ffpp_unit(t: Target, cfg: Config, params: dict | None, reencoder, det: Face
             if n_re != n_real:  # reenc lệch số frame → median reenc sai; target này thành lỗi cô lập
                 raise IOError(f"reenc lệch số frame: {n_re} != {n_real} (tid={t.tid})")
             val_target_stats(t.tid, t.real, t.fakes, rr.keep, rr.dets, cfg, parser, tmp)
+            _tick(t.tid)
         finally:
             tmp.unlink(missing_ok=True)
     elif t.split == "train" and rr.keep:
         aug_rows, ad = build_aug_target(t.tid, t.real, t.fakes, rr.keep, rr.dets, cfg, parser, params, ff)
         drops += ad
+        _tick(t.tid)
     f = _target_files(cfg, t)
     _write_parquet(f["raw"], rows, RAW_COLS)
     if t.split == "train":
@@ -1464,6 +1483,7 @@ def _ffpp_unit(t: Target, cfg: Config, params: dict | None, reencoder, det: Face
 
 def _celeb_unit(v: Video, cfg: Config, det: FaceDetector) -> None:
     r = process_raw_video(v, cfg, det, _celeb_dir(cfg), dataset="celebdf")
+    _tick(v.video_id)
     f = _celeb_files(cfg, v)
     _write_parquet(f["raw"], r.rows, CELEB_COLS)
     _write_parquet(f["drops"], r.drops, DROP_COLS)
@@ -1497,7 +1517,15 @@ def _exec_unit(kind: str, payload: tuple, det, parser) -> dict | None:
 _WORKER: dict = {}
 
 
-def _worker_init(device: str, need_parser: bool) -> None:
+def _worker_init(device: str, need_parser: bool, progress_q=None) -> None:
+    global _PROGRESS_CB
+    if progress_q is not None:
+        def _put(key: str) -> None:
+            try:
+                progress_q.put(key)
+            except Exception:  # noqa: BLE001 — Manager đã đóng: bỏ tick, không làm hỏng xử lý
+                pass
+        _PROGRESS_CB = _put
     _WORKER["det"] = RetinaFaceSBI(device)
     _WORKER["parser"] = BiSeNetParser(device) if need_parser else None
 
@@ -1532,6 +1560,7 @@ class _Unit(NamedTuple):
     err: Path
     need_parser: bool
     stamp: dict  # nội dung `.done` mong đợi (R17)
+    n_steps: int = 1  # số bước tiến trình: số video (+1 bước hậu xử lý val/train); Celeb-DF = 1
 
 
 class WorkerCrash(RuntimeError):
@@ -1577,10 +1606,42 @@ class _ProgressCounts:
         return {"ok": self.ok, "lỗi": self.err}
 
 
+class _StepProgress:
+    """Cộng dồn tiến độ theo bước cho thanh tqdm; an toàn đa luồng (tick đến từ thread đọc queue)."""
+
+    def __init__(self, bar, units: list) -> None:
+        self.bar = bar
+        self.n_steps = {u.key: u.n_steps for u in units}
+        self.ticks = {u.key: 0 for u in units}
+        self.finished: set = set()
+        self.lock = threading.Lock()
+
+    def tick(self, key: str) -> None:
+        with self.lock:
+            # tick muộn sau khi đơn vị đã finish (đã bù đủ) hoặc vượt n_steps → bỏ qua, không vượt total
+            if key in self.finished or key not in self.n_steps or self.ticks[key] >= self.n_steps[key]:
+                return
+            self.ticks[key] += 1
+            self.bar.update(1)
+
+    def finish(self, key: str) -> None:
+        """Đơn vị xong (ok/lỗi): bù các bước chưa nhận tick cho đủ n_steps."""
+        with self.lock:
+            if key in self.finished or key not in self.n_steps:
+                return
+            self.finished.add(key)
+            rem = self.n_steps[key] - self.ticks[key]
+            if rem > 0:
+                self.ticks[key] += rem
+                self.bar.update(rem)
+
+
 def _run_units(units: list, workers: int, models: _Models, cfg: Config, retry_failed: bool, label: str,
                progress: bool = True) -> list:
     """Chạy các đơn vị chưa `.done`. Trả list key bị lỗi (lỗi mới + lỗi cũ bị bỏ qua khi không --retry-failed).
-    Thanh tqdm (stderr) chỉ là giao diện: không ảnh hưởng kết quả; tự tắt khi stderr không phải TTY."""
+    Thanh tqdm (stderr) chỉ là giao diện: không ảnh hưởng kết quả; tự tắt khi stderr không phải TTY.
+    Đơn vị đếm của thanh = bước (video, + bước hậu xử lý), tiến độ báo từ chỗ làm việc qua `_tick`."""
+    global _PROGRESS_CB
     errored, todo = [], []
     n_done = 0
     for u in units:
@@ -1598,43 +1659,93 @@ def _run_units(units: list, workers: int, models: _Models, cfg: Config, retry_fa
         skipped += f", {len(errored)} lỗi cũ"
     counts = _ProgressCounts()
 
-    with tqdm(total=len(todo), desc=f"{label}{skipped}", unit="video" if label == "celebdf" else "target",
+    with tqdm(total=sum(u.n_steps for u in todo), desc=f"{label}{skipped}", unit="video",
               file=sys.stderr, disable=True if not progress else None, dynamic_ncols=True) as bar:
         # with: đóng thanh đúng cách cả khi GateError/WorkerCrash
+        prog = _StepProgress(bar, todo)
 
         def finish(u: _Unit, res: dict | None) -> None:
             bar.set_postfix(counts.add(res), refresh=False)
-            bar.update(1)
+            prog.finish(u.key)
             if res is None:
                 return
             _write_text(u.err, json.dumps(res, ensure_ascii=False, indent=1))
             errored.append(u.key)
             tqdm.write(f"[lỗi] {label} {u.key}: {res['type']}: {res['message']}", file=sys.stderr)
 
-        if workers <= 1:
-            for u in todo:
-                finish(u, _exec_unit(u.kind, u.payload, models.det(), models.parser() if u.need_parser else None))
-        elif todo:
-            if models.injected:
-                raise ValueError("--workers > 1 chỉ dùng với detector/parser mặc định (mỗi worker tự nạp model)")
-            # Tải trọng số một lần ở process cha (CPU) để các worker không tải đồng thời, ghi đè lên cùng file cache.
-            # Process cha không bao giờ chạm CUDA; model dựng xong bị xóa ngay.
-            _prefetch_weights(any(u.need_parser for u in todo))
-            init = (cfg.device, any(u.need_parser for u in todo))
-            with ProcessPoolExecutor(workers, initializer=_worker_init, initargs=init) as ex:
-                futs = {ex.submit(_worker_exec, u.kind, u.payload): u for u in todo}
+        # Thread refresh mỗi 1 s để elapsed/ETA chạy cả khi chưa có tick (bar tắt thì không cần)
+        stop = threading.Event()
+        refresher = None
+        if todo and not getattr(bar, "disable", False):
+            def _refresh_loop() -> None:
+                while not stop.wait(1.0):
+                    try:
+                        bar.refresh()
+                    except Exception:  # noqa: BLE001
+                        pass
+            refresher = threading.Thread(target=_refresh_loop, daemon=True)
+            refresher.start()
+        try:
+            if workers <= 1:
+                _PROGRESS_CB = prog.tick
                 try:
-                    _collect(futs, finish)
-                except (GateError, WorkerCrash):
-                    ex.shutdown(wait=True, cancel_futures=True)
-                    raise
+                    for u in todo:
+                        finish(u, _exec_unit(u.kind, u.payload, models.det(),
+                                             models.parser() if u.need_parser else None))
+                finally:
+                    _PROGRESS_CB = None
+            elif todo:
+                if models.injected:
+                    raise ValueError("--workers > 1 chỉ dùng với detector/parser mặc định (mỗi worker tự nạp model)")
+                # Tải trọng số một lần ở process cha (CPU) để các worker không tải đồng thời, ghi đè lên cùng file
+                # cache. Process cha không bao giờ chạm CUDA; model dựng xong bị xóa ngay.
+                _prefetch_weights(any(u.need_parser for u in todo))
+                mgr = multiprocessing.Manager()
+                q = reader = None
+                try:
+                    q = mgr.Queue()
+
+                    def _read_loop() -> None:
+                        while True:
+                            try:
+                                key = q.get(timeout=0.2)
+                            except queue.Empty:
+                                continue
+                            except Exception:  # noqa: BLE001 — Manager đóng giữa chừng
+                                return
+                            if key is None:  # sentinel: dừng
+                                return
+                            prog.tick(key)
+                    reader = threading.Thread(target=_read_loop, daemon=True)
+                    reader.start()
+                    init = (cfg.device, any(u.need_parser for u in todo), q)
+                    with ProcessPoolExecutor(workers, initializer=_worker_init, initargs=init) as ex:
+                        futs = {ex.submit(_worker_exec, u.kind, u.payload): u for u in todo}
+                        try:
+                            _collect(futs, finish)
+                        except (GateError, WorkerCrash):
+                            ex.shutdown(wait=True, cancel_futures=True)
+                            raise
+                finally:
+                    try:
+                        if reader is not None:
+                            q.put(None)  # sentinel đứng sau mọi tick còn lại (FIFO) rồi mới join
+                            reader.join(timeout=10)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    mgr.shutdown()
+        finally:
+            stop.set()
+            if refresher is not None:
+                refresher.join(timeout=2)
     return errored
 
 
 def _target_units(cfg: Config, targets: list, params: dict | None, reencoder) -> list:
     errs = _ffpp_dir(cfg) / "_state" / "errors"
     return [_Unit(t.tid, "ffpp", (t, cfg, params, reencoder), _target_files(cfg, t)["done"],
-                  errs / f"{t.tid}.json", t.split != "test", _stamp(cfg, params)) for t in targets]
+                  errs / f"{t.tid}.json", t.split != "test", _stamp(cfg, params),
+                  1 + len(t.fakes) + (t.split != "test")) for t in targets]
 
 
 # ---- params.json ----
@@ -2084,7 +2195,7 @@ def run_celebdf(cfg: Config, det=None, *, limit: int | None, workers: int, retry
     errs = cd / "_state" / "errors"
     stamp = _stamp(cfg)
     units = [_Unit(v.video_id, "celebdf", (v, cfg), _celeb_files(cfg, v)["done"], errs / f"{v.video_id}.json", False,
-                   stamp) for v in vids]
+                   stamp, 1) for v in vids]
     errors = _run_units(units, workers, models, cfg, retry_failed, "celebdf", progress)
     done = [v for v in vids if _is_done(_celeb_files(cfg, v)["done"], stamp)]
     man = _concat_parquets([_celeb_files(cfg, v)["raw"] for v in done], CELEB_COLS)
