@@ -3,6 +3,7 @@ import dataclasses
 import json
 from pathlib import Path
 
+import os
 import numpy as np
 import pytest
 
@@ -1276,18 +1277,31 @@ def test_e2e_progress_same_outputs(tmp_path, synth_ffpp):
         pd.testing.assert_frame_equal(a, b)
 
 
-def test_quiet_model_load_filters_only_known_warnings():
+def test_quiet_model_load_silences_all_warnings():
     import warnings
 
-    known = [
-        ("The parameter 'pretrained' is deprecated since 0.13 and may be removed", UserWarning),
-        ("Arguments other than a weight enum or `None` for 'weights' are deprecated since 0.13", UserWarning),
-        ("Falling back to the old format < 1.6. This support will be deprecated", FutureWarning),
-    ]
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
         with ppf._quiet_model_load():
-            for msg, cat in known:
-                warnings.warn(msg, cat)
-            warnings.warn("unrelated warning", UserWarning)
-    assert [str(w.message) for w in rec] == ["unrelated warning"]
+            warnings.warn("The parameter 'pretrained' is deprecated since 0.13", UserWarning)
+            warnings.warn("Falling back to the old format < 1.6.", FutureWarning)
+            warnings.warn("bất kỳ", DeprecationWarning)
+        warnings.warn("ngoài khối nạp model", UserWarning)
+    assert [str(w.message) for w in rec] == ["ngoài khối nạp model"]
+
+
+def test_main_silences_warnings_unless_flag(monkeypatch, tmp_path):
+    import warnings
+
+    calls = []
+    monkeypatch.setattr(ppf, "_silence_warnings", lambda: calls.append(1))
+    monkeypatch.delenv("PYTHONWARNINGS", raising=False)
+    bad = tmp_path / "missing.yaml"
+    with pytest.raises(Exception):
+        ppf.main(["--config", str(bad), "--no-progress"])
+    assert calls == [1] and os.environ.get("PYTHONWARNINGS") == "ignore"
+    calls.clear()
+    monkeypatch.delenv("PYTHONWARNINGS", raising=False)
+    with pytest.raises(Exception):
+        ppf.main(["--config", str(bad), "--no-progress", "--show-warnings"])
+    assert calls == [] and "PYTHONWARNINGS" not in os.environ

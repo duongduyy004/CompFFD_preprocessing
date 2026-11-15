@@ -413,17 +413,21 @@ def _faces_from_jsons(items) -> list[FaceDet]:
     return out
 
 
+def _silence_warnings() -> None:
+    """Tắt mọi cảnh báo Python trong tiến trình hiện tại (gọi ở main và ở mỗi worker vì spawn không kế thừa filter).
+
+    Script không dùng warnings để báo lỗi (lỗi thật là exception/GateError, ghi vào _state/errors và summary);
+    các cảnh báo còn lại đến từ thư viện (torchvision, torch.hub, retinaface, facexlib, albumentations...) và chỉ
+    làm rối console, vỡ thanh tqdm. Dùng `--show-warnings` để bật lại khi cần gỡ lỗi.
+    """
+    warnings.simplefilter("ignore")
+
+
 @contextlib.contextmanager
 def _quiet_model_load():
-    """Tắt đúng 3 cảnh báo deprecation vô hại khi nạp model.
-
-    Chúng phát ra từ bên trong torchvision / torch.hub (không phải code của ta), trọng số vẫn nạp đúng,
-    code cũ cũng làm vậy; chỉ làm rối console và thanh tqdm (mỗi worker in lại). Không lọc gì khác.
-    """
+    """Tắt mọi cảnh báo trong lúc nạp model (deprecation của torchvision / torch.hub...); trọng số vẫn nạp đúng."""
     with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message=r"The parameter 'pretrained' is deprecated", category=UserWarning)
-        warnings.filterwarnings("ignore", message=r"Arguments other than a weight enum", category=UserWarning)
-        warnings.filterwarnings("ignore", message=r"Falling back to the old format < 1\.6", category=FutureWarning)
+        warnings.simplefilter("ignore")
         yield
 
 
@@ -2110,7 +2114,13 @@ def main(argv=None, *, det=None, parser=None, reencoder=reencode_x264) -> int:
     ap.add_argument("--workers", type=int, default=1, help="số process (mỗi process tự nạp detector/parser)")
     ap.add_argument("--retry-failed", action="store_true", help="chạy lại target đã lỗi ở lần trước")
     ap.add_argument("--no-progress", action="store_true", help="tắt thanh tiến trình")
+    ap.add_argument("--show-warnings", action="store_true", help="hiện cảnh báo của thư viện (mặc định tắt)")
     a = ap.parse_args(argv)
+    if not a.show_warnings:
+        _silence_warnings()
+        # worker (spawn) không kế thừa filter của tiến trình cha, nhưng kế thừa biến môi trường: PYTHONWARNINGS
+        # áp từ lúc interpreter của worker khởi động, nên cả cảnh báo lúc import thư viện cũng bị tắt.
+        os.environ["PYTHONWARNINGS"] = "ignore"
     if a.workers < 1:
         raise ValueError("--workers phải ≥ 1")
     if a.workers > 1 and (det is not None or parser is not None):
