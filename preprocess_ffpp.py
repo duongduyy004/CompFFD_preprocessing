@@ -1216,6 +1216,8 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     for m in list(methods):
         try:
             sz_f = frame_size(fakes[m].path)
+            if min(sz_f) <= 0:  # mở được nhưng không có frame (kích thước 0x0)
+                raise IOError(f"Video không có kích thước frame: {fakes[m].path}")
         except IOError:  # video fake không mở được: chỉ bỏ method này
             methods.remove(m)
             drops.append(_adrop(real, -1, "video", "rep", "unreadable", m))
@@ -1323,6 +1325,8 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
                 drops.append(_adrop(real, f, "frame", "rep", "out_of_frame", m))
             elif f in fake_st[m]:
                 U.append(m)
+            else:  # fake ngắn hơn real: không có frame f
+                drops.append(_adrop(real, f, "frame", "rep", "fake_short", m))
         if not U:
             drops.append(_adrop(real, f, "frame", "seam", "no_usable_method"))
             continue
@@ -2148,8 +2152,10 @@ def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: li
         L.append(_md_table(None))
     L += ["## Ảnh tăng cường (train)", "", _md_table(_counts(man_aug, ["kind", "method"]))]
     L += ["## Loại bỏ theo level / reason / split", "", _md_table(_counts(drops, ["level", "reason", "split"]))]
-    lm = drops[(drops.level == "video") & drops.reason.isin(["lag", "misaligned"])] if len(drops) else drops
-    L += ["## Cặp (tid, method) bị loại khỏi rep vì lag / misaligned", "", _md_table(_counts(lm, ["method", "reason"]))]
+    lm = (drops[(drops.level == "video") & drops.reason.isin(["lag", "misaligned", "size_mismatch", "unreadable"])]
+          if len(drops) else drops)
+    L += ["## Cặp (tid, method) bị loại khỏi rep vì lag / misaligned / size_mismatch / unreadable", "",
+          _md_table(_counts(lm, ["method", "reason"]))]
     if len(lm):
         L.append("tid: " + ", ".join(f"{t}/{m}/{r}" for t, m, r in zip(lm.tid, lm.method, lm.reason)) + "\n")
     L += ["## Ngưỡng (ffpp/params.json, chỉ từ val)", ""]

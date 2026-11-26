@@ -120,7 +120,17 @@ def scan_aug(ff: Path, man_raw: pd.DataFrame, man_aug: pd.DataFrame, workers: in
     return a
 
 
-def _c6(ff: Path, v1: Path, man_raw: pd.DataFrame) -> dict:
+def _c6_one(a: tuple) -> float:
+    """Mean |v2 resize về cỡ v1 − v1| cho một cặp đường dẫn (inf nếu đọc lỗi)."""
+    p2, p1 = a
+    x, y = cv2.imread(p2), cv2.imread(p1)
+    if x is None or y is None:
+        return float("inf")
+    x = cv2.resize(x, (y.shape[1], y.shape[0]), interpolation=cv2.INTER_LINEAR)
+    return float(np.abs(x.astype(np.float32) - y.astype(np.float32)).mean())
+
+
+def _c6(ff: Path, v1: Path, man_raw: pd.DataFrame, workers: int = 1) -> dict:
     """Raw v2 khớp v1: cùng tập frame (khóa theo đường dẫn tương đối, vì video_id fake trùng giữa các method),
     và ảnh v2 resize về kích thước v1 (INTER_LINEAR) gần ảnh v1."""
     v1raw = pd.read_parquet(v1 / "ffpp" / "manifest_raw.parquet")
@@ -129,14 +139,7 @@ def _c6(ff: Path, v1: Path, man_raw: pd.DataFrame) -> dict:
     common = sorted(set(k2) & k1)
     rng = np.random.default_rng(0)
     smp = [common[i] for i in rng.choice(len(common), size=min(C6_N, len(common)), replace=False)] if common else []
-    diffs = []
-    for p1 in smp:
-        a, b = cv2.imread(str(ff / k2[p1])), cv2.imread(str(v1 / "ffpp" / p1))
-        if a is None or b is None:
-            diffs.append(np.inf)
-            continue
-        a = cv2.resize(a, (b.shape[1], b.shape[0]), interpolation=cv2.INTER_LINEAR)
-        diffs.append(float(np.abs(a.astype(np.float32) - b.astype(np.float32)).mean()))
+    diffs = _map(_c6_one, [(str(ff / k2[p1]), str(v1 / "ffpp" / p1)) for p1 in smp], workers, 50)
     md = float(np.mean(diffs)) if diffs else float("nan")
     same = k1 == set(k2)
     return {"value": {"same_frames": same, "only_v1": len(k1 - set(k2)), "only_v2": len(set(k2) - k1),
@@ -218,7 +221,7 @@ def main(argv=None) -> int:
         a.out / "rep_khong_thay_dan.csv", index=False)
     g = gates(basic, aug, man_aug, drops)
     if a.v1 is not None:
-        g["C6"] = _c6(ff, a.v1, man_raw)
+        g["C6"] = _c6(ff, a.v1, man_raw, a.workers)
     (a.out / "gates.json").write_text(json.dumps(g, ensure_ascii=False, indent=1), encoding="utf-8")
     (a.out / "gates.md").write_text(_gates_md(g), encoding="utf-8")
     print(_gates_md(g))

@@ -174,3 +174,15 @@ def test_c5_flags_r_distribution_gap():
     assert rep["r"]["flag"] is True and rep["r"]["tv"] == 1.0
     same = pd.DataFrame({"kind": ["seam", "rep"] * 4, "r": [0.25, 0.25, 1.0, 1.0] * 2})
     assert sd.param_balance(same)["r"]["flag"] is False
+
+
+def test_c6_parallel_matches_serial(tmp_path):
+    root = _build(tmp_path / "ds", bad_seam=False, bad_rep=False)
+    man = pd.read_parquet(root / "ffpp/manifest_raw.parquet")
+    v1 = tmp_path / "v1"
+    for r in man.itertuples():
+        _wr(v1 / "ffpp", r.path[:-4] + ".png", cv2.resize(cv2.imread(str(root / "ffpp" / r.path)), (224, 224)))
+    pd.DataFrame({"path": [p[:-4] + ".png" for p in man.path]}).to_parquet(v1 / "ffpp/manifest_raw.parquet")
+    g1 = sd._c6(root / "ffpp", v1, man, 1)
+    g2 = sd._c6(root / "ffpp", v1, man, 2)
+    assert g1 == g2 and g1["pass"] is True

@@ -1454,6 +1454,46 @@ def test_rep_invisible_dropped(tmp_path, synth_target, cfg, monkeypatch):
     assert {d["reason"] for d in fd_} <= {"invisible", "no_mask", "small_mask"}  # lý do của lượt bốc cuối
 
 
+# ---------- v2: lỗi nhỏ sau review ----------
+def test_aug_zero_size_fake_is_unreadable(tmp_path, synth_target, cfg, monkeypatch):
+    """Container mở được nhưng báo kích thước 0x0 (không có frame) → unreadable, không phải size_mismatch."""
+    tid, real, fakes, keep, dets = synth_target
+    orig = ppf.frame_size
+    monkeypatch.setattr(ppf, "frame_size", lambda p: (0, 0) if Path(p) == Path(fakes["FSh"].path) else orig(p))
+    rows, drops = ppf.build_aug_target(tid, real, fakes, keep, dets, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    assert [(d["method"], d["reason"]) for d in drops if d["level"] == "video"] == [("FSh", "unreadable")]
+
+
+def test_aug_short_fake_frames_recorded(tmp_path, synth_target_static, cfg):
+    """Fake ngắn hơn real: frame keep ≥ số frame fake được ghi drop fake_short, không mất âm thầm."""
+    tid, real, fakes, keep, dets = synth_target_static
+    fakes = dict(fakes)
+    fakes["DF"] = ppf.Video("071_DF", "071", "train", "DF",
+                            _write_wh(tmp_path / "DF_short.avi", 40, lambda i: _static_frame(i, True)))
+    rows, drops = ppf.build_aug_target(tid, real, fakes, keep, dets, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    late = [f for f in keep if f >= 40]
+    assert late
+    short = [d for d in drops if d["reason"] == "fake_short"]
+    assert sorted(d["frame_idx"] for d in short) == late and {(d["method"], d["kind"]) for d in short} == {("DF", "rep")}
+    nrep = len([r for r in rows if r["kind"] == "rep"])
+    nfd = len([d for d in drops if d["kind"] == "rep" and d["level"] == "frame"])
+    assert nrep + nfd == 5 * len(keep)
+
+
+def test_summary_lists_new_video_drop_reasons(tmp_path, cfg):
+    drops = pd.DataFrame([{"level": "video", "split": "train", "method": m, "tid": "071", "video_id": "071",
+                           "frame_idx": -1, "kind": "rep", "reason": r}
+                          for m, r in (("NT", "size_mismatch"), ("FSh", "unreadable"), ("DF", "lag"))])
+    params = {"tau": 9.0, "misaligned_thr": 2.7, "seam_bg_thr": 3.0, "min_mask_frac": 0.0075,
+              "min_mask_frac_rule_met": True, "n_val_targets": 1, "fallback": {}}
+    ppf.write_ffpp_summary(tmp_path, pd.DataFrame(columns=ppf.RAW_COLS), pd.DataFrame(columns=ppf.AUG_COLS), drops,
+                           params, [], [], 0, cfg)
+    txt = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    sec = txt.split("## Cặp (tid, method) bị loại khỏi rep", 1)[1].split("\n## ", 1)[0]
+    for t in ("071/NT/size_mismatch", "071/FSh/unreadable", "071/DF/lag"):
+        assert t in sec
+
+
 def test_params_has_git_dirty(tmp_path, synth_ffpp):
     assert _run(synth_ffpp) == 0
     params = json.loads((tmp_path / "ffpp/params.json").read_text())
