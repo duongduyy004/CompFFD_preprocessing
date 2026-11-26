@@ -1333,6 +1333,32 @@ def test_aug_offset_out_of_frame(tmp_path, cfg):
     assert [r for r in rows if r["kind"] == "rep" and r["method"] == "DF"]
 
 
+# ---------- v2: lỗi theo từng method ----------
+def _garbage(path: Path) -> Path:
+    path.write_bytes(np.random.default_rng(0).integers(0, 256, 1024, dtype=np.uint8).tobytes())
+    return path
+
+
+def test_val_stats_unreadable_method(tmp_path, cfg):
+    rp = _write_rect(tmp_path / "real.avi", 60, False)
+    real = ppf.Video("071", "071", "val", "real", rp)
+    fakes = {"DF": ppf.Video("071_DF", "071", "val", "DF", _write_rect(tmp_path / "fake.avi", 60, True)),
+             "FSh": ppf.Video("071_FSh", "071", "val", "FSh", _garbage(tmp_path / "FSh.avi"))}
+    raw = ppf.process_raw_video(real, cfg, FakeDet(), tmp_path / "raw_out")
+    st = ppf.val_target_stats("071", real, fakes, raw.keep, raw.dets, cfg, FakeParser(), rp)
+    assert "FSh" not in st["pair_medians"] and "DF" in st["pair_medians"]
+    assert {r[0] for r in st["regions"]} == {"DF"}
+
+
+def test_aug_unreadable_method(tmp_path, synth_target, cfg):
+    tid, real, fakes, keep, dets = synth_target
+    fakes = dict(fakes)
+    fakes["FSh"] = ppf.Video("071_FSh", "071", "train", "FSh", _garbage(tmp_path / "FSh_bad.avi"))
+    rows, drops = ppf.build_aug_target(tid, real, fakes, keep, dets, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    assert [(d["method"], d["reason"]) for d in drops if d["level"] == "video"] == [("FSh", "unreadable")]
+    assert {r["method"] for r in rows if r["kind"] == "rep"} == {"DF", "F2F", "FS", "NT"}
+
+
 def test_params_has_git_dirty(tmp_path, synth_ffpp):
     assert _run(synth_ffpp) == 0
     params = json.loads((tmp_path / "ffpp/params.json").read_text())

@@ -947,15 +947,21 @@ def val_target_stats(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     real_fr = read_frames(real.path, keep)
     reenc_fr = read_frames(Path(reenc_path), keep)
     sz_real = frame_size(real.path)
-    dxs = {m: align_dx(sz_real, frame_size(v.path)) for m, v in fakes.items()}
-    fakes = {m: v for m, v in fakes.items() if dxs[m] is not None}  # khác H: không căn được, bỏ method
-    fake_fr = {}
+    dxs, fake_fr = {}, {}
     for m, v in fakes.items():
         try:
-            fake_fr[m] = read_frames(v.path, keep)
-        except IndexError:  # fake thiếu frame: đọc phần có được, bỏ các (frame, method) thiếu
-            n = count_frames(v.path)
-            fake_fr[m] = read_frames(v.path, [f for f in keep if f < n])
+            dx = align_dx(sz_real, frame_size(v.path))
+            if dx is None:  # khác H: không căn được, bỏ method
+                continue
+            try:
+                fr = read_frames(v.path, keep)
+            except IndexError:  # fake thiếu frame: đọc phần có được, bỏ các (frame, method) thiếu
+                n = count_frames(v.path)
+                fr = read_frames(v.path, [f for f in keep if f < n])
+        except (IOError, IndexError):  # video fake hỏng/không có frame: chỉ bỏ method này, không bỏ cả target
+            continue
+        dxs[m], fake_fr[m] = dx, fr
+    fakes = {m: fakes[m] for m in fake_fr}
     bg_hist = np.zeros(HIST_BINS, np.int64)
     pair_vals: dict[str, list] = {m: [] for m in fakes}
     reenc_vals: list = []
@@ -1177,7 +1183,12 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     sz_real = frame_size(real.path)
     dxs, wfs = {}, {}
     for m in list(methods):
-        sz_f = frame_size(fakes[m].path)
+        try:
+            sz_f = frame_size(fakes[m].path)
+        except IOError:  # video fake không mở được: chỉ bỏ method này
+            methods.remove(m)
+            drops.append(_adrop(real, -1, "video", "rep", "unreadable", m))
+            continue
         dx = align_dx(sz_real, sz_f)
         if dx is None:
             methods.remove(m)
@@ -1218,8 +1229,8 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
         for i in [f] + [f + d for d in cands[f]]:
             real_need.setdefault(i, []).append(geo[f][1])
     real_st = _read_cropped(real.path, real_need)
-    fake_st = {}
-    for m in methods:
+
+    def _read_fake(m):
         n_m = count_frames(fakes[m].path)
         need: dict = {}
         for f in keep:
@@ -1229,7 +1240,15 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
             for sh in range(-L, L + 1):
                 if 0 <= f + sh < n_m:
                     need.setdefault(f + sh, []).append(_fake_box(geo[f][1], cols, dxs[m]))
-        fake_st[m] = _read_cropped(fakes[m].path, need) if need else {}
+        return _read_cropped(fakes[m].path, need) if need else {}
+
+    fake_st = {}
+    for m in list(methods):
+        try:
+            fake_st[m] = _read_fake(m)
+        except (IOError, IndexError):  # video fake hỏng/không có frame: chỉ bỏ method này
+            methods.remove(m)
+            drops.append(_adrop(real, -1, "video", "rep", "unreadable", m))
 
     # nền từng frame keep (parse crop ngữ cảnh của real)
     bgs = {f: background_mask(face_hull(parser.parse([_view(real_st, f, geo[f][1])])[0]), cfg) for f in keep}
