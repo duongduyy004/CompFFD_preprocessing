@@ -654,19 +654,73 @@ def synth_target(tmp_path, cfg):
     return ("071", real, fakes, raw.keep, raw.dets)
 
 
-def test_aug_target_counts(tmp_path, synth_target, cfg):
+def _static_frame(i: int, rect: bool, every7: bool = False):
+    fr = np.full((128, 128, 3), 100, np.uint8)
+    if rect or (every7 and i % 7 == 3):
+        fr[80:96, 48:80] = 255
+    return fr
+
+
+@pytest.fixture
+def synth_target_static(tmp_path, cfg):
+    """Real tĩnh (xám 100); riêng frame i % 7 == 3 có chữ nhật miệng → láng giềng đó thấy được khi dán seam.
+    Fake tĩnh: real + chữ nhật miệng ở mọi frame."""
+    real_p = _write_wh(tmp_path / "real_s.avi", 60, lambda i: _static_frame(i, False, every7=True))
+    real = ppf.Video("071", "071", "train", "real", real_p)
+    fakes = {m: ppf.Video(f"071_{m}", "071", "train", m, _write_wh(tmp_path / f"{m}_s.avi", 60,
+                                                                    lambda i: _static_frame(i, True)))
+             for m in FAKE_METHODS}
+    raw = ppf.process_raw_video(real, cfg, FakeDet(), tmp_path / "raw_out")
+    return ("071", real, fakes, raw.keep, raw.dets)
+
+
+def test_choose_seam():
+    assert ppf.choose_seam([], 9.0) == "no_neighbor"
+    assert ppf.choose_seam([(1, 5, 12.0), (2, -7, 9.0)], 9.0) == "seam_visible"
+    assert ppf.choose_seam([(1, 5, 4.0), (2, -7, 1.5), (3, 6, 1.5)], 9.0) == (2, -7, 1.5)
+
+
+def test_aug_seam_min_visible(tmp_path, synth_target_static, cfg):
+    rows, drops = ppf.build_aug_target(*synth_target_static, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    seams = [r for r in rows if r["kind"] == "seam"]
+    assert seams and all(r["de_vis"] < PARAMS_SYNTH["tau"] for r in seams)
+    # frame không có chữ nhật: không bao giờ lấy láng giềng có chữ nhật (thấy được)
+    assert all((r["frame_idx"] + r["delta"]) % 7 != 3 for r in seams if r["frame_idx"] % 7 != 3)
+    # có ít nhất một frame mà ứng viên đầu tiên là láng giềng có chữ nhật → chọn ứng viên sau
+    assert any(r["tries"] > 1 for r in seams)
+
+
+def test_aug_seam_visible_keeps_reps(tmp_path, synth_target, cfg):  # real ramp 4/frame: mọi láng giềng thấy được
+    rows, drops = ppf.build_aug_target(*synth_target, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    keep = synth_target[3]
+    # chỉ seam có r nhỏ (phần dán bị làm mờ dưới tau) mới lọt; đa số láng giềng thấy được → seam_visible
+    assert all(r["de_vis"] < PARAMS_SYNTH["tau"] for r in rows if r["kind"] == "seam")
+    sd = [d for d in drops if d["kind"] == "seam"]
+    assert {d["reason"] for d in sd} <= {"seam_visible", "no_mask", "small_mask"}
+    vis_frames = {d["frame_idx"] for d in sd if d["reason"] == "seam_visible"}
+    assert len(vis_frames) > len(keep) // 2
+    rep_frames = {r["frame_idx"] for r in rows if r["kind"] == "rep"}
+    assert vis_frames & rep_frames == vis_frames  # frame hỏng seam vẫn có rep
+    nrep = len([r for r in rows if r["kind"] == "rep"])
+    nfd = len([d for d in drops if d["kind"] == "rep" and d["level"] == "frame"])
+    assert nrep > 0 and nrep + nfd == 5 * len(keep)
+    assert "no_seam_pair" not in {d["reason"] for d in drops}
+
+
+def test_aug_target_counts(tmp_path, synth_target_static, cfg):
+    synth_target = synth_target_static
     keep = synth_target[3]
     rows, drops = ppf.build_aug_target(*synth_target, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
     reps = [r for r in rows if r["kind"] == "rep"]
     seams = [r for r in rows if r["kind"] == "seam"]
     fd_ = [d for d in drops if d["kind"] == "rep" and d["level"] == "frame"]
-    assert {d["reason"] for d in fd_} <= {"small_mask", "no_mask"}
+    assert {d["reason"] for d in fd_} <= {"small_mask", "no_mask", "invisible"}
     assert len(reps) + len(fd_) == 5 * len(keep)  # mẫu rep không mất âm thầm
     for d in fd_:  # mẫu bị bỏ thì không có file rep trên đĩa
         assert not (tmp_path / "o" / "aug" / "train" / "rep" / d["method"] / "071" / f"{d['frame_idx']:05d}.jpg").exists()
     assert len(seams) + len([d for d in drops if d["kind"] == "seam"]) == len(keep)
     assert all(r["label"] == 1 for r in reps) and all(r["label"] == 0 for r in seams)
-    assert all(5 <= abs(r["delta"]) <= 10 and 1 <= r["tries"] <= 4 for r in seams)
+    assert seams and all(5 <= abs(r["delta"]) <= 10 and 1 <= r["tries"] <= cfg.seam_tries for r in seams)
     assert all(r["delta"] == 0 and np.isnan(r["de_bg"]) for r in reps)
     r0 = reps[0]
     assert r0["path"].endswith(".jpg") and r0["mask_path"].endswith(".png") and r0["jpeg_q"] == 95
@@ -684,10 +738,11 @@ def test_aug_target_counts(tmp_path, synth_target, cfg):
     assert not [d for d in drops if d["level"] == "video"]
 
 
-def test_aug_no_seam_drops_reps(tmp_path, synth_target, cfg):
-    rows, drops = ppf.build_aug_target(*synth_target, cfg, FakeParser(),
+def test_aug_no_neighbor_keeps_reps(tmp_path, synth_target_static, cfg):
+    rows, drops = ppf.build_aug_target(*synth_target_static, cfg, FakeParser(),
                                        {**PARAMS_SYNTH, "seam_bg_thr": -1.0}, tmp_path / "o")
-    assert rows == [] and {d["reason"] for d in drops} >= {"no_neighbor", "no_seam_pair"}
+    assert not [r for r in rows if r["kind"] == "seam"] and [r for r in rows if r["kind"] == "rep"]
+    assert "no_neighbor" in {d["reason"] for d in drops} and "no_seam_pair" not in {d["reason"] for d in drops}
 
 
 def test_aug_lag_detected(tmp_path, synth_target, cfg):
@@ -817,9 +872,9 @@ class _EmptyBgParser(FakeParser):
 
 def test_aug_empty_background_fails_seam(tmp_path, synth_target, cfg):
     rows, drops = ppf.build_aug_target(*synth_target, cfg, _EmptyBgParser(), PARAMS_SYNTH, tmp_path / "o")
-    assert rows == []
+    assert not [r for r in rows if r["kind"] == "seam"] and [r for r in rows if r["kind"] == "rep"]
     reasons = {d["reason"] for d in drops}
-    assert reasons >= {"no_neighbor", "no_seam_pair"}
+    assert "no_neighbor" in reasons and "no_seam_pair" not in reasons
     assert not [d for d in drops if d["level"] == "video"]  # không method nào bị bỏ vì lag/misaligned
 
 

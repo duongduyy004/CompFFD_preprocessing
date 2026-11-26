@@ -1168,6 +1168,15 @@ def _build_mask(parse_real, parse_other, real_crop, other_crop, eye_dist, s, rng
     return last
 
 
+def choose_seam(scored: list, tau: float):
+    """Chọn láng giềng seam. scored: [(tries_idx 1-based trong cands[f], delta, de_vis)] của các ứng viên đã qua
+    kiểm nền và geo_iou. Rỗng → "no_neighbor"; mọi de_vis ≥ tau → "seam_visible"; còn lại → (de_vis, tries_idx) nhỏ nhất."""
+    if not scored:
+        return "no_neighbor"
+    best = min(scored, key=lambda t: (t[2], t[0]))
+    return best if best[2] < tau else "seam_visible"
+
+
 def _aug_row(path, mask_path, kind, tid, real, f, method, res, delta, tries, de_bg, geo_min, seed,
              jpeg_q) -> dict:
     p = res["p"]
@@ -1325,37 +1334,41 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
         mp = U[int(rng.integers(0, len(U)))]
         sres = _build_mask(parse_real, pf[mp], rc, fc[mp], eye, s, rng, cfg, params)
         seam_fail = sres if isinstance(sres, str) else None
-        nb_info = None
         if seam_fail is None:
+            # duyệt MỌI ứng viên δ (không dừng ở ứng viên đạt đầu tiên): kiểm nền → geo_iou → mức thấy được trong mask
             real_ctx = _view(real_st, f, cbox)
-            tries = 0
-            for d in cands[f]:
-                tries += 1
+            ok = []
+            for i, d in enumerate(cands[f], 1):
                 # nền rỗng → de_bg = inf → ứng viên bị loại
                 de_bg = (_median_bg(delta_e(real_ctx, _view(real_st, f + d, cbox), cfg.de_blur_sigma), bg)
                          if bg.any() else float("inf"))
-                if de_bg > params["seam_bg_thr"]:
-                    continue
-                nb_crop = _view(real_st, f + d, box)
-                parse_nb = parser.parse([nb_crop])[0]
-                geo_min = min(geo_iou(parse_real, parse_nb, r, eye) for r in sres["regs"])
-                if geo_min >= cfg.geo_iou_min:
-                    nb_info = (d, tries, de_bg, geo_min, nb_crop)
-                    break
-            if nb_info is None:
-                seam_fail = "no_neighbor"
+                if de_bg <= params["seam_bg_thr"]:
+                    ok.append((i, d, de_bg, _view(real_st, f + d, box)))
+            info, scored = {}, []
+            if ok:
+                parsed_nb = parser.parse([t[3] for t in ok])  # một lần gọi cho mọi láng giềng đạt nền
+                for (i, d, de_bg, nb), parse_nb in zip(ok, parsed_nb):
+                    geo_min = min(geo_iou(parse_real, parse_nb, r, eye) for r in sres["regs"])
+                    if geo_min < cfg.geo_iou_min:
+                        continue
+                    dv = visible_de(rc, paste(rc, nb, sres["M"]), sres["M"], sres["p"]["r"], cfg.de_blur_sigma)
+                    scored.append((i, d, dv))
+                    info[i] = (de_bg, geo_min, nb)
+            pick = choose_seam(scored, params["tau"])
+            if isinstance(pick, str):
+                seam_fail = pick
         if seam_fail is not None:
+            # seam hỏng không kéo rep theo: chỉ ghi drop seam, vẫn sinh rep của frame này
             drops.append(_adrop(real, f, "frame", "seam", seam_fail, mp))
-            drops.extend(_adrop(real, f, "frame", "rep", "no_seam_pair", m) for m in U)
-            continue
-
-        d, tries, de_bg, geo_min, nb_crop = nb_info
-        rel = base / "seam" / tid / f"{f:05d}.jpg"
-        mrel = base / "masks" / "seam" / tid / f"{f:05d}.png"
-        save_img(out_dir / rel, paste(rc, nb_crop, sres["M"]), cfg.jpeg_quality)
-        save_mask(out_dir / mrel, sres["m0e"].astype(np.uint8) * 255)
-        rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), "seam", tid, real, f, mp, sres, d, tries, de_bg,
-                             geo_min, item_seed(tid, f, "seam"), cfg.jpeg_quality))
+        else:
+            tries, d, dv = pick
+            de_bg, geo_min, nb_crop = info[tries]
+            rel = base / "seam" / tid / f"{f:05d}.jpg"
+            mrel = base / "masks" / "seam" / tid / f"{f:05d}.png"
+            save_img(out_dir / rel, paste(rc, nb_crop, sres["M"]), cfg.jpeg_quality)
+            save_mask(out_dir / mrel, sres["m0e"].astype(np.uint8) * 255)
+            rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), "seam", tid, real, f, mp, {**sres, "de_vis": dv},
+                                 d, tries, de_bg, geo_min, item_seed(tid, f, "seam"), cfg.jpeg_quality))
 
         for m in U:
             rr = np.random.default_rng(item_seed(tid, f, m, "rep"))
