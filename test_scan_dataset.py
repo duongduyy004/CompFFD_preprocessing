@@ -197,5 +197,7 @@ def test_c3_is_a_rate():
     drops = pd.DataFrame(columns=["level", "reason"])
     g = sd.gates(basic, aug, man_aug, drops)
     assert g["C3"]["pass"] is True and g["C3"]["value"]["frac_d_lt_2"] == 0.005
-    aug.loc[:2, "d_in"] = 1.0
+    aug.loc[:5, "d_in"] = 1.0  # 3%: đạt (anh chấp nhận ~2,7% ở smoke 2, mức 5%)
+    assert sd.gates(basic, aug, man_aug, drops)["C3"]["pass"] is True
+    aug.loc[:10, "d_in"] = 1.0  # 5,5%: trượt
     assert sd.gates(basic, aug, man_aug, drops)["C3"]["pass"] is False

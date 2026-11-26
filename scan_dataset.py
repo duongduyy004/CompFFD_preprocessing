@@ -23,7 +23,7 @@ import pandas as pd
 SEAM_BAD, SEAM_SUSPECT = 15.0, 10.0
 C2_BAD_MAX, C2_SUSPECT_MAX = 0.01, 0.05
 REP_INVISIBLE = 2.0
-C3_MAX = 0.01  # sau smoke: rep r = 0.25 được giữ (thấy được đo trên nội dung) nên không đòi bằng 0
+C3_MAX = 0.05  # smoke 2 (26/11): rep r = 0.25 có ~2,7% d < 2; anh chấp nhận giữ r = 0.25
 C4_RATIO = 0.8
 C5_FLAG = 0.10
 C6_N, C6_MAX = 2000, 2.0
