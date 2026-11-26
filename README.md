@@ -1,6 +1,12 @@
 # preprocess_ffpp — tiền xử lý FF++ và Celeb-DF v2
 
-Một script (`preprocess_ffpp.py`) sinh ảnh mặt 224×224 cho FF++ c23 (raw + ảnh tăng cường `rep`/`seam` cho train) và Celeb-DF v2 (test). Luồng chi tiết: `CompFFD/luong_preprocessing_224_2026-11-14.md`.
+Một script (`preprocess_ffpp.py`) sinh crop mặt ở **độ phân giải gốc** (JPEG q95, 4:4:4; mask PNG; không resize) cho FF++ c23 (raw + ảnh tăng cường `rep`/`seam` cho train) và Celeb-DF v2 (test).
+
+- Luồng v1: `CompFFD/luong_preprocessing_224_2026-11-14.md`.
+- Thay đổi v2: `CompFFD/thiet_ke_preprocessing_v2_2026-11-26.md`.
+- Bản v1 (ảnh PNG 224) giữ ở tag `preprocessing_v1`.
+
+> **Lưu ý:** detector hiện chỉ nhận ảnh 224×224 (`detector/ffd/data/transforms.py`), nên **chưa train được với dữ liệu v2**. Phần detector đọc ảnh có kích thước bất kỳ là một việc riêng, làm sau.
 
 ## Cài môi trường (máy GPU, Windows, PowerShell)
 
@@ -34,7 +40,7 @@ ffmpeg -version          # cần ffmpeg có libx264 trong PATH (cài ngoài pip)
 Copy-Item config.example.yaml config.yaml
 ```
 
-Sửa trong `config.yaml`: `data_root` (thư mục FF++ c23 chứa `original/`, `Deepfakes/`, `Face2Face/`, `FaceSwap/`, `NeuralTextures/`, `FaceShifter/`), `out_root` (nơi ghi kết quả), `celebdf_root` (thư mục Celeb-DF v2 có `List_of_testing_videos.txt`; để `null` nếu chưa chạy Celeb-DF), `device` (`cuda` hoặc `cpu`). Các ngưỡng còn lại giữ như file mẫu (đã chốt; chỉ chỉnh trên val).
+Sửa trong `config.yaml`: `data_root` (thư mục FF++ c23 chứa `original/`, `Deepfakes/`, `Face2Face/`, `FaceSwap/`, `NeuralTextures/`, `FaceShifter/`), `out_root` (nơi ghi kết quả), `celebdf_root` (thư mục Celeb-DF v2 có `List_of_testing_videos.txt`; để `null` nếu chưa chạy Celeb-DF), `device` (`cuda` hoặc `cpu`). Các ngưỡng còn lại giữ như file mẫu (đã chốt; chỉ chỉnh trên val). Config v1 có khóa `save_size` sẽ bị báo lỗi khóa lạ: thay bằng `jpeg_quality: 95`.
 
 ## Chạy
 
@@ -66,23 +72,47 @@ python preprocess_ffpp.py --config config.yaml --workers 4
 ```
 <out_root>/
 ├─ ffpp/
-│   ├─ raw/{train,val,test}/{real,DF,F2F,FS,NT,FSh}/<video_id>/<frame>.png
-│   ├─ aug/train/{rep/<method>,seam,masks/...}/<tid>/<frame>.png
+│   ├─ raw/{train,val,test}/{real,DF,F2F,FS,NT,FSh}/<video_id>/<frame>.jpg
+│   ├─ aug/train/{rep/<method>,seam}/<tid>/<frame>.jpg, aug/train/masks/.../<tid>/<frame>.png
 │   ├─ manifest_raw.parquet, manifest_aug.parquet, drops.parquet
 │   ├─ params.json        ← ngưỡng (từ val), config, phiên bản thư viện, git commit
 │   ├─ summary.md         ← số liệu, lý do loại, seam_fraction trước/sau cân bằng
 │   └─ summary_grid.png   ← 20 cặp rep | seam để xem tay
 └─ celebdf/
-    ├─ test/{real,fake}/<video_id>/<frame>.png
+    ├─ test/{real,fake}/<video_id>/<frame>.jpg
     └─ manifest.parquet, drops.parquet, summary.md
 ```
 
+Ảnh và mask có cùng kích thước crop. Manifest có thêm các cột `w`, `h`, `jpeg_q`; `manifest_aug` có thêm `de_vis`.
+
+### Quy tắc aug v2 và các lý do loại mới
+
+- **F2F/NT bị cắt giữa theo chiều rộng** (ví dụ 720 → 704): fake được căn bằng `dx = (W_real − W_fake)//2`.
+  - Khác chiều cao: `size_mismatch` (cả video).
+  - Hộp crop vượt khung fake: `out_of_frame` (frame).
+- **Video fake hỏng:** chỉ bỏ method đó (`unreadable`), không bỏ cả target.
+- **Rep phải thấy được:** `de_vis` = median ΔE giữa ảnh real và ảnh đã dán, trên vùng {M > 0,5·r}. Phải ≥ `tau`; nếu không thì bốc lại mask, hết lượt thì loại `invisible`.
+- **Seam:** duyệt mọi ứng viên δ, rồi chọn láng giềng có `de_vis` nhỏ nhất.
+  - Nhận khi `de_vis < tau`.
+  - Không còn láng giềng nào qua kiểm nền và `geo_iou`: `no_neighbor`. Có láng giềng nhưng mọi láng giềng đều thấy được: `seam_visible`.
+  - Seam hỏng **không** kéo rep của frame đó theo (bỏ lý do `no_seam_pair`).
+
 Sau mỗi lần chạy, xem `ffpp/summary.md` (không có `GATE FAILED`; seam_fraction hai lớp chênh ≤ 0,05), `ffpp/summary_grid.png` (rep dán đúng bộ phận, seam không lệch) và `celebdf/summary.md`.
+
+## Quét chốt kiểm (C1–C6)
+
+```powershell
+python scan_dataset.py --root <out_root> --out <thư_mục_kết_quả> [--v1 <out_root_v1>] [--workers 12]
+```
+
+- Ghi `gates.json` / `gates.md`, `scan_*.parquet`, `seam_bong_doi.csv`, `rep_khong_thay_dan.csv`.
+- Mã thoát `1` nếu có chốt trượt.
+- `d_in` đo giống lần quét v1: trung bình |aug − real raw| trong mask.
 
 ## Test (máy local, không cần GPU)
 
 ```powershell
-python -m pytest test_preprocess_ffpp.py -q
+python -m pytest test_preprocess_ffpp.py test_scan_dataset.py -q
 ```
 
 Test dùng detector/parser giả và video tổng hợp; code GPU (RetinaFace, BiSeNet) chỉ kiểm được khi chạy thật trên máy GPU.
