@@ -35,3 +35,6 @@ weights/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Đầu ra chạy thử (smoke) để trong repo
+preprocessing_v2_smoke/

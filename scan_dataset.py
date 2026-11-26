@@ -23,6 +23,7 @@ import pandas as pd
 SEAM_BAD, SEAM_SUSPECT = 15.0, 10.0
 C2_BAD_MAX, C2_SUSPECT_MAX = 0.01, 0.05
 REP_INVISIBLE = 2.0
+C3_MAX = 0.01  # sau smoke: rep r = 0.25 được giữ (thấy được đo trên nội dung) nên không đòi bằng 0
 C4_RATIO = 0.8
 C5_FLAG = 0.10
 C6_N, C6_MAX = 2000, 2.0
@@ -167,7 +168,8 @@ def gates(basic: pd.DataFrame, aug: pd.DataFrame, man_aug: pd.DataFrame, drops: 
     g["C2"] = {"value": {"n_seam": len(seam), "frac_d_gt_15": fb, "frac_d_10_15": fs},
                "pass": fb < C2_BAD_MAX and fs < C2_SUSPECT_MAX}
     ninv = int((rep.d_in < REP_INVISIBLE).sum())
-    g["C3"] = {"value": {"n_rep": len(rep), "n_d_lt_2": ninv}, "pass": ninv == 0}
+    finv = ninv / len(rep) if len(rep) else 0.0
+    g["C3"] = {"value": {"n_rep": len(rep), "n_d_lt_2": ninv, "frac_d_lt_2": finv}, "pass": finv < C3_MAX}
     cnt = man_aug[man_aug.kind == "rep"].method.value_counts().to_dict() if len(man_aug) else {}
     df_ = cnt.get("DF", 0)
     n_mis = int(((drops.reason == "misaligned") & (drops.level == "video")).sum()) if len(drops) else 0

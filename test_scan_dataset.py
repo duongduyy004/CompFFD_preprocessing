@@ -186,3 +186,16 @@ def test_c6_parallel_matches_serial(tmp_path):
     g1 = sd._c6(root / "ffpp", v1, man, 1)
     g2 = sd._c6(root / "ffpp", v1, man, 2)
     assert g1 == g2 and g1["pass"] is True
+
+
+def test_c3_is_a_rate():
+    """Sau smoke: rep r = 0.25 được giữ (đo thấy được trên nội dung) → C3 là tỉ lệ d_in < 2 dưới 1%."""
+    aug = pd.DataFrame({"kind": ["rep"] * 200, "d_in": [1.0] + [20.0] * 199, "d_far": 0.0, "st": "ok"})
+    basic = pd.DataFrame({"status": ["ok"], "wh_ok": [True], "group": ["raw_real"], "w_file": [10], "h_file": [10],
+                          "bytes": [100]})
+    man_aug = pd.DataFrame({"kind": ["rep"] * 200, "method": ["DF"] * 200})
+    drops = pd.DataFrame(columns=["level", "reason"])
+    g = sd.gates(basic, aug, man_aug, drops)
+    assert g["C3"]["pass"] is True and g["C3"]["value"]["frac_d_lt_2"] == 0.005
+    aug.loc[:2, "d_in"] = 1.0
+    assert sd.gates(basic, aug, man_aug, drops)["C3"]["pass"] is False

@@ -856,14 +856,16 @@ def mask_frac_final(M: np.ndarray, r: float) -> float:
     return float(np.mean(M > 0.5 * r))
 
 
-def visible_de(base: np.ndarray, pasted: np.ndarray, M: np.ndarray, r: float, blur_sigma: float) -> float:
-    """Mức thay đổi nhìn thấy được do dán: median ΔE(base, pasted) trên {M > 0.5·r}. Vùng rỗng → 0.0.
+def visible_de(base: np.ndarray, src: np.ndarray, M: np.ndarray, r: float, blur_sigma: float) -> float:
+    """Khác biệt NỘI DUNG giữa ảnh nền và ảnh nguồn sắp dán: median ΔE(base, src) trên {M > 0.5·r}. Rỗng → 0.0.
 
+    Đo trước paste nên r (độ đậm khi dán) không tham gia chọn lọc: phân bố r của seam và rep giữ như lúc bốc
+    (smoke v2: đo sau paste làm rep mất gần hết r = 0.25 còn seam thì không → tín hiệu nhãn).
     Dùng chung cho rep (phải ≥ tau) và seam (phải < tau)."""
     region = M > 0.5 * r
     if not region.any():
         return 0.0
-    return float(np.median(delta_e(base, pasted, blur_sigma)[region]))
+    return float(np.median(delta_e(base, src, blur_sigma)[region]))
 
 
 # ---------- Task 7: thống kê val và ngưỡng ----------
@@ -1134,7 +1136,7 @@ def _build_mask(parse_real, parse_other, real_crop, other_crop, eye_dist, s, rng
                 src_vis: bool = False):
     """Bước 5: mask từ cặp (real, nguồn). Trả str (lý do bỏ) hoặc dict kết quả. Thứ tự rng: [vùng, erode, soft_mask] × (≤ mask_tries).
 
-    src_vis=True (rep): phần dán phải thấy được, visible_de ≥ tau; không thì bốc lại như small_mask.
+    src_vis=True (rep): nội dung dán phải khác real thấy được, visible_de(real, nguồn) ≥ tau; không thì bốc lại.
     Hết lượt → lý do của lượt cuối ("small_mask" hoặc "invisible")."""
     labels = build_regions(parse_real, parse_other, eye_dist, cfg).labels.copy()
     for r in SAMPLE_REGIONS:
@@ -1159,7 +1161,7 @@ def _build_mask(parse_real, parse_other, real_crop, other_crop, eye_dist, s, rng
             continue
         dv = float("nan")
         if src_vis:
-            dv = visible_de(real_crop, paste(real_crop, other_crop, M), M, p["r"], cfg.de_blur_sigma)
+            dv = visible_de(real_crop, other_crop, M, p["r"], cfg.de_blur_sigma)
             if dv < params["tau"]:
                 last = "invisible"
                 continue
@@ -1355,7 +1357,7 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
                     geo_min = min(geo_iou(parse_real, parse_nb, r, eye) for r in sres["regs"])
                     if geo_min < cfg.geo_iou_min:
                         continue
-                    dv = visible_de(rc, paste(rc, nb, sres["M"]), sres["M"], sres["p"]["r"], cfg.de_blur_sigma)
+                    dv = visible_de(rc, nb, sres["M"], sres["p"]["r"], cfg.de_blur_sigma)
                     scored.append((i, d, dv))
                     info[i] = (de_bg, geo_min, nb)
             pick = choose_seam(scored, params["tau"])
@@ -1994,44 +1996,57 @@ def _real_phashes(ff: Path, man_raw: pd.DataFrame, split: str) -> dict:
     return out
 
 
-def balance_aug(man_raw_train: pd.DataFrame, man_aug: pd.DataFrame) -> tuple[pd.DataFrame, list]:
-    """Cân bằng toàn cục seam_fraction (file chốt, Bước 6). Hàm thuần, xác định.
-
-    p_real = S/(R+S), p_fake = P/(F+P). Bên cao hơn bị bỏ bớt về mức bên kia: seam có item_seed(tid, f, "balance")
-    nhỏ nhất, hoặc rep có item_seed(tid, f, method, "balance") nhỏ nhất. Ảnh/mask giữ trên đĩa.
-    Trả (man_aug đã giữ, list drops reason "balance").
-    """
-    tr = man_raw_train[man_raw_train.split == "train"] if len(man_raw_train) else man_raw_train
-    R = int((tr.label == 0).sum()) if len(tr) else 0
-    F = int((tr.label == 1).sum()) if len(tr) else 0
-    if not len(man_aug):
-        return man_aug, []
-    S = int((man_aug.kind == "seam").sum())
-    P = int((man_aug.kind == "rep").sum())
+def _balance_one(R: int, F: int, aug: pd.DataFrame) -> tuple[str | None, list]:
+    """Một nhóm (một target): p_real = S/(R+S), p_fake = P/(F+P); trả (kind bị bớt, chỉ số bị bỏ)."""
+    S = int((aug.kind == "seam").sum())
+    P = int((aug.kind == "rep").sum())
     p_real = S / (R + S) if (R + S) else 0.0
     p_fake = P / (F + P) if (F + P) else 0.0
     # Giữ S' = floor(P·R/F) (seam) hoặc P' = floor(S·F/R) (rep) bằng số nguyên (tương đương công thức p_fake·R/(1−p_fake)
     # nhưng không dính sai số float). Dung sai một mẫu: bên cao hơn chỉ bị bỏ khi vẫn cao hơn bên kia dù bên kia thêm
     # một mẫu. Lý do: sau floor nguyên, khi tỉ lệ không nguyên bên bị cắt có thể thấp hơn hẳn bên kia, nên gọi lại sẽ
-    # cắt chiều ngược lại (mất idempotent). Phía rep chênh còn lại tối đa ~1/R.
+    # cắt chiều ngược lại (mất idempotent).
     if p_real > p_fake and p_real > (P + 1) / (F + P + 1):
         kind, keep_n, total = "seam", (P * R // F if F else 0), S
     elif p_fake > p_real and p_fake > (S + 1) / (R + S + 1):
         kind, keep_n, total = "rep", (S * F // R if R else 0), P
     else:
-        return man_aug, []
+        return None, []
 
     def key(i):
-        r = man_aug.loc[i]
+        r = aug.loc[i]
         parts = (r.tid, int(r.frame_idx)) if kind == "seam" else (r.tid, int(r.frame_idx), r.method)
         return (item_seed(*parts, "balance"), *parts)
-    idx = [i for i, k in zip(man_aug.index, man_aug.kind) if k == kind]
-    drop_idx = sorted(idx, key=key)[:max(0, total - keep_n)]
-    drops = []
-    for i in drop_idx:
-        r = man_aug.loc[i]
-        drops.append({"level": "sample", "split": "train", "method": r.method, "tid": r.tid,
-                      "video_id": r.video_id, "frame_idx": int(r.frame_idx), "kind": kind, "reason": "balance"})
+    idx = [i for i, k in zip(aug.index, aug.kind) if k == kind]
+    return kind, sorted(idx, key=key)[:max(0, total - keep_n)]
+
+
+def balance_aug(man_raw_train: pd.DataFrame, man_aug: pd.DataFrame) -> tuple[pd.DataFrame, list]:
+    """Cân bằng seam_fraction THEO TỪNG TARGET (file chốt, Bước 6; v2). Hàm thuần, xác định.
+
+    Trong mỗi tid: p_real = S/(R+S), p_fake = P/(F+P); bên cao hơn bị bỏ bớt về mức bên kia: seam có
+    item_seed(tid, f, "balance") nhỏ nhất, hoặc rep có item_seed(tid, f, method, "balance") nhỏ nhất.
+    Cân theo target (không toàn cục) để seam và rep có cùng phân bố target, do đó cùng phân bố cỡ mặt
+    (smoke v2: target mặt nhỏ ít seam → cân toàn cục để seam thiên về mặt lớn). Ảnh/mask giữ trên đĩa.
+    Trả (man_aug đã giữ, list drops reason "balance").
+    """
+    if not len(man_aug):
+        return man_aug, []
+    tr = man_raw_train[man_raw_train.split == "train"] if len(man_raw_train) else man_raw_train
+    if len(tr):
+        R_t = tr[tr.label == 0].groupby("tid").size().to_dict()
+        F_t = tr[tr.label == 1].groupby("tid").size().to_dict()
+    else:
+        R_t, F_t = {}, {}
+    drops, drop_idx = [], []
+    for tid in sorted(set(man_aug.tid)):
+        sub = man_aug[man_aug.tid == tid]
+        kind, idx = _balance_one(int(R_t.get(tid, 0)), int(F_t.get(tid, 0)), sub)
+        for i in idx:
+            r = man_aug.loc[i]
+            drops.append({"level": "sample", "split": "train", "method": r.method, "tid": r.tid,
+                          "video_id": r.video_id, "frame_idx": int(r.frame_idx), "kind": kind, "reason": "balance"})
+        drop_idx += idx
     return man_aug.drop(index=drop_idx).reset_index(drop=True), drops
 
 

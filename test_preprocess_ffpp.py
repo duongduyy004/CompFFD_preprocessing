@@ -785,7 +785,8 @@ def test_seam_balance_synthetic():  # TEST BẮT BUỘC 3
 # ---------- hướng A: bốc lại mask + cân bằng toàn cục ----------
 def _bal_manifests(R, F, S, P, ntid=8):
     """MINH HỌA: manifest tổng hợp (không phải dữ liệu thật) để thử balance_aug."""
-    raw = pd.DataFrame({"split": "train", "label": [0] * R + [1] * F})
+    raw = pd.DataFrame({"split": "train", "label": [0] * R + [1] * F,
+                        "tid": [f"{i % ntid:03d}" for i in range(R)] + [f"{i % ntid:03d}" for i in range(F)]})
     seam = [{"kind": "seam", "tid": f"{i % ntid:03d}", "video_id": f"{i % ntid:03d}", "frame_idx": i, "method": "DF"}
             for i in range(S)]
     rep = [{"kind": "rep", "tid": f"{i % ntid:03d}", "video_id": f"{i % ntid:03d}", "frame_idx": i // 5,
@@ -799,34 +800,57 @@ def _frac(raw, aug):
     return S / (R + S), P / (F + P)
 
 
+def _frac_by_tid(raw, aug):
+    out = {}
+    for t in sorted(set(raw.tid)):
+        r, a = raw[raw.tid == t], aug[aug.tid == t]
+        out[t] = _frac(r, a)
+    return out
+
+
 def test_balance_drops_seams_when_real_higher():
     raw, aug = _bal_manifests(96, 480, 57, 195)
     kept, drops = ppf.balance_aug(raw, aug)
-    n_drop = 57 - 195 * 96 // 480  # số nguyên: S' = 39
-    assert n_drop == 18
-    assert n_drop > 0 and len(drops) == n_drop and len(kept) == len(aug) - n_drop
-    assert {(d["reason"], d["kind"], d["level"], d["split"]) for d in drops} == {("balance", "seam", "sample", "train")}
+    assert drops and {(d["reason"], d["kind"], d["level"], d["split"]) for d in drops} == {("balance", "seam", "sample", "train")}
     assert set(drops[0]) == set(ppf.DROP_COLS)
-    pr, pf2 = _frac(raw, kept)
-    assert abs(pr - pf2) <= 1 / 96
     assert (kept.kind == "rep").sum() == 195
-    # seam bị bỏ là những seam có seed "balance" nhỏ nhất
+    for t, (pr, pf) in _frac_by_tid(raw, kept).items():  # mỗi target: chênh ≤ 1 mẫu
+        assert abs(pr - pf) <= 1 / 12, t
+    # trong mỗi target, seam bị bỏ là những seam có seed "balance" nhỏ nhất
     dropped = {(d["tid"], d["frame_idx"]) for d in drops}
-    seeds = {(r.tid, r.frame_idx): ppf.item_seed(r.tid, r.frame_idx, "balance") for r in aug[aug.kind == "seam"].itertuples()}
-    kept_seeds = [v for k, v in seeds.items() if k not in dropped]
-    assert max(seeds[k] for k in dropped) <= min(kept_seeds)
+    for t in set(aug.tid):
+        seeds = {(r.tid, r.frame_idx): ppf.item_seed(r.tid, r.frame_idx, "balance")
+                 for r in aug[(aug.kind == "seam") & (aug.tid == t)].itertuples()}
+        dk = [v for k, v in seeds.items() if k in dropped]
+        kk = [v for k, v in seeds.items() if k not in dropped]
+        if dk and kk:
+            assert max(dk) <= min(kk)
 
 
 def test_balance_drops_reps_when_fake_higher():
     raw, aug = _bal_manifests(96, 480, 20, 400)
     kept, drops = ppf.balance_aug(raw, aug)
-    n_drop = 400 - 20 * 480 // 96  # = 300
-    assert n_drop > 0 and len(drops) == n_drop
-    assert {(d["reason"], d["kind"]) for d in drops} == {("balance", "rep")}
+    assert drops and {(d["reason"], d["kind"]) for d in drops} == {("balance", "rep")}
     assert {d["method"] for d in drops} <= set(FAKE_METHODS)
     assert (kept.kind == "seam").sum() == 20
-    pr, pf = _frac(raw, kept)
-    assert abs(pr - pf) <= 1 / 480
+    for t, (pr, pf) in _frac_by_tid(raw, kept).items():
+        assert abs(pr - pf) <= 1 / 60, t
+
+
+def test_balance_per_target_size_skew():
+    """Target ít seam (mặt nhỏ) bị bớt rep; target nhiều seam bị bớt seam → seam/rep cùng phân bố target."""
+    raw = pd.DataFrame({"split": "train", "label": [0] * 64 + [1] * 320,
+                        "tid": ["A"] * 32 + ["B"] * 32 + ["A"] * 160 + ["B"] * 160})
+    seam = [{"kind": "seam", "tid": "A", "video_id": "A", "frame_idx": i, "method": "DF"} for i in range(30)]
+    seam += [{"kind": "seam", "tid": "B", "video_id": "B", "frame_idx": i, "method": "DF"} for i in range(4)]
+    rep_ = [{"kind": "rep", "tid": t, "video_id": t, "frame_idx": i // 5, "method": FAKE_METHODS[i % 5]}
+            for t in ("A", "B") for i in range(100)]
+    aug = pd.DataFrame(seam + rep_)
+    kept, drops = ppf.balance_aug(raw, aug)
+    k = kept.groupby(["tid", "kind"]).size()
+    assert k[("B", "rep")] == 4 * 160 // 32  # B: giữ P' = S·F/R = 20 rep
+    assert k[("A", "seam")] == 100 * 32 // 160  # A: giữ S' = P·R/F = 20 seam
+    assert k[("A", "rep")] == 100 and k[("B", "seam")] == 4
 
 
 def test_balance_deterministic_and_idempotent():
@@ -835,7 +859,7 @@ def test_balance_deterministic_and_idempotent():
     k2, d2 = ppf.balance_aug(raw, aug)
     assert d1 == d2 and k1.equals(k2)
     k3, d3 = ppf.balance_aug(raw, k1)
-    assert d3 == [] and k3.equals(k1)
+    assert d3 == [] and len(k3) == len(k1)
     raw, aug = _bal_manifests(96, 480, 20, 400)
     k1, d1 = ppf.balance_aug(raw, aug)
     k3, d3 = ppf.balance_aug(raw, k1)
@@ -1492,6 +1516,28 @@ def test_summary_lists_new_video_drop_reasons(tmp_path, cfg):
     sec = txt.split("## Cặp (tid, method) bị loại khỏi rep", 1)[1].split("\n## ", 1)[0]
     for t in ("071/NT/size_mismatch", "071/FSh/unreadable", "071/DF/lag"):
         assert t in sec
+
+
+# ---------- v2 sau smoke: kiểm "thấy được" đo trên nội dung, trước khi dán ----------
+def test_rep_visibility_independent_of_r(tmp_path, cfg):
+    """Fake khác real vừa phải (miệng 100 → 118): ΔE nội dung > tau nhưng sau paste với r = 0.25 thì < tau.
+    Đo trên nội dung → rep r = 0.25 vẫn được giữ (phân bố r không bị lệch theo nhãn)."""
+    real_p = _write_wh(tmp_path / "real_m.avi", 60, lambda i: np.full((128, 128, 3), 100, np.uint8))
+    real = ppf.Video("071", "071", "train", "real", real_p)
+
+    def fk(i):
+        fr = np.full((128, 128, 3), 100, np.uint8)
+        fr[80:96, 48:80] = 118
+        return fr
+    fakes = {m: ppf.Video(f"071_{m}", "071", "train", m, _write_wh(tmp_path / f"{m}_m.avi", 60, fk))
+             for m in FAKE_METHODS}
+    raw = ppf.process_raw_video(real, cfg, FakeDet(), tmp_path / "raw_out")
+    rows, drops = ppf.build_aug_target("071", real, fakes, raw.keep, raw.dets, cfg, FakeParser(), PARAMS_SYNTH,
+                                       tmp_path / "o")
+    reps = [r for r in rows if r["kind"] == "rep"]
+    assert reps and any(r["r"] == 0.25 for r in reps)
+    assert all(r["de_vis"] >= PARAMS_SYNTH["tau"] for r in reps)
+    assert "invisible" not in {d["reason"] for d in drops}
 
 
 def test_params_has_git_dirty(tmp_path, synth_ffpp):

@@ -91,11 +91,14 @@ python preprocess_ffpp.py --config config.yaml --workers 4
   - Khác chiều cao: `size_mismatch` (cả video).
   - Hộp crop vượt khung fake: `out_of_frame` (frame).
 - **Video fake hỏng:** chỉ bỏ method đó (`unreadable`), không bỏ cả target.
-- **Rep phải thấy được:** `de_vis` = median ΔE giữa ảnh real và ảnh đã dán, trên vùng {M > 0,5·r}. Phải ≥ `tau`; nếu không thì bốc lại mask, hết lượt thì loại `invisible`.
-- **Seam:** duyệt mọi ứng viên δ, rồi chọn láng giềng có `de_vis` nhỏ nhất.
+- **Rep phải thấy được:** `de_vis` = median ΔE giữa ảnh real và **ảnh nguồn sắp dán** (đo trước paste), trên vùng {M > 0,5·r}. Phải ≥ `tau`; nếu không thì bốc lại mask, hết lượt thì loại `invisible`.
+  - Đo trước paste nên r không tham gia chọn lọc, và phân bố r của seam và rep giữ như lúc bốc.
+- **Seam:** duyệt mọi ứng viên δ, rồi chọn láng giềng có `de_vis` (ΔE real↔láng giềng trên cùng vùng) nhỏ nhất.
   - Nhận khi `de_vis < tau`.
   - Không còn láng giềng nào qua kiểm nền và `geo_iou`: `no_neighbor`. Có láng giềng nhưng mọi láng giềng đều thấy được: `seam_visible`.
   - Seam hỏng **không** kéo rep của frame đó theo (bỏ lý do `no_seam_pair`).
+- **Cân bằng seam/rep theo từng target**, không cân toàn cục. Nhờ vậy seam và rep có cùng phân bố target, tức cùng phân bố cỡ mặt.
+- Frame vượt độ dài video fake: `fake_short`.
 
 Sau mỗi lần chạy, xem `ffpp/summary.md` (không có `GATE FAILED`; seam_fraction hai lớp chênh ≤ 0,05), `ffpp/summary_grid.png` (rep dán đúng bộ phận, seam không lệch) và `celebdf/summary.md`.
 
