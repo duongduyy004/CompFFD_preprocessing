@@ -6,7 +6,7 @@ Một script (`preprocess_ffpp.py`) sinh crop mặt ở **độ phân giải g�
 - Thay đổi v2: `CompFFD/thiet_ke_preprocessing_v2_2026-11-26.md`.
 - Bản v1 (ảnh PNG 224) giữ ở tag `preprocessing_v1`.
 
-> **Lưu ý:** detector hiện chỉ nhận ảnh 224×224 (`detector/ffd/data/transforms.py`), nên **chưa train được với dữ liệu v2**. Phần detector đọc ảnh có kích thước bất kỳ là một việc riêng, làm sau.
+> **Detector:** đọc được dữ liệu này từ 26/11 (resize về 224 khi nạp, `detector/ffd/data/transforms.py::to_size`; chạy `python -m ffd.cli main` cho 3 arm `raw`, `raw_aug`, `raw_rep`). Run trên dữ liệu này phải so với đối chứng `raw` train lại trên chính nó, không so với run cũ (tag `detector_v1`).
 
 ## Cài môi trường (máy GPU, Windows, PowerShell)
 
