@@ -856,6 +856,16 @@ def mask_frac_final(M: np.ndarray, r: float) -> float:
     return float(np.mean(M > 0.5 * r))
 
 
+def visible_de(base: np.ndarray, pasted: np.ndarray, M: np.ndarray, r: float, blur_sigma: float) -> float:
+    """Mức thay đổi nhìn thấy được do dán: median ΔE(base, pasted) trên {M > 0.5·r}. Vùng rỗng → 0.0.
+
+    Dùng chung cho rep (phải ≥ tau) và seam (phải < tau)."""
+    region = M > 0.5 * r
+    if not region.any():
+        return 0.0
+    return float(np.median(delta_e(base, pasted, blur_sigma)[region]))
+
+
 # ---------- Task 7: thống kê val và ngưỡng ----------
 # Ngưỡng chỉ tính trên FF++ val (không dùng test). ΔE lưu uint8 = ΔE × 4, giải mã /4 trước dm_mask (Ruling R1).
 HIST_BINS = 256
@@ -1120,8 +1130,12 @@ def _view(store: dict, idx: int, box) -> np.ndarray:
     return arr[y0 - uy0:y1 - uy0, x0 - ux0:x1 - ux0]
 
 
-def _build_mask(parse_real, parse_other, real_crop, other_crop, eye_dist, s, rng, cfg, params):
-    """Bước 5: mask từ cặp (real, nguồn). Trả str (lý do bỏ) hoặc dict kết quả. Thứ tự rng: [vùng, erode, soft_mask] × (≤ mask_tries)."""
+def _build_mask(parse_real, parse_other, real_crop, other_crop, eye_dist, s, rng, cfg, params,
+                src_vis: bool = False):
+    """Bước 5: mask từ cặp (real, nguồn). Trả str (lý do bỏ) hoặc dict kết quả. Thứ tự rng: [vùng, erode, soft_mask] × (≤ mask_tries).
+
+    src_vis=True (rep): phần dán phải thấy được, visible_de ≥ tau; không thì bốc lại như small_mask.
+    Hết lượt → lý do của lượt cuối ("small_mask" hoặc "invisible")."""
     labels = build_regions(parse_real, parse_other, eye_dist, cfg).labels.copy()
     for r in SAMPLE_REGIONS:
         if geo_iou(parse_real, parse_other, r, eye_dist) < cfg.geo_iou_min:
@@ -1140,10 +1154,18 @@ def _build_mask(parse_real, parse_other, real_crop, other_crop, eye_dist, s, rng
         m0e, ek = erode_mask(m0, rng, cfg, s, thr_px)
         M, p = soft_mask(m0e, union, rng, cfg, s)
         mf = mask_frac_final(M, p["r"])
-        if mf >= params["min_mask_frac"]:
-            return {"M": M, "m0e": m0e, "regs": regs, "erode_k": ek, "p": p, "mask_frac_final": mf,
-                    "mask_tries": n_try}
-    return "small_mask"
+        if mf < params["min_mask_frac"]:
+            last = "small_mask"
+            continue
+        dv = float("nan")
+        if src_vis:
+            dv = visible_de(real_crop, paste(real_crop, other_crop, M), M, p["r"], cfg.de_blur_sigma)
+            if dv < params["tau"]:
+                last = "invisible"
+                continue
+        return {"M": M, "m0e": m0e, "regs": regs, "erode_k": ek, "p": p, "mask_frac_final": mf,
+                "mask_tries": n_try, "de_vis": dv}
+    return last
 
 
 def _aug_row(path, mask_path, kind, tid, real, f, method, res, delta, tries, de_bg, geo_min, seed,
@@ -1337,7 +1359,7 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
 
         for m in U:
             rr = np.random.default_rng(item_seed(tid, f, m, "rep"))
-            res = _build_mask(parse_real, pf[m], rc, fc[m], eye, s, rr, cfg, params)
+            res = _build_mask(parse_real, pf[m], rc, fc[m], eye, s, rr, cfg, params, src_vis=True)
             if isinstance(res, str):
                 drops.append(_adrop(real, f, "frame", "rep", res, m))
                 continue

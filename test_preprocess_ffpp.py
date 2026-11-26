@@ -1370,6 +1370,35 @@ def test_aug_unreadable_method(tmp_path, synth_target, cfg):
     assert {r["method"] for r in rows if r["kind"] == "rep"} == {"DF", "F2F", "FS", "NT"}
 
 
+# ---------- v2: rep phải thấy được ----------
+def test_visible_de_basic():
+    a = np.full((40, 40, 3), 100, np.uint8)
+    b = a.copy()
+    b[10:30, 10:30] = 200
+    M = np.zeros((40, 40), np.float32)
+    M[10:30, 10:30] = 1.0
+    assert ppf.visible_de(a, b, M, 1.0, 0.0) > 20
+    assert ppf.visible_de(a, a, M, 1.0, 0.0) == 0.0
+    assert ppf.visible_de(a, b, np.zeros_like(M), 1.0, 0.0) == 0.0
+    M2 = M * 0.2  # r = 0.25: vùng đo là M > 0.125 → vẫn là ô giữa
+    assert ppf.visible_de(a, b, M2, 0.25, 0.0) > 20
+
+
+def test_rep_visible_recorded(tmp_path, synth_target, cfg):
+    rows, _ = ppf.build_aug_target(*synth_target, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    reps = [r for r in rows if r["kind"] == "rep"]
+    assert reps and all(r["de_vis"] >= PARAMS_SYNTH["tau"] for r in reps)
+
+
+def test_rep_invisible_dropped(tmp_path, synth_target, cfg, monkeypatch):
+    monkeypatch.setattr(ppf, "visible_de", lambda *a, **k: 0.0)
+    rows, drops = ppf.build_aug_target(*synth_target, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    assert not [r for r in rows if r["kind"] == "rep"]
+    fd_ = [d for d in drops if d["kind"] == "rep" and d["level"] == "frame"]
+    assert fd_ and "invisible" in {d["reason"] for d in fd_}
+    assert {d["reason"] for d in fd_} <= {"invisible", "no_mask", "small_mask"}  # lý do của lượt bốc cuối
+
+
 def test_params_has_git_dirty(tmp_path, synth_ffpp):
     assert _run(synth_ffpp) == 0
     params = json.loads((tmp_path / "ffpp/params.json").read_text())
