@@ -3,7 +3,7 @@
 Trạng thái: chưa chạy thử trên FF++/GPU.
 
 Task 1: khung script, cấu hình (Config/load_config), split chính thức, item_seed.
-Task 2: đọc video, chọn frame, crop SBI, save_224.
+Task 2: đọc video, chọn frame, crop SBI, save_img (JPEG kích thước gốc).
 Task 8: nhánh tăng cường rep/seam (build_aug_target, seam_fraction).
 Task 9: main (CLI), chạy tiếp theo target, params.json, gộp manifest, chốt kiểm, summary, Celeb-DF.
 Nguồn tham khảo: compsynth_ff/config.py, pairs.py, composite.py, video.py, align.py (commit 7b8df72).
@@ -64,7 +64,7 @@ class Config:
     second_face_ratio: float = 0.25
     crop_margin_w: float = 1 / 8  # margin crop theo w
     crop_margin_h: float = 1 / 8  # margin crop theo h
-    save_size: int = 224
+    jpeg_quality: int = 95
     crf: int = 23
     # diff / mask
     de_blur_sigma: float = 1.0
@@ -372,22 +372,29 @@ def crop_box(box, W: int, H: int, cfg: Config | None = None) -> tuple[int, int, 
             min(W, int(x1 + w * mw) + 1), min(H, int(y1 + h * mh) + 1))
 
 
-def save_224(path: Path, img: np.ndarray, nearest: bool = False, size: int = 224) -> None:
-    """Resize về size x size rồi ghi PNG nguyên tử (file tạm cùng thư mục, rồi os.replace).
-
-    Mọi ảnh ra đĩa đi qua hàm này. Mask 1 kênh dùng nearest=True.
-    """
+def _atomic_imwrite(path: Path, img: np.ndarray, params: list) -> None:
+    """Ghi ảnh nguyên tử: file tạm cùng thư mục (giữ đuôi để cv2 chọn codec), rồi os.replace."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    out = cv2.resize(img, (size, size), interpolation=cv2.INTER_NEAREST) if nearest else cv2.resize(img, (size, size))
-    tmp = path.with_name(path.stem + ".tmp.png")
+    tmp = path.with_name(path.stem + ".tmp" + path.suffix)
     try:
-        if not cv2.imwrite(str(tmp), out):
+        if not cv2.imwrite(str(tmp), img, params):
             raise IOError(f"Không ghi được ảnh: {path}")
         os.replace(tmp, path)
     finally:
         if tmp.exists():
             tmp.unlink()
+
+
+def save_img(path: Path, img: np.ndarray, quality: int) -> None:
+    """Ghi ảnh BGR ở đúng kích thước (không resize): JPEG chất lượng `quality`, lấy mẫu màu 4:4:4."""
+    _atomic_imwrite(path, img, [cv2.IMWRITE_JPEG_QUALITY, int(quality),
+                                cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444])
+
+
+def save_mask(path: Path, mask: np.ndarray) -> None:
+    """Ghi mask uint8 0/255 dạng PNG (lossless), đúng kích thước."""
+    _atomic_imwrite(path, mask, [])
 
 
 # ---------------- Adapter GPU (chỉ chạy trên máy có torch) ----------------
@@ -519,10 +526,10 @@ def _drop(v: Video, frame_idx: int, level: str, reason: str) -> dict:
 
 
 def process_raw_video(v: Video, cfg: Config, det: FaceDetector, out_dir: Path, dataset: str = "ffpp") -> RawResult:
-    """Nhánh raw: đếm frame của chính video, 48 ứng viên, chọn frame, crop bbox của chính frame, lưu 224.
+    """Nhánh raw: đếm frame của chính video, 48 ứng viên, chọn frame, crop bbox của chính frame, lưu JPEG kích thước gốc.
 
-    `out_dir` là gốc dataset. FF++: raw/{split}/{method}/{video_id}/{f:05d}.png;
-    Celeb-DF: test/{real|fake}/{video_id}/{f:05d}.png. `path` trong row là posix tương đối so với out_dir.
+    `out_dir` là gốc dataset. FF++: raw/{split}/{method}/{video_id}/{f:05d}.jpg;
+    Celeb-DF: test/{real|fake}/{video_id}/{f:05d}.jpg. `path` trong row là posix tương đối so với out_dir.
     """
     out_dir = Path(out_dir)
     try:
@@ -546,8 +553,8 @@ def process_raw_video(v: Video, cfg: Config, det: FaceDetector, out_dir: Path, d
         H, W = img.shape[:2]
         main, _ = judge_face(dets_by_idx[f], cfg)
         x0, y0, x1, y1 = crop_box(main.box, W, H, cfg)
-        rel = rel_dir / f"{f:05d}.png"
-        save_224(out_dir / rel, img[y0:y1, x0:x1], size=cfg.save_size)
+        rel = rel_dir / f"{f:05d}.jpg"
+        save_img(out_dir / rel, img[y0:y1, x0:x1], cfg.jpeg_quality)
         bx0, by0, bx1, by1 = (float(t) for t in main.box[:4])
         row = {"path": rel.as_posix()}
         if celeb:
@@ -556,7 +563,7 @@ def process_raw_video(v: Video, cfg: Config, det: FaceDetector, out_dir: Path, d
             row.update(split=v.split, label=0 if v.method == "real" else 1, method=v.method, tid=v.tid)
         row.update(video_id=v.video_id, frame_idx=f, crop_x0=x0, crop_y0=y0, crop_x1=x1, crop_y1=y1,
                    src_w=W, src_h=H, det_score=float(main.score), face_px=min(bx1 - bx0, by1 - by0),
-                   yaw=_yaw_deg(main.kps))
+                   yaw=_yaw_deg(main.kps), w=x1 - x0, h=y1 - y0, jpeg_q=cfg.jpeg_quality)
         if not celeb:
             row["eye_dist"] = float(np.linalg.norm(main.kps[1] - main.kps[0]))
         rows.append(row)
@@ -1097,14 +1104,17 @@ def _build_mask(parse_real, parse_other, real_crop, other_crop, eye_dist, s, rng
     return "small_mask"
 
 
-def _aug_row(path, mask_path, kind, tid, real, f, method, res, delta, tries, de_bg, geo_min, seed) -> dict:
+def _aug_row(path, mask_path, kind, tid, real, f, method, res, delta, tries, de_bg, geo_min, seed,
+             jpeg_q) -> dict:
     p = res["p"]
+    h, w = res["M"].shape[:2]
     return {"path": path, "mask_path": mask_path, "kind": kind, "label": 1 if kind == "rep" else 0, "tid": tid,
             "video_id": real.video_id, "frame_idx": f, "method": method, "regions": "+".join(res["regs"]),
             "k_reg": len(res["regs"]), "r": p["r"], "erode_k": res["erode_k"], "blur1_k": p["blur1_k"],
             "blur2_k": p["blur2_k"], "blur2_sigma": p["blur2_sigma"], "m0_frac": float(res["m0e"].mean()),
             "mask_frac_final": res["mask_frac_final"], "delta": delta, "tries": tries, "de_bg": de_bg,
-            "geo_min": geo_min, "seed": seed, "mask_tries": res["mask_tries"]}
+            "geo_min": geo_min, "seed": seed, "mask_tries": res["mask_tries"],
+            "de_vis": float(res.get("de_vis", float("nan"))), "w": w, "h": h, "jpeg_q": jpeg_q}
 
 
 def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict, cfg: Config,
@@ -1112,7 +1122,7 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     """Nhánh tăng cường cho một target train (file chốt, bước 3-5). Trả (rows manifest_aug, drops).
 
     `keep`/`dets` của video real; `out_dir` là gốc dataset (out_root/ffpp). Mỗi video chỉ đọc một lượt tuần tự.
-    Mọi xử lý ở độ phân giải gốc của crop; chỉ save_224 mới resize. Chỉ crop ngữ cảnh được giữ trong bộ nhớ.
+    Mọi xử lý và mọi ảnh lưu đều ở độ phân giải gốc của crop (không resize). Chỉ crop ngữ cảnh được giữ trong bộ nhớ.
 
     Ghi chú cột: `m0_frac` tính SAU erode; `tries` chỉ đếm ứng viên δ nằm trong khung; với seam, `method` = m'
     (nguồn hình dạng mask, label vẫn là REAL). Frame có nền rỗng bị bỏ qua khi kiểm lag/misaligned và làm
@@ -1243,12 +1253,12 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
             continue
 
         d, tries, de_bg, geo_min, nb_crop = nb_info
-        rel = base / "seam" / tid / f"{f:05d}.png"
+        rel = base / "seam" / tid / f"{f:05d}.jpg"
         mrel = base / "masks" / "seam" / tid / f"{f:05d}.png"
-        save_224(out_dir / rel, paste(rc, nb_crop, sres["M"]), size=cfg.save_size)
-        save_224(out_dir / mrel, sres["m0e"].astype(np.uint8) * 255, nearest=True, size=cfg.save_size)
+        save_img(out_dir / rel, paste(rc, nb_crop, sres["M"]), cfg.jpeg_quality)
+        save_mask(out_dir / mrel, sres["m0e"].astype(np.uint8) * 255)
         rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), "seam", tid, real, f, mp, sres, d, tries, de_bg,
-                             geo_min, item_seed(tid, f, "seam")))
+                             geo_min, item_seed(tid, f, "seam"), cfg.jpeg_quality))
 
         for m in U:
             rr = np.random.default_rng(item_seed(tid, f, m, "rep"))
@@ -1256,12 +1266,12 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
             if isinstance(res, str):
                 drops.append(_adrop(real, f, "frame", "rep", res, m))
                 continue
-            rel = base / "rep" / m / tid / f"{f:05d}.png"
+            rel = base / "rep" / m / tid / f"{f:05d}.jpg"
             mrel = base / "masks" / f"rep_{m}" / tid / f"{f:05d}.png"
-            save_224(out_dir / rel, paste(rc, fc[m], res["M"]), size=cfg.save_size)
-            save_224(out_dir / mrel, res["m0e"].astype(np.uint8) * 255, nearest=True, size=cfg.save_size)
+            save_img(out_dir / rel, paste(rc, fc[m], res["M"]), cfg.jpeg_quality)
+            save_mask(out_dir / mrel, res["m0e"].astype(np.uint8) * 255)
             rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), "rep", tid, real, f, m, res, 0, 0,
-                                 float("nan"), float("nan"), item_seed(tid, f, m, "rep")))
+                                 float("nan"), float("nan"), item_seed(tid, f, m, "rep"), cfg.jpeg_quality))
     return rows, drops
 
 
@@ -1277,13 +1287,13 @@ def seam_fraction(raw_counts: dict, aug_counts: dict) -> dict:
 # Đơn vị chạy tiếp (R15): FF++ = một target (tid): raw của video real + các fake của nó, cộng valstats (val)
 # hoặc aug (train). State ghi theo thứ tự parquet → .done (cuối cùng). Celeb-DF: đơn vị = một video.
 RAW_COLS = ["path", "split", "label", "method", "tid", "video_id", "frame_idx", "crop_x0", "crop_y0", "crop_x1",
-            "crop_y1", "src_w", "src_h", "det_score", "face_px", "yaw", "eye_dist"]
+            "crop_y1", "src_w", "src_h", "det_score", "face_px", "yaw", "eye_dist", "w", "h", "jpeg_q"]
 AUG_COLS = ["path", "mask_path", "kind", "label", "tid", "video_id", "frame_idx", "method", "regions", "k_reg", "r",
             "erode_k", "blur1_k", "blur2_k", "blur2_sigma", "m0_frac", "mask_frac_final", "delta", "tries", "de_bg",
-            "geo_min", "seed", "mask_tries"]
+            "geo_min", "seed", "mask_tries", "de_vis", "w", "h", "jpeg_q"]
 DROP_COLS = ["level", "split", "method", "tid", "video_id", "frame_idx", "kind", "reason"]
 CELEB_COLS = ["path", "label", "source_dir", "video_id", "frame_idx", "crop_x0", "crop_y0", "crop_x1", "crop_y1",
-              "src_w", "src_h", "det_score", "face_px", "yaw"]
+              "src_w", "src_h", "det_score", "face_px", "yaw", "w", "h", "jpeg_q"]
 CELEB_LIST = "List_of_testing_videos.txt"
 GRID_N = 20
 
@@ -1976,7 +1986,7 @@ def _counts(df: pd.DataFrame, by: list) -> pd.DataFrame:
 def summary_grid(ff: Path, man_aug: pd.DataFrame, out_path: Path, n: int = GRID_N, tile: int = 224) -> int:
     """Lưới tối đa n cặp [rep (method bất kỳ), seam] cùng (tid, frame), mỗi ô 224 px, 4 cặp/hàng.
 
-    Ảnh báo cáo (không phải dữ liệu) nên ghi trực tiếp bằng cv2, không qua save_224. Trả số cặp."""
+    Ảnh báo cáo (không phải dữ liệu) nên ghi trực tiếp bằng cv2, không qua save_img. Trả số cặp."""
     if not len(man_aug):
         return 0
     rep = man_aug[man_aug.kind == "rep"]
@@ -2222,7 +2232,7 @@ def run_celebdf(cfg: Config, det=None, *, limit: int | None, workers: int, retry
 
 def main(argv=None, *, det=None, parser=None, reencoder=reencode_x264) -> int:
     """0 = ổn; 1 = có target lỗi hoặc worker crash (chốt kiểm vẫn chạy khi chỉ có target lỗi); 2 = GateError."""
-    ap = argparse.ArgumentParser(description="Tiền xử lý FF++ (và Celeb-DF) thành ảnh 224.")
+    ap = argparse.ArgumentParser(description="Tiền xử lý FF++ (và Celeb-DF) thành crop mặt JPEG kích thước gốc.")
     ap.add_argument("--config", required=True, type=Path)
     ap.add_argument("--limit", type=int, default=None, help="K target đầu mỗi split (Celeb-DF: K video đầu)")
     ap.add_argument("--workers", type=int, default=1, help="số process (mỗi process tự nạp detector/parser)")

@@ -93,7 +93,7 @@ def test_load_config_unknown_key(tmp_path):
         ppf.load_config(p)
 
 
-# ---------------- Task 2: video, chọn frame, crop SBI, save_224 ----------------
+# ---------------- Task 2: video, chọn frame, crop SBI, save_img ----------------
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
@@ -182,18 +182,30 @@ def test_select_candidates_keep_evenly():
     assert len(k) == 32 and k[0] == 0 and k[-1] == 47
 
 
-def test_save_224_shape(tmp_path):
-    ppf.save_224(tmp_path / "sub" / "a.png", np.zeros((301, 257, 3), np.uint8))
-    assert cv2.imread(str(tmp_path / "sub" / "a.png")).shape == (224, 224, 3)
-    assert [p.name for p in (tmp_path / "sub").iterdir()] == ["a.png"]
+def test_save_img_native_jpeg(tmp_path):
+    img = np.random.default_rng(0).integers(0, 256, (301, 257, 3), dtype=np.uint8)
+    img = cv2.GaussianBlur(img, (0, 0), 3)
+    ppf.save_img(tmp_path / "sub" / "a.jpg", img, 95)
+    got = cv2.imread(str(tmp_path / "sub" / "a.jpg"))
+    assert got.shape == (301, 257, 3)
+    assert np.abs(got.astype(int) - img).mean() < 2.0
+    assert [p.name for p in (tmp_path / "sub").iterdir()] == ["a.jpg"]
 
 
-def test_save_224_mask_nearest(tmp_path):
-    m = np.zeros((100, 100), np.uint8)
-    m[:, 50:] = 255
-    ppf.save_224(tmp_path / "m.png", m, nearest=True)
+def test_save_img_deterministic(tmp_path):
+    img = np.full((50, 60, 3), 120, np.uint8)
+    ppf.save_img(tmp_path / "a.jpg", img, 95)
+    ppf.save_img(tmp_path / "b.jpg", img, 95)
+    assert (tmp_path / "a.jpg").read_bytes() == (tmp_path / "b.jpg").read_bytes()
+
+
+def test_save_mask_lossless(tmp_path):
+    m = np.zeros((100, 70), np.uint8)
+    m[:, 35:] = 255
+    ppf.save_mask(tmp_path / "m.png", m)
     got = cv2.imread(str(tmp_path / "m.png"), cv2.IMREAD_UNCHANGED)
-    assert got.shape == (224, 224) and set(np.unique(got)) == {0, 255}
+    assert got.shape == (100, 70) and np.array_equal(got, m)
+    assert [p.name for p in tmp_path.iterdir()] == ["m.png"]
 
 
 def test_read_frames_sequential(synth_video):
@@ -244,10 +256,12 @@ def test_raw_video_outputs(tmp_path, synth_video, cfg):
     assert len(r.keep) == 32 and len(r.rows) == 32
     assert set(r.rows[0]) == {"path", "split", "label", "method", "tid", "video_id", "frame_idx",
                               "crop_x0", "crop_y0", "crop_x1", "crop_y1", "src_w", "src_h", "det_score",
-                              "face_px", "yaw", "eye_dist"}
+                              "face_px", "yaw", "eye_dist", "w", "h", "jpeg_q"}
     assert set(r.dets) == set(r.keep)
-    assert r.rows[0]["path"] == f"raw/val/real/071/{r.keep[0]:05d}.png"
-    assert cv2.imread(str(tmp_path / r.rows[0]["path"])).shape == (224, 224, 3)
+    r0 = r.rows[0]
+    assert r0["path"] == f"raw/val/real/071/{r.keep[0]:05d}.jpg"
+    assert cv2.imread(str(tmp_path / r0["path"])).shape[:2] == (r0["crop_y1"] - r0["crop_y0"], r0["crop_x1"] - r0["crop_x0"])
+    assert (r0["w"], r0["h"], r0["jpeg_q"]) == (r0["crop_x1"] - r0["crop_x0"], r0["crop_y1"] - r0["crop_y0"], 95)
     assert r.rows[0]["label"] == 0 and r.rows[0]["src_w"] == 128
     assert r.rows[0]["face_px"] == pytest.approx(100.0)
     assert r.rows[0]["eye_dist"] == pytest.approx(40.0, abs=1e-3)
@@ -284,7 +298,8 @@ def test_raw_video_celebdf(tmp_path, synth_video, cfg):
     v = ppf.Video("Celeb-real__id0_0000", "id0", "test", "real", synth_video)
     r = ppf.process_raw_video(v, cfg, FakeDet(), tmp_path, dataset="celebdf")
     assert set(r.rows[0]) == {"path", "label", "source_dir", "video_id", "frame_idx", "crop_x0", "crop_y0",
-                              "crop_x1", "crop_y1", "src_w", "src_h", "det_score", "face_px", "yaw"}
+                              "crop_x1", "crop_y1", "src_w", "src_h", "det_score", "face_px", "yaw", "w", "h", "jpeg_q"}
+    assert r.rows[0]["path"].endswith(".jpg") and set(r.rows[0]) == set(ppf.CELEB_COLS)
     assert r.rows[0]["source_dir"] == "Celeb-real" and r.rows[0]["label"] == 0
     assert r.rows[0]["path"].startswith("test/real/Celeb-real__id0_0000/")
     assert (tmp_path / r.rows[0]["path"]).exists()
@@ -647,19 +662,23 @@ def test_aug_target_counts(tmp_path, synth_target, cfg):
     assert {d["reason"] for d in fd_} <= {"small_mask", "no_mask"}
     assert len(reps) + len(fd_) == 5 * len(keep)  # mẫu rep không mất âm thầm
     for d in fd_:  # mẫu bị bỏ thì không có file rep trên đĩa
-        assert not (tmp_path / "o" / "aug" / "train" / "rep" / d["method"] / "071" / f"{d['frame_idx']:05d}.png").exists()
+        assert not (tmp_path / "o" / "aug" / "train" / "rep" / d["method"] / "071" / f"{d['frame_idx']:05d}.jpg").exists()
     assert len(seams) + len([d for d in drops if d["kind"] == "seam"]) == len(keep)
     assert all(r["label"] == 1 for r in reps) and all(r["label"] == 0 for r in seams)
     assert all(5 <= abs(r["delta"]) <= 10 and 1 <= r["tries"] <= 4 for r in seams)
     assert all(r["delta"] == 0 and np.isnan(r["de_bg"]) for r in reps)
     r0 = reps[0]
-    assert (tmp_path / "o" / r0["path"]).exists() and (tmp_path / "o" / r0["mask_path"]).exists()
+    assert r0["path"].endswith(".jpg") and r0["mask_path"].endswith(".png") and r0["jpeg_q"] == 95
+    im = cv2.imread(str(tmp_path / "o" / r0["path"]))
+    mk = cv2.imread(str(tmp_path / "o" / r0["mask_path"]), cv2.IMREAD_UNCHANGED)
+    assert im.shape[:2] == mk.shape == (r0["h"], r0["w"])
     assert r0["path"].startswith(f"aug/train/rep/{r0['method']}/071/")
     assert r0["mask_path"].startswith(f"aug/train/masks/rep_{r0['method']}/071/")
     assert seams[0]["path"].startswith("aug/train/seam/071/")
     assert set(r0) == {"path", "mask_path", "kind", "label", "tid", "video_id", "frame_idx", "method", "regions",
                        "k_reg", "r", "erode_k", "blur1_k", "blur2_k", "blur2_sigma", "m0_frac",
-                       "mask_frac_final", "delta", "tries", "de_bg", "geo_min", "seed", "mask_tries"}
+                       "mask_frac_final", "delta", "tries", "de_bg", "geo_min", "seed", "mask_tries",
+                       "de_vis", "w", "h", "jpeg_q"}
     assert r0["seed"] == ppf.item_seed("071", r0["frame_idx"], r0["method"], "rep")
     assert not [d for d in drops if d["level"] == "video"]
 
@@ -898,8 +917,9 @@ def test_e2e_synthetic(tmp_path, synth_ffpp):
     assert h in (tmp_path / "celebdf/summary.md").read_text(encoding="utf-8")
 
 
-def _pngs(root: Path) -> set:
-    return {p.relative_to(root).as_posix() for sub in ("raw", "aug") for p in (root / sub).rglob("*.png")}
+def _imgs(root: Path) -> set:
+    return {p.relative_to(root).as_posix() for sub in ("raw", "aug") for ext in ("*.jpg", "*.png")
+            for p in (root / sub).rglob(ext)}
 
 
 def test_resume_no_duplicates(tmp_path, synth_ffpp):
@@ -909,13 +929,14 @@ def test_resume_no_duplicates(tmp_path, synth_ffpp):
     aug1 = pd.read_parquet(ff / "manifest_aug.parquet")
     # giả lập target train chạy dở: mất .done, còn file thừa trong thư mục ảnh của nó
     (ff / "_state/train/000.done").unlink()
-    ppf.save_224(ff / "aug/train/seam/000/09999.png", np.zeros((10, 10, 3), np.uint8))
-    ppf.save_224(ff / "raw/train/DF/000_001/09999.png", np.zeros((10, 10, 3), np.uint8))
+    ppf.save_img(ff / "aug/train/seam/000/09999.jpg", np.zeros((10, 10, 3), np.uint8), 95)
+    ppf.save_img(ff / "raw/train/DF/000_001/09999.jpg", np.zeros((10, 10, 3), np.uint8), 95)
+    (ff / "aug/train/seam/000/00001.tmp.jpg").write_bytes(b"x")  # file tạm sót lại
     assert _run(synth_ffpp) == 0
     raw2 = pd.read_parquet(ff / "manifest_raw.parquet")
     aug2 = pd.read_parquet(ff / "manifest_aug.parquet")
     assert len(raw2) == len(raw1) and raw2.path.is_unique and len(aug2) == len(aug1) and aug2.path.is_unique
-    assert _pngs(ff) == set(raw2.path) | set(aug2.path) | set(aug2.mask_path)  # không thừa, không thiếu
+    assert _imgs(ff) == set(raw2.path) | set(aug2.path) | set(aug2.mask_path)  # không thừa, không thiếu
 
 
 def test_main_target_error_continues(tmp_path, synth_ffpp):
@@ -1079,8 +1100,8 @@ def test_params_change_rebuilds_train(tmp_path, synth_ffpp):
         for d in ppf.METHOD_DIRS.values():
             _write_flat_mp4(tmp_path / "data" / d / f"{a}_{b}.mp4", 40, gray[a] + 12, True)
         (ff / f"_state/val/{a}.done").unlink()
-    stray = ff / "aug/train/seam/000/09999.png"
-    ppf.save_224(stray, np.zeros((10, 10, 3), np.uint8))
+    stray = ff / "aug/train/seam/000/09999.jpg"
+    ppf.save_img(stray, np.zeros((10, 10, 3), np.uint8), 95)
     assert _run(synth_ffpp) == 0
     p2 = json.loads((ff / "params.json").read_text())
     assert ppf.params_sha256(p2) != ppf.params_sha256(p1)
@@ -1089,7 +1110,7 @@ def test_params_change_rebuilds_train(tmp_path, synth_ffpp):
             assert _done_json(ff / f"_state/train/{t}.done")["params_sha256"] == ppf.params_sha256(p2)
     assert not stray.exists()  # target train đã bị dọn và chạy lại
     aug = pd.read_parquet(ff / "manifest_aug.parquet")
-    assert _pngs(ff) == set(pd.read_parquet(ff / "manifest_raw.parquet").path) | set(aug.path) | set(aug.mask_path)
+    assert _imgs(ff) == set(pd.read_parquet(ff / "manifest_raw.parquet").path) | set(aug.path) | set(aug.mask_path)
 
 
 def test_config_change_invalidates(tmp_path, synth_ffpp):
@@ -1097,8 +1118,8 @@ def test_config_change_invalidates(tmp_path, synth_ffpp):
     ff = tmp_path / "ffpp"
     with open(synth_ffpp.cfg, "a", encoding="utf-8") as fh:
         fh.write("crop_margin_w: 0.13\n")  # trường ảnh hưởng nội dung (hộp crop)
-    stray = ff / "raw/test/real/200/09999.png"
-    ppf.save_224(stray, np.zeros((10, 10, 3), np.uint8))
+    stray = ff / "raw/test/real/200/09999.jpg"
+    ppf.save_img(stray, np.zeros((10, 10, 3), np.uint8), 95)
     assert _run(synth_ffpp) == 0
     sha = json.loads((ff / "params.json").read_text())["stamp_sha256"]
     assert sha == ppf.stamp_sha256(ppf.load_config(synth_ffpp.cfg))

@@ -14,7 +14,7 @@ max_yaw_deg: 60
 second_face_ratio: 0.25
 crop_margin_w: 0.125
 crop_margin_h: 0.125
-save_size: 224
+jpeg_quality: 95  # ảnh JPEG kích thước gốc, 4:4:4; mask PNG
 crf: 23
 
 de_blur_sigma: 1.0
