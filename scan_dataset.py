@@ -1,7 +1,8 @@
 """Quét dataset preprocessing v2 và chấm các chốt C1–C6 (thiet_ke_preprocessing_v2_2026-11-26.md, mục 5).
 
 Chỉ đọc đầu ra. Độ đo `d_in` giữ đúng như quét v1 (results/scan_v1): trung bình |ảnh aug − real raw| (RGB, float)
-trên mask > 127; `d_far` là trung bình đó trên vùng ngoài mask nới 41 px.
+trên mask > 127; `d_far` là trung bình đó trên vùng ngoài mask nới `far_dilate(w)` px (41 px ở crop rộng 224,
+co giãn theo bề rộng crop vì M lan ra ngoài m0e tỉ lệ với cỡ mặt).
 
 Cách chạy:
     python scan_dataset.py --root <processed/preprocessing_v2> --out <results/scan_v2> [--v1 <processed/preprocessing_v1>]
@@ -26,7 +27,9 @@ C4_RATIO = 0.8
 C5_FLAG = 0.10
 C6_N, C6_MAX = 2000, 2.0
 D_FAR_MAX = 1.0
-FAR_DILATE = 41
+FAR_DILATE = 41  # ở bề rộng 224 (như quét v1)
+PARAM_TV_FLAG = 0.10
+BALANCE_COLS = ("r", "k_reg")
 
 
 def _map(fn, items, workers: int, chunksize: int = 200) -> list:
@@ -44,6 +47,21 @@ def _basic(p: str) -> tuple:
     return ("ok", im.shape[0], im.shape[1], Path(p).stat().st_size)
 
 
+def far_dilate(w: int) -> int:
+    """Cỡ kernel nới mask (lẻ) cho crop rộng w: 41 px ở w = 224, tỉ lệ thuận với w."""
+    k = int(round(FAR_DILATE * w / 224))
+    return k if k % 2 else k + 1
+
+
+def aug_diffs(aug: np.ndarray, real: np.ndarray, mask: np.ndarray) -> tuple[float, float]:
+    """(d_in, d_far): trung bình |aug − real| (RGB) trong mask > 127 và ngoài mask nới far_dilate(w)."""
+    d = np.abs(aug.astype(np.float32) - real.astype(np.float32)).mean(2)
+    mk = mask > 127
+    k = far_dilate(mask.shape[1])
+    far = ~cv2.dilate(mk.astype(np.uint8), np.ones((k, k), np.uint8)).astype(bool)
+    return (float(d[mk].mean()) if mk.any() else 0.0, float(d[far].mean()) if far.any() else 0.0)
+
+
 def _aug_one(a: tuple) -> tuple:
     """(d_in, d_far, status) cho một ảnh aug so với ảnh real raw cùng frame."""
     path, mpath, realp = a
@@ -52,10 +70,27 @@ def _aug_one(a: tuple) -> tuple:
         return (np.nan, np.nan, "missing")
     if im.shape != rl.shape or im.shape[:2] != m.shape:
         return (np.nan, np.nan, "shape")
-    d = np.abs(im.astype(np.float32) - rl.astype(np.float32)).mean(2)
-    mk = m > 127
-    far = ~cv2.dilate(mk.astype(np.uint8), np.ones((FAR_DILATE, FAR_DILATE), np.uint8)).astype(bool)
-    return (float(d[mk].mean()) if mk.any() else 0.0, float(d[far].mean()) if far.any() else 0.0, "ok")
+    return (*aug_diffs(im, rl, m), "ok")
+
+
+def param_balance(aug: pd.DataFrame) -> dict:
+    """Phân bố tham số mask theo kind (seam REAL vs rep FAKE): khoảng cách total variation, cờ khi > PARAM_TV_FLAG.
+
+    Lệch phân bố (vd r: rep dồn về r cao vì phải thấy được) là tín hiệu nhãn mà detector có thể học."""
+    out = {}
+    for c in BALANCE_COLS:
+        if c not in aug.columns:
+            continue
+        sp = aug[aug.kind == "seam"][c].value_counts(normalize=True)
+        rp = aug[aug.kind == "rep"][c].value_counts(normalize=True)
+        if not len(sp) or not len(rp):
+            continue
+        keys = sorted(set(sp.index) | set(rp.index))
+        tv = 0.5 * float(sum(abs(sp.get(k, 0.0) - rp.get(k, 0.0)) for k in keys))
+        out[c] = {"tv": round(tv, 4), "flag": bool(tv > PARAM_TV_FLAG),
+                  "seam": {str(k): round(float(sp.get(k, 0.0)), 4) for k in keys},
+                  "rep": {str(k): round(float(rp.get(k, 0.0)), 4) for k in keys}}
+    return out
 
 
 def scan_basic(ff: Path, man_raw: pd.DataFrame, man_aug: pd.DataFrame, workers: int) -> pd.DataFrame:
@@ -75,32 +110,38 @@ def scan_aug(ff: Path, man_raw: pd.DataFrame, man_aug: pd.DataFrame, workers: in
     rr = man_raw[man_raw.method == "real"].set_index(["tid", "frame_idx"]).path
     a = man_aug.copy()
     a["real_path"] = [rr.get((t, f)) for t, f in zip(a.tid, a.frame_idx)]
-    a = a.dropna(subset=["real_path"])
-    res = _map(_aug_one, [(str(ff / p), str(ff / m), str(ff / r)) for p, m, r in zip(a.path, a.mask_path, a.real_path)],
-               workers)
-    a[["d_in", "d_far", "st"]] = pd.DataFrame(res, index=a.index)
+    has = a.real_path.notna()
+    res = _map(_aug_one, [(str(ff / p), str(ff / m), str(ff / r))
+                          for p, m, r in zip(a.path[has], a.mask_path[has], a.real_path[has])], workers)
+    a["d_in"], a["d_far"] = np.nan, np.nan
+    a["st"] = "no_real"  # dòng aug không có ảnh real raw cùng frame: không chấm được, tính vào C1
+    if has.any():
+        a.loc[has, ["d_in", "d_far", "st"]] = pd.DataFrame(res, index=a.index[has], columns=["d_in", "d_far", "st"])
     return a
 
 
-def _c6(ff: Path, v1: Path, man_raw: pd.DataFrame, workers: int) -> dict:
+def _c6(ff: Path, v1: Path, man_raw: pd.DataFrame) -> dict:
+    """Raw v2 khớp v1: cùng tập frame (khóa theo đường dẫn tương đối, vì video_id fake trùng giữa các method),
+    và ảnh v2 resize về kích thước v1 (INTER_LINEAR) gần ảnh v1."""
     v1raw = pd.read_parquet(v1 / "ffpp" / "manifest_raw.parquet")
-    k2 = set(zip(man_raw.video_id, man_raw.frame_idx.astype(int)))
-    k1 = set(zip(v1raw.video_id, v1raw.frame_idx.astype(int)))
-    p1 = v1raw.set_index(["video_id", "frame_idx"]).path
-    common = man_raw[[(v, int(f)) in k1 for v, f in zip(man_raw.video_id, man_raw.frame_idx)]]
-    smp = common.sample(min(C6_N, len(common)), random_state=0) if len(common) else common
+    k2 = {p[:-4] + ".png": p for p in man_raw.path}
+    k1 = set(v1raw.path)
+    common = sorted(set(k2) & k1)
+    rng = np.random.default_rng(0)
+    smp = [common[i] for i in rng.choice(len(common), size=min(C6_N, len(common)), replace=False)] if common else []
     diffs = []
-    for r in smp.itertuples():
-        a, b = cv2.imread(str(ff / r.path)), cv2.imread(str(v1 / "ffpp" / p1[(r.video_id, r.frame_idx)]))
+    for p1 in smp:
+        a, b = cv2.imread(str(ff / k2[p1])), cv2.imread(str(v1 / "ffpp" / p1))
         if a is None or b is None:
             diffs.append(np.inf)
             continue
         a = cv2.resize(a, (b.shape[1], b.shape[0]), interpolation=cv2.INTER_LINEAR)
         diffs.append(float(np.abs(a.astype(np.float32) - b.astype(np.float32)).mean()))
     md = float(np.mean(diffs)) if diffs else float("nan")
-    same = k1 == k2
-    return {"value": {"same_frames": same, "only_v1": len(k1 - k2), "only_v2": len(k2 - k1), "n_sample": len(diffs),
-                      "mean_abs_diff_224": md}, "pass": bool(same and np.isfinite(md) and md < C6_MAX)}
+    same = k1 == set(k2)
+    return {"value": {"same_frames": same, "only_v1": len(k1 - set(k2)), "only_v2": len(set(k2) - k1),
+                      "n_sample": len(diffs), "mean_abs_diff_224": md},
+            "pass": bool(same and np.isfinite(md) and md < C6_MAX)}
 
 
 def _med_diff(a: float, b: float) -> float:
@@ -112,10 +153,11 @@ def gates(basic: pd.DataFrame, aug: pd.DataFrame, man_aug: pd.DataFrame, drops: 
     n_unread = int((basic.status != "ok").sum())
     n_wh = int((~basic.wh_ok & (basic.status == "ok")).sum())
     far_bad = int((aug.d_far >= D_FAR_MAX).sum()) if len(aug) else 0
-    n_aug_bad = int((aug.st != "ok").sum()) if len(aug) else 0
+    n_no_real = int((aug.st == "no_real").sum()) if len(aug) else 0
+    n_aug_bad = int(aug.st.isin(["missing", "shape"]).sum()) if len(aug) else 0
     g["C1"] = {"value": {"unreadable": n_unread, "wh_mismatch": n_wh, "d_far_ge_max": far_bad,
-                         "aug_missing_or_shape": n_aug_bad, "n_files": len(basic)},
-               "pass": n_unread == 0 and n_wh == 0 and far_bad == 0 and n_aug_bad == 0}
+                         "aug_missing_or_shape": n_aug_bad, "aug_no_real": n_no_real, "n_files": len(basic)},
+               "pass": n_unread == 0 and n_wh == 0 and far_bad == 0 and n_aug_bad == 0 and n_no_real == 0}
     seam, rep = aug[aug.kind == "seam"], aug[aug.kind == "rep"]
     fb = float((seam.d_in > SEAM_BAD).mean()) if len(seam) else 0.0
     fs = float(((seam.d_in > SEAM_SUSPECT) & (seam.d_in <= SEAM_BAD)).mean()) if len(seam) else 0.0
@@ -138,8 +180,10 @@ def gates(basic: pd.DataFrame, aug: pd.DataFrame, man_aug: pd.DataFrame, drops: 
         if a in med.index and b in med.index:
             for c in ("px", "bpp"):
                 flags[f"{a}_vs_{b}_{c}"] = bool(_med_diff(med.loc[a, c], med.loc[b, c]) > C5_FLAG)
+    pb = param_balance(man_aug) if len(man_aug) else {}
+    flags.update({f"seam_vs_rep_{c}_dist": v["flag"] for c, v in pb.items()})
     g["C5"] = {"value": {"median": {k: {c: float(v) for c, v in r.items()} for k, r in med.to_dict("index").items()},
-                         "flag": flags}, "pass": True}  # chỉ báo cờ, không tính trượt
+                         "param_balance": pb, "flag": flags}, "pass": True}  # chỉ báo cờ, không tính trượt
     return g
 
 
@@ -174,7 +218,7 @@ def main(argv=None) -> int:
         a.out / "rep_khong_thay_dan.csv", index=False)
     g = gates(basic, aug, man_aug, drops)
     if a.v1 is not None:
-        g["C6"] = _c6(ff, a.v1, man_raw, a.workers)
+        g["C6"] = _c6(ff, a.v1, man_raw)
     (a.out / "gates.json").write_text(json.dumps(g, ensure_ascii=False, indent=1), encoding="utf-8")
     (a.out / "gates.md").write_text(_gates_md(g), encoding="utf-8")
     print(_gates_md(g))

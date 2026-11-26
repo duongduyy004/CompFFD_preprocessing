@@ -112,3 +112,65 @@ def test_c6_compares_with_v1(tmp_path):
     sd.main(["--root", str(root), "--out", str(out), "--v1", str(v1), "--workers", "1"])
     g = json.loads((out / "gates.json").read_text(encoding="utf-8"))
     assert g["C6"]["pass"] is True and g["C6"]["value"]["same_frames"] is True
+
+
+# ---------- sửa sau review cuối ----------
+def test_c6_two_methods_same_video_id(tmp_path):
+    """FF++ thật: DF/F2F/... của cùng cặp có chung video_id → khóa phải gồm method."""
+    root = _build(tmp_path / "ds", bad_seam=False, bad_rep=False)
+    ff = root / "ffpp"
+    man = pd.read_parquet(ff / "manifest_raw.parquet")
+    extra = man[man.method == "DF"].copy()
+    extra["method"] = "F2F"
+    extra["path"] = extra.path.str.replace("/DF/", "/F2F/")
+    for p in extra.path:
+        _wr(ff, p, _img(2))
+    man = pd.concat([man, extra], ignore_index=True)
+    man.to_parquet(ff / "manifest_raw.parquet")
+    v1 = tmp_path / "v1"
+    rows = []
+    for r in man.itertuples():
+        rel = r.path[:-4] + ".png"
+        _wr(v1 / "ffpp", rel, cv2.resize(cv2.imread(str(ff / r.path)), (224, 224)))
+        rows.append({"path": rel, "method": r.method, "video_id": r.video_id, "frame_idx": r.frame_idx})
+    pd.DataFrame(rows).to_parquet(v1 / "ffpp/manifest_raw.parquet")
+    out = tmp_path / "scan"
+    sd.main(["--root", str(root), "--out", str(out), "--v1", str(v1), "--workers", "1"])
+    g = json.loads((out / "gates.json").read_text(encoding="utf-8"))
+    assert g["C6"]["pass"] is True and g["C6"]["value"]["n_sample"] == len(man)
+
+
+def test_c1_counts_aug_without_real(tmp_path):
+    root = _build(tmp_path / "ds", bad_seam=False, bad_rep=False)
+    ff = root / "ffpp"
+    aug = pd.read_parquet(ff / "manifest_aug.parquet")
+    orphan = aug.iloc[[0]].assign(tid="999", video_id="999")
+    pd.concat([aug, orphan], ignore_index=True).to_parquet(ff / "manifest_aug.parquet")
+    out = tmp_path / "scan"
+    sd.main(["--root", str(root), "--out", str(out), "--workers", "1"])
+    g = json.loads((out / "gates.json").read_text(encoding="utf-8"))
+    assert g["C1"]["pass"] is False and g["C1"]["value"]["aug_no_real"] == 1
+
+
+def test_far_ring_scales_with_crop_width():
+    """Mask m0e, paste lan ra ~19·s px; ở crop rộng 448 (s≈2) bán kính nới là 41 px (ở 224: 20 px)."""
+    Wb = 448
+    base = np.full((Wb, Wb, 3), 100, np.uint8)
+    m = np.zeros((Wb, Wb), np.uint8)
+    m[200:248, 200:248] = 255
+    aug = base.copy()
+    aug[165:283, 165:283] = 130  # lan 35 px quanh mask: trong bán kính nới
+    assert sd.far_dilate(Wb) == 83 and sd.far_dilate(224) == 41
+    d_in, d_far = sd.aug_diffs(aug, base, m)
+    assert d_in == 30.0 and d_far == 0.0
+    aug2 = base.copy()
+    aug2[140:308, 140:308] = 130  # lan 60 px: ra ngoài vùng nới → phải lộ ở d_far
+    assert sd.aug_diffs(aug2, base, m)[1] > 0
+
+
+def test_c5_flags_r_distribution_gap():
+    aug = pd.DataFrame({"kind": ["seam"] * 10 + ["rep"] * 10, "r": [0.25] * 10 + [1.0] * 10})
+    rep = sd.param_balance(aug)
+    assert rep["r"]["flag"] is True and rep["r"]["tv"] == 1.0
+    same = pd.DataFrame({"kind": ["seam", "rep"] * 4, "r": [0.25, 0.25, 1.0, 1.0] * 2})
+    assert sd.param_balance(same)["r"]["flag"] is False
