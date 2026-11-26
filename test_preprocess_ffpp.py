@@ -244,11 +244,12 @@ class FakeDet:
     Khóa theo vị trí trong batch (= thứ tự ứng viên) nên không phụ thuộc nội dung frame sau nén codec.
     """
 
-    def __init__(self, no_face_pos=()):
+    def __init__(self, no_face_pos=(), face=None):
         self.no_face_pos = set(no_face_pos)
+        self.face = face if face is not None else fd()
 
     def detect_batch(self, imgs_bgr):
-        return [[] if k in self.no_face_pos else [fd()] for k in range(len(imgs_bgr))]
+        return [[] if k in self.no_face_pos else [self.face] for k in range(len(imgs_bgr))]
 
 
 def test_raw_video_outputs(tmp_path, synth_video, cfg):
@@ -1248,16 +1249,88 @@ def test_main_worker_crash_exit_code_1(synth_ffpp, monkeypatch):
     assert _run(synth_ffpp) == 1
 
 
-def test_aug_fake_size_mismatch_dropped(tmp_path, synth_target, cfg):
+# ---------- v2: bù lệch F2F/NT (fake = real cắt giữa theo chiều rộng) ----------
+def test_align_dx_and_cols():
+    assert ppf.align_dx((720, 576), (704, 576)) == 8
+    assert ppf.align_dx((720, 576), (720, 560)) is None
+    assert ppf.align_cols((34, 0, 159, 123), 8, 176) == (0, 125)
+    assert ppf.align_cols((0, 0, 100, 50), 8, 176) == (8, 100)  # 8 cột đầu ngoài khung fake
+    assert ppf.align_cols((180, 0, 190, 50), 8, 176) == (0, 4)
+    assert ppf.align_cols((185, 0, 190, 50), 8, 176) is None
+
+
+def test_align_cols_negative_dx():
+    assert ppf.align_cols((0, 0, 50, 10), -4, 120) == (0, 50)
+    assert ppf.align_cols((100, 0, 130, 10), -4, 120) == (0, 16)
+
+
+def _write_wh(path: Path, n: int, frame_fn):
+    """Video MJPG n frame từ frame_fn(i) -> ảnh BGR (kích thước tùy ý)."""
+    f0 = frame_fn(0)
+    w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (f0.shape[1], f0.shape[0]))
+    for i in range(n):
+        w.write(frame_fn(i))
+    w.release()
+    return path
+
+
+def _offset_real_frame():
+    fr = np.zeros((128, 192, 3), np.uint8)
+    fr[:] = (40 + np.arange(192)).astype(np.uint8)[None, :, None]  # gradient ngang: lệch cột lộ ra ở ΔE nền
+    return fr
+
+
+def _offset_fake_frame(crop: bool):
+    fr = _offset_real_frame()
+    fr[80:96, 80:112] = 255  # vùng miệng theo toạ độ real
+    return fr[:, 8:184].copy() if crop else fr
+
+
+def _synth_offset(tmp_path, cfg, split, face_x=46):
+    real_p = _write_wh(tmp_path / "real.avi", 60, lambda i: _offset_real_frame())
+    real = ppf.Video("071", "071", split, "real", real_p)
+    fakes = {m: ppf.Video(f"071_{m}", "071", split, m,
+                          _write_wh(tmp_path / f"{m}.avi", 60, lambda i, c=(m == "F2F"): _offset_fake_frame(c)))
+             for m in FAKE_METHODS}
+    raw = ppf.process_raw_video(real, cfg, FakeDet(face=fd(x=face_x)), tmp_path / "raw_out")
+    return ("071", real, fakes, raw.keep, raw.dets)
+
+
+def test_aug_offset_f2f_kept(tmp_path, cfg):
+    tgt = _synth_offset(tmp_path, cfg, "train")
+    assert ppf.frame_size(tgt[2]["F2F"].path) == (176, 128)
+    rows, drops = ppf.build_aug_target(*tgt, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    assert not [d for d in drops if d["level"] == "video"]
+    assert not [d for d in drops if d["method"] == "F2F" and d["reason"] == "out_of_frame"]
+    assert [r for r in rows if r["kind"] == "rep" and r["method"] == "F2F"]
+
+
+def test_val_offset_bg_zero(tmp_path, cfg):
+    tid, real, fakes, keep, dets = _synth_offset(tmp_path, cfg, "val")
+    st = ppf.val_target_stats(tid, real, fakes, keep, dets, cfg, FakeParser(), real.path)
+    assert st["pair_medians"]["F2F"] == pytest.approx(0.0, abs=0.5)
+    assert len([r for r in st["regions"] if r[0] == "F2F"]) == len(keep)
+
+
+def test_aug_size_mismatch(tmp_path, synth_target, cfg):
     tid, real, fakes, keep, dets = synth_target
     fakes = dict(fakes)
     fakes["NT"] = ppf.Video("071_NT", "071", "train", "NT",
-                            _write_mouth_video(tmp_path / "NT_small.avi", 60, size=96))
+                            _write_wh(tmp_path / "NT_h.avi", 60, lambda i: np.full((96, 128, 3), 4 * i, np.uint8)))
     rows, drops = ppf.build_aug_target(tid, real, fakes, keep, dets, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
     vd = [d for d in drops if d["level"] == "video"]
-    assert [(d["method"], d["reason"], d["frame_idx"], d["kind"]) for d in vd] == [("NT", "misaligned", -1, "rep")]
+    assert [(d["method"], d["reason"], d["frame_idx"], d["kind"]) for d in vd] == [("NT", "size_mismatch", -1, "rep")]
     reps = {r["method"] for r in rows if r["kind"] == "rep"}
     assert "NT" not in reps and reps
+
+
+def test_aug_offset_out_of_frame(tmp_path, cfg):
+    tgt = _synth_offset(tmp_path, cfg, "train", face_x=0)  # hộp crop x0 = 0: 8 cột đầu không có trong fake F2F
+    rows, drops = ppf.build_aug_target(*tgt, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
+    assert {d["reason"] for d in drops if d["method"] == "F2F"} == {"out_of_frame"}
+    assert len([d for d in drops if d["method"] == "F2F"]) == len(tgt[3])
+    assert not [r for r in rows if r["kind"] == "rep" and r["method"] == "F2F"]
+    assert [r for r in rows if r["kind"] == "rep" and r["method"] == "DF"]
 
 
 def test_params_has_git_dirty(tmp_path, synth_ffpp):

@@ -903,6 +903,32 @@ def _crop(img: np.ndarray, box) -> np.ndarray:
     return img[y0:y1, x0:x1]
 
 
+# ---- v2: căn fake bị cắt giữa theo chiều rộng (F2F/NT: W làm tròn xuống bội 16, vd 720 -> 704) ----
+def align_dx(real_size: tuple[int, int], fake_size: tuple[int, int]) -> int | None:
+    """Độ lệch cột real -> fake (x_fake = x_real − dx) khi fake là real cắt giữa theo W. Khác H → None."""
+    (wr, hr), (wf, hf) = real_size, fake_size
+    return (wr - wf) // 2 if hr == hf else None
+
+
+def align_cols(box, dx: int, W_f: int) -> tuple[int, int] | None:
+    """Cột [a, b) (tương đối trong `box`, toạ độ real) mà fake phủ được. Rỗng → None.
+
+    Mọi cắt fake theo hộp real phải qua hàm này: numpy không báo lỗi với chỉ số âm."""
+    x0, _, x1, _ = box
+    a, b = max(x0, dx), min(x1, dx + W_f)
+    return (a - x0, b - x0) if b > a else None
+
+
+def _fake_box(box, cols: tuple[int, int], dx: int) -> tuple[int, int, int, int]:
+    """Hộp trong toạ độ fake ứng với cột [a, b) của `box` real."""
+    a, b = cols
+    return (box[0] + a - dx, box[1], box[0] + b - dx, box[3])
+
+
+def _full(box, cols) -> bool:
+    return cols is not None and cols == (0, box[2] - box[0])
+
+
 def _hist_add(hist: np.ndarray, de_vals: np.ndarray) -> None:
     b = np.minimum((de_vals / HIST_W).astype(np.int64), HIST_BINS - 1)
     hist += np.bincount(b, minlength=HIST_BINS).astype(np.int64)
@@ -920,6 +946,9 @@ def val_target_stats(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     keep = [int(f) for f in keep]
     real_fr = read_frames(real.path, keep)
     reenc_fr = read_frames(Path(reenc_path), keep)
+    sz_real = frame_size(real.path)
+    dxs = {m: align_dx(sz_real, frame_size(v.path)) for m, v in fakes.items()}
+    fakes = {m: v for m, v in fakes.items() if dxs[m] is not None}  # khác H: không căn được, bỏ method
     fake_fr = {}
     for m, v in fakes.items():
         try:
@@ -940,20 +969,27 @@ def val_target_stats(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
         eye_dist = float(np.linalg.norm(np.asarray(det.kps[1], float) - np.asarray(det.kps[0], float)))
         real_ctx, real_crop = _crop(img, cbox), _crop(img, box)
         avail = [m for m in fakes if f in fake_fr[m]]
-        # nền trên crop ngữ cảnh
+        # nền trên crop ngữ cảnh (fake lệch: chỉ phần cột fake phủ được)
         parse_ctx = parser.parse([real_ctx])[0]
         bg = background_mask(face_hull(parse_ctx), cfg)
         if bg.any():
             de_r = delta_e(real_ctx, _crop(reenc_fr[f], cbox), cfg.de_blur_sigma)
             reenc_vals.append(float(np.median(de_r[bg])))
             for m in avail:
-                de = delta_e(real_ctx, _crop(fake_fr[m][f], cbox), cfg.de_blur_sigma)
-                _hist_add(bg_hist, de[bg])
-                pair_vals[m].append(float(np.median(de[bg])))
-        # vùng trên crop thường: một lần parse cho real và mọi fake của frame
+                W_f = fake_fr[m][f].shape[1]
+                cols = align_cols(cbox, dxs[m], W_f)
+                if cols is None or not bg[:, cols[0]:cols[1]].any():
+                    continue
+                bgm = bg[:, cols[0]:cols[1]]
+                de = delta_e(real_ctx[:, cols[0]:cols[1]], _crop(fake_fr[m][f], _fake_box(cbox, cols, dxs[m])),
+                             cfg.de_blur_sigma)
+                _hist_add(bg_hist, de[bgm])
+                pair_vals[m].append(float(np.median(de[bgm])))
+        # vùng trên crop thường: chỉ method mà hộp crop nằm trọn trong khung fake
+        avail = [m for m in avail if _full(box, align_cols(box, dxs[m], fake_fr[m][f].shape[1]))]
         if not avail:
             continue
-        crops = [_crop(fake_fr[m][f], box) for m in avail]
+        crops = [_crop(fake_fr[m][f], _fake_box(box, (0, box[2] - box[0]), dxs[m])) for m in avail]
         parsed = parser.parse([real_crop] + crops)
         parse_real = parsed[0]
         for m, crop, parse_fake in zip(avail, crops, parsed[1:]):
@@ -1137,13 +1173,21 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     rows: list = []
     n_real = count_frames(real.path)
     L = cfg.lag_shifts
-    # fake khác kích thước frame với real → không căn được: bỏ method (video-level), không làm hỏng cả target
+    # fake là real cắt giữa theo W (F2F/NT) → căn bằng dx; khác H → không căn được: bỏ method (video-level)
     sz_real = frame_size(real.path)
+    dxs, wfs = {}, {}
     for m in list(methods):
-        if frame_size(fakes[m].path) != sz_real:
+        sz_f = frame_size(fakes[m].path)
+        dx = align_dx(sz_real, sz_f)
+        if dx is None:
             methods.remove(m)
-            drops.append(_adrop(real, -1, "video", "rep", "misaligned", m))
+            drops.append(_adrop(real, -1, "video", "rep", "size_mismatch", m))
+        else:
+            dxs[m], wfs[m] = dx, sz_f[0]
     fakes = {m: fakes[m] for m in methods}
+    # cột của cbox/box mà fake m phủ được (None: không phủ)
+    def ccols(m, b):
+        return align_cols(b, dxs[m], wfs[m])
 
     # δ ứng viên và rng_s từng frame (thứ tự rút: ứng viên, rồi m', vùng, erode, soft_mask)
     rng_s, cands = {}, {}
@@ -1179,10 +1223,13 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
         n_m = count_frames(fakes[m].path)
         need: dict = {}
         for f in keep:
+            cols = ccols(m, geo[f][1])
+            if cols is None:
+                continue
             for sh in range(-L, L + 1):
                 if 0 <= f + sh < n_m:
-                    need.setdefault(f + sh, []).append(geo[f][1])
-        fake_st[m] = _read_cropped(fakes[m].path, need)
+                    need.setdefault(f + sh, []).append(_fake_box(geo[f][1], cols, dxs[m]))
+        fake_st[m] = _read_cropped(fakes[m].path, need) if need else {}
 
     # nền từng frame keep (parse crop ngữ cảnh của real)
     bgs = {f: background_mask(face_hull(parser.parse([_view(real_st, f, geo[f][1])])[0]), cfg) for f in keep}
@@ -1192,15 +1239,17 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     for m in methods:
         e0, flags = [], []
         for f in keep:
-            if f not in fake_st[m] or not bgs[f].any():
-                continue
             box, cbox, eye, s = geo[f]
-            bg = bgs[f]
-            rc = _view(real_st, f, cbox)
+            cols = ccols(m, cbox)
+            if f not in fake_st[m] or cols is None or not bgs[f][:, cols[0]:cols[1]].any():
+                continue
+            bg = bgs[f][:, cols[0]:cols[1]]
+            rc = _view(real_st, f, cbox)[:, cols[0]:cols[1]]
+            fcb = _fake_box(cbox, cols, dxs[m])
             e = np.full(2 * L + 1, np.inf)
             for sh in range(-L, L + 1):
                 if f + sh in fake_st[m]:
-                    e[sh + L] = _median_bg(delta_e(rc, _view(fake_st[m], f + sh, cbox), cfg.de_blur_sigma), bg)
+                    e[sh + L] = _median_bg(delta_e(rc, _view(fake_st[m], f + sh, fcb), cfg.de_blur_sigma), bg)
             flags.append(frame_lagged(e, cfg.lag_margin))
             e0.append(e[L])
         if pair_lagged(flags, cfg.lag_frac):
@@ -1216,11 +1265,18 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
         box, cbox, eye, s = geo[f]
         bg = bgs[f]
         rc = _view(real_st, f, box)
-        U = [m for m in methods if f in fake_st[m] and m not in dropped]
+        U = []
+        for m in methods:
+            if m in dropped:
+                continue
+            if not _full(box, ccols(m, box)):  # hộp crop không nằm trọn trong khung fake (đã dịch dx)
+                drops.append(_adrop(real, f, "frame", "rep", "out_of_frame", m))
+            elif f in fake_st[m]:
+                U.append(m)
         if not U:
             drops.append(_adrop(real, f, "frame", "seam", "no_usable_method"))
             continue
-        fcrops = [_view(fake_st[m], f, box) for m in U]
+        fcrops = [_view(fake_st[m], f, _fake_box(box, (0, box[2] - box[0]), dxs[m])) for m in U]
         parsed = parser.parse([rc] + fcrops)  # một lần gọi cho real và mọi fake của frame
         parse_real, pf, fc = parsed[0], dict(zip(U, parsed[1:])), dict(zip(U, fcrops))
 
