@@ -940,8 +940,19 @@ def test_resume_no_duplicates(tmp_path, synth_ffpp):
     assert _imgs(ff) == set(raw2.path) | set(aug2.path) | set(aug2.mask_path)  # không thừa, không thiếu
 
 
-def test_main_target_error_continues(tmp_path, synth_ffpp):
-    (tmp_path / "data/Deepfakes/002_003.mp4").write_bytes(b"hong")  # aug train 002 đọc fake hỏng → lỗi target
+def _fail_aug_002(monkeypatch):
+    """Lỗi giữa chừng ở bước aug của target train 002 (v2: fake hỏng không còn làm lỗi cả target)."""
+    orig = ppf.build_aug_target
+
+    def bad(tid, *a, **k):
+        if tid == "002":
+            raise IOError("lỗi giả ở aug 002")
+        return orig(tid, *a, **k)
+    monkeypatch.setattr(ppf, "build_aug_target", bad)
+
+
+def test_main_target_error_continues(tmp_path, synth_ffpp, monkeypatch):
+    _fail_aug_002(monkeypatch)
     assert _run(synth_ffpp) == 1
     err = json.loads((tmp_path / "ffpp/_state/errors/002.json").read_text(encoding="utf-8"))
     assert {"type", "message", "traceback"} <= set(err)
@@ -1436,8 +1447,8 @@ def test_progress_ticks_total(synth_ffpp, fake_bars):
     assert ppf._PROGRESS_CB is None  # đã khôi phục
 
 
-def test_progress_topup_on_error(tmp_path, synth_ffpp, fake_bars):
-    (tmp_path / "data/Deepfakes/002_003.mp4").write_bytes(b"hong")  # target train 002 lỗi giữa chừng
+def test_progress_topup_on_error(tmp_path, synth_ffpp, fake_bars, monkeypatch):
+    _fail_aug_002(monkeypatch)  # target train 002 lỗi giữa chừng
     assert _run(synth_ffpp) == 1
     for b in fake_bars:
         assert sum(b.updates) == b.total
