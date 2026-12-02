@@ -2,7 +2,7 @@
 # Phiên bản ghim = bản đã chạy pytest local (CPU, Python 3.15). Độc lập với detector.
 #
 # File chung, KHÔNG có torch/torchvision, facexlib, retinaface-pytorch. Máy GPU cài requirements-gpu.txt (đã gồm file này).
-# Ngoài pip: cần ffmpeg có libx264 trong PATH.
+# Không còn cần ffmpeg (bước encode lại video val cho seam đã bỏ 02/12/2026); nếu có, params.json ghi phiên bản.
 
 
 numpy==2.5.4

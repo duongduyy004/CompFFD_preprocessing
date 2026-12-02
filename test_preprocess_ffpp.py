@@ -76,7 +76,7 @@ def test_ffpp_videos_unknown_id(tmp_path):
 
 def test_item_seed_stable():
     assert ppf.item_seed("071", 5, "DF", "rep") == ppf.item_seed("071", 5, "DF", "rep")
-    assert ppf.item_seed("071", 5, "DF", "rep") != ppf.item_seed("071", 5, "seam")
+    assert ppf.item_seed("071", 5, "DF", "rep") != ppf.item_seed("071", 5, "F2F", "rep")
 
 
 def test_load_config_example():
@@ -534,7 +534,7 @@ def stats_synth():
     # DF: 10 ca diện tích 40, 5 ca 60, 15 ca 90, 70 ca 200 -> fail 10/15/30% ở 0.5/0.75/1%
     areas = [40] * 10 + [60] * 5 + [90] * 15 + [200] * 70
     regs = [_entry("DF", a) for a in areas] + [_entry("FSh", 200) for _ in range(100)]
-    return [{"tid": "001", "bg_hist": h, "pair_medians": {"DF": 1.0}, "reenc_median": 0.5, "regions": regs}]
+    return [{"tid": "001", "bg_hist": h, "pair_medians": {"DF": 1.0}, "regions": regs}]
 
 
 def test_thresholds_rule(cfg, stats_synth):
@@ -543,14 +543,14 @@ def test_thresholds_rule(cfg, stats_synth):
     assert rates[0.01]["DF"] == pytest.approx(0.30) and rates[0.01]["FSh"] == 0
     t = ppf.thresholds(stats_synth, cfg)
     assert t["min_mask_frac"] == 0.0075 and t["min_mask_frac_rule_met"]
-    assert t["misaligned_thr"] == pytest.approx(3.0) and t["seam_bg_thr"] == pytest.approx(1.5)
+    assert t["misaligned_thr"] == pytest.approx(3.0) and "seam_bg_thr" not in t
     json.dumps(t)
 
 
 def test_thresholds_rule_not_met(cfg):
     regs = [_entry("DF", 40) for _ in range(10)]
     t = ppf.thresholds([{"tid": "x", "bg_hist": np.eye(256, dtype=np.int64)[20] * 5, "pair_medians": {"DF": 1.0},
-                         "reenc_median": 0.0, "regions": regs}], cfg)
+                         "regions": regs}], cfg)
     assert t["min_mask_frac"] == 0.005 and not t["min_mask_frac_rule_met"]
 
 
@@ -558,7 +558,7 @@ def test_tau_percentile(cfg):
     h = np.zeros(256)
     h[4] = 99
     h[40] = 1  # 99% ở bin 1.0–1.25
-    t = ppf.thresholds([{"tid": "a", "bg_hist": h, "pair_medians": {"DF": 0.2}, "reenc_median": 0.1,
+    t = ppf.thresholds([{"tid": "a", "bg_hist": h, "pair_medians": {"DF": 0.2},
                          "regions": []}], cfg)
     assert t["tau"] == pytest.approx(1.25) and t["n_val_targets"] == 1
 
@@ -573,7 +573,7 @@ def test_valstats_roundtrip(tmp_path, stats_synth):
     st["regions"] = st["regions"][:3]
     ppf.save_valstats(tmp_path / "s" / "001.npz", st)
     got = ppf.load_valstats(tmp_path / "s" / "001.npz")
-    assert got["tid"] == "001" and got["pair_medians"] == st["pair_medians"] and got["reenc_median"] == 0.5
+    assert got["tid"] == "001" and got["pair_medians"] == st["pair_medians"]
     assert np.array_equal(got["bg_hist"], st["bg_hist"])
     for a, b in zip(got["regions"], st["regions"]):
         assert a[0] == b[0] and a[3] == b[3] and np.array_equal(a[1], b[1]) and np.array_equal(a[2], b[2])
@@ -614,10 +614,10 @@ def test_val_target_stats_integration(tmp_path, cfg):
     real = ppf.Video("071", "071", "val", "real", rp)
     fake = ppf.Video("071_002", "071", "val", "DF", fp)
     raw = ppf.process_raw_video(real, cfg, FakeDet(), tmp_path / "raw_out")
-    st = ppf.val_target_stats("071", real, {"DF": fake}, raw.keep, raw.dets, cfg, FakeParser(), rp)
-    assert set(st) == {"tid", "bg_hist", "pair_medians", "reenc_median", "regions"}
+    st = ppf.val_target_stats("071", real, {"DF": fake}, raw.keep, raw.dets, cfg, FakeParser())
+    assert set(st) == {"tid", "bg_hist", "pair_medians", "regions"}
     assert st["bg_hist"].sum() > 0 and st["bg_hist"].dtype == np.int64
-    assert st["pair_medians"]["DF"] == pytest.approx(0.0, abs=0.5) and st["reenc_median"] == pytest.approx(0.0)
+    assert st["pair_medians"]["DF"] == pytest.approx(0.0, abs=0.5)
     assert len(st["regions"]) == len(raw.keep)
     m, de, lab, eye = st["regions"][0]
     assert m == "DF" and de.dtype == np.uint8 and de.shape == lab.shape and eye == pytest.approx(40.0)
@@ -626,7 +626,7 @@ def test_val_target_stats_integration(tmp_path, cfg):
     assert p.exists() and len(ppf.load_valstats(p)["regions"]) == len(st["regions"])
 
 
-# ---------- Task 8: nhánh tăng cường rep/seam ----------
+# ---------- Task 8: nhánh tăng cường rep ----------
 def _write_mouth_video(path: Path, n: int, shift: int = 0, rect: bool = True, size: int = 128):
     """Video gray-ramp 4*i; fake = real (lệch `shift` frame) + hình chữ nhật sáng/tối vùng miệng."""
     w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (size, size))
@@ -640,7 +640,7 @@ def _write_mouth_video(path: Path, n: int, shift: int = 0, rect: bool = True, si
     return path
 
 
-PARAMS_SYNTH = {"tau": 2.0, "misaligned_thr": 5.0, "seam_bg_thr": 1000.0, "min_mask_frac": 0.005}
+PARAMS_SYNTH = {"tau": 2.0, "misaligned_thr": 5.0, "min_mask_frac": 0.005}
 FAKE_METHODS = ("DF", "F2F", "FS", "NT", "FSh")
 
 
@@ -663,8 +663,7 @@ def _static_frame(i: int, rect: bool, every7: bool = False):
 
 @pytest.fixture
 def synth_target_static(tmp_path, cfg):
-    """Real tĩnh (xám 100); riêng frame i % 7 == 3 có chữ nhật miệng → láng giềng đó thấy được khi dán seam.
-    Fake tĩnh: real + chữ nhật miệng ở mọi frame."""
+    """Real tĩnh (xám 100); riêng frame i % 7 == 3 có chữ nhật miệng. Fake tĩnh: real + chữ nhật miệng mọi frame."""
     real_p = _write_wh(tmp_path / "real_s.avi", 60, lambda i: _static_frame(i, False, every7=True))
     real = ppf.Video("071", "071", "train", "real", real_p)
     fakes = {m: ppf.Video(f"071_{m}", "071", "train", m, _write_wh(tmp_path / f"{m}_s.avi", 60,
@@ -674,54 +673,18 @@ def synth_target_static(tmp_path, cfg):
     return ("071", real, fakes, raw.keep, raw.dets)
 
 
-def test_choose_seam():
-    assert ppf.choose_seam([], 9.0) == "no_neighbor"
-    assert ppf.choose_seam([(1, 5, 12.0), (2, -7, 9.0)], 9.0) == "seam_visible"
-    assert ppf.choose_seam([(1, 5, 4.0), (2, -7, 1.5), (3, 6, 1.5)], 9.0) == (2, -7, 1.5)
-
-
-def test_aug_seam_min_visible(tmp_path, synth_target_static, cfg):
-    rows, drops = ppf.build_aug_target(*synth_target_static, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
-    seams = [r for r in rows if r["kind"] == "seam"]
-    assert seams and all(r["de_vis"] < PARAMS_SYNTH["tau"] for r in seams)
-    # frame không có chữ nhật: không bao giờ lấy láng giềng có chữ nhật (thấy được)
-    assert all((r["frame_idx"] + r["delta"]) % 7 != 3 for r in seams if r["frame_idx"] % 7 != 3)
-    # có ít nhất một frame mà ứng viên đầu tiên là láng giềng có chữ nhật → chọn ứng viên sau
-    assert any(r["tries"] > 1 for r in seams)
-
-
-def test_aug_seam_visible_keeps_reps(tmp_path, synth_target, cfg):  # real ramp 4/frame: mọi láng giềng thấy được
-    rows, drops = ppf.build_aug_target(*synth_target, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
-    keep = synth_target[3]
-    # chỉ seam có r nhỏ (phần dán bị làm mờ dưới tau) mới lọt; đa số láng giềng thấy được → seam_visible
-    assert all(r["de_vis"] < PARAMS_SYNTH["tau"] for r in rows if r["kind"] == "seam")
-    sd = [d for d in drops if d["kind"] == "seam"]
-    assert {d["reason"] for d in sd} <= {"seam_visible", "no_mask", "small_mask"}
-    vis_frames = {d["frame_idx"] for d in sd if d["reason"] == "seam_visible"}
-    assert len(vis_frames) > len(keep) // 2
-    rep_frames = {r["frame_idx"] for r in rows if r["kind"] == "rep"}
-    assert vis_frames & rep_frames == vis_frames  # frame hỏng seam vẫn có rep
-    nrep = len([r for r in rows if r["kind"] == "rep"])
-    nfd = len([d for d in drops if d["kind"] == "rep" and d["level"] == "frame"])
-    assert nrep > 0 and nrep + nfd == 5 * len(keep)
-    assert "no_seam_pair" not in {d["reason"] for d in drops}
-
-
 def test_aug_target_counts(tmp_path, synth_target_static, cfg):
     synth_target = synth_target_static
     keep = synth_target[3]
     rows, drops = ppf.build_aug_target(*synth_target, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
-    reps = [r for r in rows if r["kind"] == "rep"]
-    seams = [r for r in rows if r["kind"] == "seam"]
+    assert rows and {r["kind"] for r in rows} == {"rep"}
+    reps = rows
     fd_ = [d for d in drops if d["kind"] == "rep" and d["level"] == "frame"]
     assert {d["reason"] for d in fd_} <= {"small_mask", "no_mask", "invisible"}
     assert len(reps) + len(fd_) == 5 * len(keep)  # mẫu rep không mất âm thầm
     for d in fd_:  # mẫu bị bỏ thì không có file rep trên đĩa
         assert not (tmp_path / "o" / "aug" / "train" / "rep" / d["method"] / "071" / f"{d['frame_idx']:05d}.jpg").exists()
-    assert len(seams) + len([d for d in drops if d["kind"] == "seam"]) == len(keep)
-    assert all(r["label"] == 1 for r in reps) and all(r["label"] == 0 for r in seams)
-    assert seams and all(5 <= abs(r["delta"]) <= 10 and 1 <= r["tries"] <= cfg.seam_tries for r in seams)
-    assert all(r["delta"] == 0 and np.isnan(r["de_bg"]) for r in reps)
+    assert all(r["label"] == 1 for r in reps) and {d["kind"] for d in drops} <= {"rep"}
     r0 = reps[0]
     assert r0["path"].endswith(".jpg") and r0["mask_path"].endswith(".png") and r0["jpeg_q"] == 95
     im = cv2.imread(str(tmp_path / "o" / r0["path"]))
@@ -729,20 +692,12 @@ def test_aug_target_counts(tmp_path, synth_target_static, cfg):
     assert im.shape[:2] == mk.shape == (r0["h"], r0["w"])
     assert r0["path"].startswith(f"aug/train/rep/{r0['method']}/071/")
     assert r0["mask_path"].startswith(f"aug/train/masks/rep_{r0['method']}/071/")
-    assert seams[0]["path"].startswith("aug/train/seam/071/")
     assert set(r0) == {"path", "mask_path", "kind", "label", "tid", "video_id", "frame_idx", "method", "regions",
                        "k_reg", "r", "erode_k", "blur1_k", "blur2_k", "blur2_sigma", "m0_frac",
-                       "mask_frac_final", "delta", "tries", "de_bg", "geo_min", "seed", "mask_tries",
-                       "de_vis", "w", "h", "jpeg_q"}
+                       "mask_frac_final", "seed", "mask_tries", "de_vis", "w", "h", "jpeg_q"}
+    assert set(r0) == set(ppf.AUG_COLS)
     assert r0["seed"] == ppf.item_seed("071", r0["frame_idx"], r0["method"], "rep")
     assert not [d for d in drops if d["level"] == "video"]
-
-
-def test_aug_no_neighbor_keeps_reps(tmp_path, synth_target_static, cfg):
-    rows, drops = ppf.build_aug_target(*synth_target_static, cfg, FakeParser(),
-                                       {**PARAMS_SYNTH, "seam_bg_thr": -1.0}, tmp_path / "o")
-    assert not [r for r in rows if r["kind"] == "seam"] and [r for r in rows if r["kind"] == "rep"]
-    assert "no_neighbor" in {d["reason"] for d in drops} and "no_seam_pair" not in {d["reason"] for d in drops}
 
 
 def test_aug_lag_detected(tmp_path, synth_target, cfg):
@@ -774,100 +729,6 @@ def test_aug_rejects_test_tid(tmp_path, synth_target, cfg):
         ppf.build_aug_target(tid, bad, fakes, keep, dets, cfg, FakeParser(), PARAMS_SYNTH, tmp_path / "o")
 
 
-def test_seam_balance_synthetic():  # TEST BẮT BUỘC 3
-    raw = {"real": 32, "fake": 160}
-    aug = {"seam": 32, "rep": 160}
-    f = ppf.seam_fraction(raw, aug)
-    assert abs(f["real"] - f["fake"]) < 1e-9
-    assert ppf.seam_fraction({"real": 0, "fake": 0}, {"seam": 0, "rep": 0}) == {"real": 0.0, "fake": 0.0}
-
-
-# ---------- hướng A: bốc lại mask + cân bằng toàn cục ----------
-def _bal_manifests(R, F, S, P, ntid=8):
-    """MINH HỌA: manifest tổng hợp (không phải dữ liệu thật) để thử balance_aug."""
-    raw = pd.DataFrame({"split": "train", "label": [0] * R + [1] * F,
-                        "tid": [f"{i % ntid:03d}" for i in range(R)] + [f"{i % ntid:03d}" for i in range(F)]})
-    seam = [{"kind": "seam", "tid": f"{i % ntid:03d}", "video_id": f"{i % ntid:03d}", "frame_idx": i, "method": "DF"}
-            for i in range(S)]
-    rep = [{"kind": "rep", "tid": f"{i % ntid:03d}", "video_id": f"{i % ntid:03d}", "frame_idx": i // 5,
-            "method": FAKE_METHODS[i % 5]} for i in range(P)]
-    return raw, pd.DataFrame(seam + rep)
-
-
-def _frac(raw, aug):
-    R, F = int((raw.label == 0).sum()), int((raw.label == 1).sum())
-    S, P = int((aug.kind == "seam").sum()), int((aug.kind == "rep").sum())
-    return S / (R + S), P / (F + P)
-
-
-def _frac_by_tid(raw, aug):
-    out = {}
-    for t in sorted(set(raw.tid)):
-        r, a = raw[raw.tid == t], aug[aug.tid == t]
-        out[t] = _frac(r, a)
-    return out
-
-
-def test_balance_drops_seams_when_real_higher():
-    raw, aug = _bal_manifests(96, 480, 57, 195)
-    kept, drops = ppf.balance_aug(raw, aug)
-    assert drops and {(d["reason"], d["kind"], d["level"], d["split"]) for d in drops} == {("balance", "seam", "sample", "train")}
-    assert set(drops[0]) == set(ppf.DROP_COLS)
-    assert (kept.kind == "rep").sum() == 195
-    for t, (pr, pf) in _frac_by_tid(raw, kept).items():  # mỗi target: chênh ≤ 1 mẫu
-        assert abs(pr - pf) <= 1 / 12, t
-    # trong mỗi target, seam bị bỏ là những seam có seed "balance" nhỏ nhất
-    dropped = {(d["tid"], d["frame_idx"]) for d in drops}
-    for t in set(aug.tid):
-        seeds = {(r.tid, r.frame_idx): ppf.item_seed(r.tid, r.frame_idx, "balance")
-                 for r in aug[(aug.kind == "seam") & (aug.tid == t)].itertuples()}
-        dk = [v for k, v in seeds.items() if k in dropped]
-        kk = [v for k, v in seeds.items() if k not in dropped]
-        if dk and kk:
-            assert max(dk) <= min(kk)
-
-
-def test_balance_drops_reps_when_fake_higher():
-    raw, aug = _bal_manifests(96, 480, 20, 400)
-    kept, drops = ppf.balance_aug(raw, aug)
-    assert drops and {(d["reason"], d["kind"]) for d in drops} == {("balance", "rep")}
-    assert {d["method"] for d in drops} <= set(FAKE_METHODS)
-    assert (kept.kind == "seam").sum() == 20
-    for t, (pr, pf) in _frac_by_tid(raw, kept).items():
-        assert abs(pr - pf) <= 1 / 60, t
-
-
-def test_balance_per_target_size_skew():
-    """Target ít seam (mặt nhỏ) bị bớt rep; target nhiều seam bị bớt seam → seam/rep cùng phân bố target."""
-    raw = pd.DataFrame({"split": "train", "label": [0] * 64 + [1] * 320,
-                        "tid": ["A"] * 32 + ["B"] * 32 + ["A"] * 160 + ["B"] * 160})
-    seam = [{"kind": "seam", "tid": "A", "video_id": "A", "frame_idx": i, "method": "DF"} for i in range(30)]
-    seam += [{"kind": "seam", "tid": "B", "video_id": "B", "frame_idx": i, "method": "DF"} for i in range(4)]
-    rep_ = [{"kind": "rep", "tid": t, "video_id": t, "frame_idx": i // 5, "method": FAKE_METHODS[i % 5]}
-            for t in ("A", "B") for i in range(100)]
-    aug = pd.DataFrame(seam + rep_)
-    kept, drops = ppf.balance_aug(raw, aug)
-    k = kept.groupby(["tid", "kind"]).size()
-    assert k[("B", "rep")] == 4 * 160 // 32  # B: giữ P' = S·F/R = 20 rep
-    assert k[("A", "seam")] == 100 * 32 // 160  # A: giữ S' = P·R/F = 20 seam
-    assert k[("A", "rep")] == 100 and k[("B", "seam")] == 4
-
-
-def test_balance_deterministic_and_idempotent():
-    raw, aug = _bal_manifests(96, 480, 57, 195)
-    k1, d1 = ppf.balance_aug(raw, aug)
-    k2, d2 = ppf.balance_aug(raw, aug)
-    assert d1 == d2 and k1.equals(k2)
-    k3, d3 = ppf.balance_aug(raw, k1)
-    assert d3 == [] and len(k3) == len(k1)
-    raw, aug = _bal_manifests(96, 480, 20, 400)
-    k1, d1 = ppf.balance_aug(raw, aug)
-    k3, d3 = ppf.balance_aug(raw, k1)
-    assert d3 == [] and len(k3) == len(k1)
-    e, de = ppf.balance_aug(raw, aug.iloc[0:0])
-    assert de == [] and len(e) == 0
-
-
 def test_rep_mask_retry(tmp_path, synth_target, cfg):
     import dataclasses
     pr = {**PARAMS_SYNTH, "min_mask_frac": 0.015}  # sát ngưỡng: lần bốc đầu thường small_mask
@@ -894,11 +755,9 @@ class _EmptyBgParser(FakeParser):
         return super().parse(imgs_bgr)
 
 
-def test_aug_empty_background_fails_seam(tmp_path, synth_target, cfg):
+def test_aug_empty_background_keeps_reps(tmp_path, synth_target, cfg):
     rows, drops = ppf.build_aug_target(*synth_target, cfg, _EmptyBgParser(), PARAMS_SYNTH, tmp_path / "o")
-    assert not [r for r in rows if r["kind"] == "seam"] and [r for r in rows if r["kind"] == "rep"]
-    reasons = {d["reason"] for d in drops}
-    assert "no_neighbor" in reasons and "no_seam_pair" not in reasons
+    assert rows and {r["kind"] for r in rows} == {"rep"}
     assert not [d for d in drops if d["level"] == "video"]  # không method nào bị bỏ vì lag/misaligned
 
 
@@ -924,7 +783,7 @@ E2E_SPLITS = {"train": [("000", "001"), ("002", "003")], "val": [("100", "101"),
 def _write_flat_mp4(path: Path, n: int, gray: int, rect: bool, size: int = 128):
     """Video tĩnh nền xám `gray` (mỗi id một mức → SHA-256 khác nhau); fake = real + chữ nhật sáng vùng miệng.
 
-    Cảnh tĩnh: frame lân cận trùng nhau (seam có láng giềng ΔE nền 0), không lệch pha."""
+    Cảnh tĩnh: không lệch pha."""
     path.parent.mkdir(parents=True, exist_ok=True)
     w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (size, size))
     if not w.isOpened():
@@ -936,12 +795,6 @@ def _write_flat_mp4(path: Path, n: int, gray: int, rect: bool, size: int = 128):
         w.write(fr)
     w.release()
     return path
-
-
-def copy_reenc(src, dst, crf):
-    """Reencoder giả: chép file (máy test không có ffmpeg)."""
-    Path(dst).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dst)
 
 
 @pytest.fixture
@@ -971,7 +824,7 @@ def synth_ffpp(tmp_path):
 
 
 def _run(synth, *extra):
-    return ppf.main(["--config", str(synth.cfg), *extra], det=FakeDet(), parser=FakeParser(), reencoder=copy_reenc)
+    return ppf.main(["--config", str(synth.cfg), *extra], det=FakeDet(), parser=FakeParser())
 
 
 def test_e2e_synthetic(tmp_path, synth_ffpp):
@@ -979,7 +832,7 @@ def test_e2e_synthetic(tmp_path, synth_ffpp):
     raw = pd.read_parquet(tmp_path / "ffpp/manifest_raw.parquet")
     aug = pd.read_parquet(tmp_path / "ffpp/manifest_aug.parquet")
     assert set(raw.split) == {"train", "val", "test"} and set(aug.tid) <= set(raw[raw.split == "train"].tid)
-    assert set(aug.kind) == {"rep", "seam"} and len(raw) == 72 * 8
+    assert set(aug.kind) == {"rep"} and set(aug.label) == {1} and len(raw) == 72 * 8
     params = json.loads((tmp_path / "ffpp/params.json").read_text())
     assert params["tau"] > 0 and params["n_val_targets"] == 4
     assert {"config", "config_sha256", "stamp_sha256", "versions", "git_commit", "fallback"} <= set(params)
@@ -987,10 +840,8 @@ def test_e2e_synthetic(tmp_path, synth_ffpp):
     assert (tmp_path / "ffpp/drops.parquet").exists() and (tmp_path / "ffpp/summary_grid.png").exists()
     summ = (tmp_path / "ffpp/summary.md").read_text(encoding="utf-8")
     assert "summary_grid.png" in summ and "pHash" in summ
-    assert "sau cân bằng" in summ and "trước cân bằng" in summ
+    assert "Số ảnh train theo nguồn" in summ and "seam" not in summ
     assert "mask_tries" in aug.columns and (aug.mask_tries >= 1).all()
-    tmpd = tmp_path / "ffpp/_state/tmp"
-    assert not tmpd.exists() or not list(tmpd.iterdir())  # mp4 reenc tạm đã xóa
     cel = pd.read_parquet(tmp_path / "celebdf/manifest.parquet")
     assert set(cel.label) == {0, 1} and (tmp_path / "celebdf/drops.parquet").exists()
     h = hashlib.sha256((tmp_path / "ffpp/params.json").read_bytes()).hexdigest()
@@ -1009,9 +860,9 @@ def test_resume_no_duplicates(tmp_path, synth_ffpp):
     aug1 = pd.read_parquet(ff / "manifest_aug.parquet")
     # giả lập target train chạy dở: mất .done, còn file thừa trong thư mục ảnh của nó
     (ff / "_state/train/000.done").unlink()
-    ppf.save_img(ff / "aug/train/seam/000/09999.jpg", np.zeros((10, 10, 3), np.uint8), 95)
+    ppf.save_img(ff / "aug/train/rep/DF/000/09999.jpg", np.zeros((10, 10, 3), np.uint8), 95)
     ppf.save_img(ff / "raw/train/DF/000_001/09999.jpg", np.zeros((10, 10, 3), np.uint8), 95)
-    (ff / "aug/train/seam/000/00001.tmp.jpg").write_bytes(b"x")  # file tạm sót lại
+    (ff / "aug/train/rep/DF/000/00001.tmp.jpg").write_bytes(b"x")  # file tạm sót lại
     assert _run(synth_ffpp) == 0
     raw2 = pd.read_parquet(ff / "manifest_raw.parquet")
     aug2 = pd.read_parquet(ff / "manifest_aug.parquet")
@@ -1054,9 +905,8 @@ def _ok_raw():
     return pd.DataFrame(rows, columns=["path", "split", "label", "method", "tid", "video_id", "frame_idx"])
 
 
-def _ok_aug(n_seam=4, n_rep=4, tid="000"):
-    rows = [{"kind": k, "tid": tid, "m0_frac": 0.1, "mask_frac_final": 0.09}
-            for k, n in (("seam", n_seam), ("rep", n_rep)) for _ in range(n)]
+def _ok_aug(n_rep=4, tid="000"):
+    rows = [{"kind": "rep", "label": 1, "tid": tid, "m0_frac": 0.1, "mask_frac_final": 0.09} for _ in range(n_rep)]
     return pd.DataFrame(rows)
 
 
@@ -1096,9 +946,11 @@ def test_final_checks_mask_ratio(cfg):
         ppf.final_checks(_ok_raw(), aug, cfg, {})
 
 
-def test_final_checks_seam_imbalance(cfg):
-    with pytest.raises(ppf.GateError, match="seam"):
-        ppf.final_checks(_ok_raw(), _ok_aug(n_seam=1, n_rep=4), cfg, {})
+def test_final_checks_rejects_non_rep(cfg):
+    aug = _ok_aug()
+    aug.loc[0, ["kind", "label"]] = ["seam", 0]  # manifest cũ còn seam: không được đi qua chốt kiểm
+    with pytest.raises(ppf.GateError, match="rep"):
+        ppf.final_checks(_ok_raw(), aug, cfg, {})
 
 
 def test_phash_near_duplicates():
@@ -1147,13 +999,13 @@ def test_ffpp_videos_empty_gate(tmp_path):
 def test_val_target_stats_rejects_train(synth_target, cfg):
     tid, real, fakes, keep, dets = synth_target
     with pytest.raises(ppf.GateError, match="val"):
-        ppf.val_target_stats(tid, real, fakes, keep, dets, cfg, FakeParser(), real.path)
+        ppf.val_target_stats(tid, real, fakes, keep, dets, cfg, FakeParser())
 
 
 def test_thresholds_nonfinite_gate(cfg):
     with pytest.raises(ppf.GateError):
         ppf.thresholds([{"tid": "x", "bg_hist": np.eye(256, dtype=np.int64)[20], "pair_medians": {},
-                         "reenc_median": 0.0, "regions": []}], cfg)
+                         "regions": []}], cfg)
 
 
 def test_read_frames_crop_too_small(synth_video):
@@ -1191,7 +1043,7 @@ def test_params_change_rebuilds_train(tmp_path, synth_ffpp):
         for d in ppf.METHOD_DIRS.values():
             _write_flat_mp4(tmp_path / "data" / d / f"{a}_{b}.mp4", 40, gray[a] + 12, True)
         (ff / f"_state/val/{a}.done").unlink()
-    stray = ff / "aug/train/seam/000/09999.jpg"
+    stray = ff / "aug/train/rep/DF/000/09999.jpg"
     ppf.save_img(stray, np.zeros((10, 10, 3), np.uint8), 95)
     assert _run(synth_ffpp) == 0
     p2 = json.loads((ff / "params.json").read_text())
@@ -1221,10 +1073,10 @@ def test_config_change_invalidates(tmp_path, synth_ffpp):
 
 def test_gate_failure_writes_summary(tmp_path, synth_ffpp):
     with open(synth_ffpp.cfg, "a", encoding="utf-8") as fh:
-        fh.write("seam_balance_max: -1.0\n")
+        fh.write("mask_keep_ratio_min: 99.0\n")  # chốt kiểm mask không thể đạt
     assert _run(synth_ffpp) == 2
     first = (tmp_path / "ffpp/summary.md").read_text(encoding="utf-8").splitlines()[0]
-    assert first.startswith("GATE FAILED:") and "seam" in first
+    assert first.startswith("GATE FAILED:") and "mask" in first
 
 
 def test_final_checks_aug_empty(cfg):
@@ -1234,7 +1086,7 @@ def test_final_checks_aug_empty(cfg):
 
 def test_thresholds_streaming_equal(tmp_path, stats_synth, cfg):
     st2 = {"tid": "002", "bg_hist": np.eye(256, dtype=np.int64)[40] * 3, "pair_medians": {"DF": 2.0, "NT": 0.5},
-           "reenc_median": 0.7, "regions": [_entry("NT", a) for a in (30, 90, 300)] + [_entry("DF", 50)]}
+           "regions": [_entry("NT", a) for a in (30, 90, 300)] + [_entry("DF", 50)]}
     stats = stats_synth + [st2]
     paths = []
     for s in stats:
@@ -1292,23 +1144,6 @@ def test_ffpp_videos_missing_real_dir(tmp_path):
     shutil.rmtree(cfg.data_root / "original")
     with pytest.raises(ppf.GateError, match="original"):
         ppf.ffpp_videos(cfg)
-
-
-def test_reenc_frame_mismatch_isolated_error(tmp_path, synth_ffpp):
-    def short_reenc(src, dst, crf):
-        if Path(src).stem == "100":
-            _write_flat_mp4(Path(dst), 20, 40, False)  # ngắn hơn real (40 frame)
-        else:
-            copy_reenc(src, dst, crf)
-    rc = ppf.main(["--config", str(synth_ffpp.cfg)], det=FakeDet(), parser=FakeParser(), reencoder=short_reenc)
-    assert rc == 1
-    err = json.loads((tmp_path / "ffpp/_state/errors/100.json").read_text(encoding="utf-8"))
-    assert err["type"] == "OSError" and "reenc" in err["message"]
-    assert not (tmp_path / "ffpp/_state/errors/101.json").exists()
-    params = json.loads((tmp_path / "ffpp/params.json").read_text())
-    assert params["n_val_targets"] == 3  # target val khác vẫn chạy
-    summ = (tmp_path / "ffpp/summary.md").read_text(encoding="utf-8")
-    assert "reenc" in summ and "pair_all" in summ and "real=" not in summ and "| real |" in summ
 
 
 def test_collect_broken_pool_no_error_files():
@@ -1397,7 +1232,7 @@ def test_aug_offset_f2f_kept(tmp_path, cfg):
 
 def test_val_offset_bg_zero(tmp_path, cfg):
     tid, real, fakes, keep, dets = _synth_offset(tmp_path, cfg, "val")
-    st = ppf.val_target_stats(tid, real, fakes, keep, dets, cfg, FakeParser(), real.path)
+    st = ppf.val_target_stats(tid, real, fakes, keep, dets, cfg, FakeParser())
     assert st["pair_medians"]["F2F"] == pytest.approx(0.0, abs=0.5)
     assert len([r for r in st["regions"] if r[0] == "F2F"]) == len(keep)
 
@@ -1435,7 +1270,7 @@ def test_val_stats_unreadable_method(tmp_path, cfg):
     fakes = {"DF": ppf.Video("071_DF", "071", "val", "DF", _write_rect(tmp_path / "fake.avi", 60, True)),
              "FSh": ppf.Video("071_FSh", "071", "val", "FSh", _garbage(tmp_path / "FSh.avi"))}
     raw = ppf.process_raw_video(real, cfg, FakeDet(), tmp_path / "raw_out")
-    st = ppf.val_target_stats("071", real, fakes, raw.keep, raw.dets, cfg, FakeParser(), rp)
+    st = ppf.val_target_stats("071", real, fakes, raw.keep, raw.dets, cfg, FakeParser())
     assert "FSh" not in st["pair_medians"] and "DF" in st["pair_medians"]
     assert {r[0] for r in st["regions"]} == {"DF"}
 
@@ -1508,7 +1343,7 @@ def test_summary_lists_new_video_drop_reasons(tmp_path, cfg):
     drops = pd.DataFrame([{"level": "video", "split": "train", "method": m, "tid": "071", "video_id": "071",
                            "frame_idx": -1, "kind": "rep", "reason": r}
                           for m, r in (("NT", "size_mismatch"), ("FSh", "unreadable"), ("DF", "lag"))])
-    params = {"tau": 9.0, "misaligned_thr": 2.7, "seam_bg_thr": 3.0, "min_mask_frac": 0.0075,
+    params = {"tau": 9.0, "misaligned_thr": 2.7, "min_mask_frac": 0.0075,
               "min_mask_frac_rule_met": True, "n_val_targets": 1, "fallback": {}}
     ppf.write_ffpp_summary(tmp_path, pd.DataFrame(columns=ppf.RAW_COLS), pd.DataFrame(columns=ppf.AUG_COLS), drops,
                            params, [], [], 0, cfg)
@@ -1597,7 +1432,7 @@ def fake_bars(monkeypatch):
 def test_unit_n_steps(synth_ffpp, monkeypatch):
     cfg = ppf.load_config(synth_ffpp.cfg)
     targets = ppf.ffpp_targets(ppf.ffpp_videos(cfg))
-    steps = {s: {u.n_steps for u in ppf._target_units(cfg, targets[s], None, copy_reenc)} for s in targets}
+    steps = {s: {u.n_steps for u in ppf._target_units(cfg, targets[s], None)} for s in targets}
     # 1 real + 5 fake; val/train thêm 1 bước hậu xử lý, test thì không
     assert steps == {"val": {7}, "train": {7}, "test": {6}}
     seen = []
@@ -1648,7 +1483,7 @@ def test_e2e_progress_same_outputs(tmp_path, synth_ffpp):
                     encoding="utf-8")
     assert str(out2.as_posix()) in cfg2.read_text(encoding="utf-8")
     assert _run(synth_ffpp, "--no-progress") == 0
-    assert ppf.main(["--config", str(cfg2)], det=FakeDet(), parser=FakeParser(), reencoder=copy_reenc) == 0
+    assert ppf.main(["--config", str(cfg2)], det=FakeDet(), parser=FakeParser()) == 0
     for name in ("manifest_raw", "manifest_aug", "drops"):
         a = pd.read_parquet(tmp_path / f"ffpp/{name}.parquet")
         b = pd.read_parquet(out2 / f"ffpp/{name}.parquet")

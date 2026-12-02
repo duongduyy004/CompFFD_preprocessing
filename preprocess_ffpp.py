@@ -4,7 +4,8 @@ Trạng thái: chưa chạy thử trên FF++/GPU.
 
 Task 1: khung script, cấu hình (Config/load_config), split chính thức, item_seed.
 Task 2: đọc video, chọn frame, crop SBI, save_img (JPEG kích thước gốc).
-Task 8: nhánh tăng cường rep/seam (build_aug_target, seam_fraction).
+Task 8: nhánh tăng cường rep (build_aug_target). Seam đã bỏ ngày 02/12/2026
+(CompFFD/de_xuat_da_dang_fake_2026-12-02.md): seam là phép ghép nên không được mang nhãn REAL.
 Task 9: main (CLI), chạy tiếp theo target, params.json, gộp manifest, chốt kiểm, summary, Celeb-DF.
 Nguồn tham khảo: compsynth_ff/config.py, pairs.py, composite.py, video.py, align.py (commit 7b8df72).
 """
@@ -65,7 +66,6 @@ class Config:
     crop_margin_w: float = 1 / 8  # margin crop theo w
     crop_margin_h: float = 1 / 8  # margin crop theo h
     jpeg_quality: int = 95
-    crf: int = 23
     # diff / mask
     de_blur_sigma: float = 1.0
     bg_dilate_frac: float = 0.10
@@ -87,8 +87,6 @@ class Config:
     blur2_k: tuple = (5, 25)
     blur2_sigma: tuple = (5, 45)
     blend_r: tuple = (0.25, 0.5, 0.75, 1, 1, 1)
-    seam_delta: tuple = (5, 10)
-    seam_tries: int = 8
     mask_tries: int = 5  # số lần bốc lại vùng/mask khi small_mask (1 = hành vi cũ)
     # lag / context
     lag_shifts: int = 3
@@ -99,7 +97,6 @@ class Config:
     # gate
     phash_max_hamming: int = 8
     mask_keep_ratio_min: float = 0.5
-    seam_balance_max: float = 0.05
 
 
 _PATH_FIELDS = ("data_root", "out_root", "splits_dir")
@@ -263,19 +260,6 @@ def read_frames(path: Path, indices: Sequence[int], crop: dict | None = None) ->
     if missing:
         raise IndexError(f"Chỉ số frame vượt quá độ dài video {path}: {missing[:5]}")
     return out
-
-
-def reencode_x264(src: Path, dst: Path, crf: int) -> None:
-    """Encode lại bằng ffmpeg libx264 (giữ nguyên số frame: -fps_mode passthrough, bỏ audio)."""
-    ff = shutil.which("ffmpeg")
-    if ff is None:
-        raise RuntimeError("Không tìm thấy ffmpeg trong PATH; cài ffmpeg có libx264 rồi chạy lại.")
-    Path(dst).parent.mkdir(parents=True, exist_ok=True)
-    cmd = [ff, "-y", "-loglevel", "error", "-i", str(src), "-fps_mode", "passthrough", "-c:v", "libx264",
-           "-crf", str(crf), "-pix_fmt", "yuv420p", "-an", str(dst)]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg lỗi khi encode lại {src}: {r.stderr.strip()[:500]}")
 
 
 def select_candidates(n_usable: int, n: int) -> list[int]:
@@ -859,9 +843,8 @@ def mask_frac_final(M: np.ndarray, r: float) -> float:
 def visible_de(base: np.ndarray, src: np.ndarray, M: np.ndarray, r: float, blur_sigma: float) -> float:
     """Khác biệt NỘI DUNG giữa ảnh nền và ảnh nguồn sắp dán: median ΔE(base, src) trên {M > 0.5·r}. Rỗng → 0.0.
 
-    Đo trước paste nên r (độ đậm khi dán) không tham gia chọn lọc: phân bố r của seam và rep giữ như lúc bốc
-    (smoke v2: đo sau paste làm rep mất gần hết r = 0.25 còn seam thì không → tín hiệu nhãn).
-    Dùng chung cho rep (phải ≥ tau) và seam (phải < tau)."""
+    Đo trước paste nên r (độ đậm khi dán) không tham gia chọn lọc: phân bố r của rep giữ như lúc bốc
+    (smoke v2: đo sau paste làm rep mất gần hết r = 0.25). Rep phải có giá trị ≥ tau."""
     region = M > 0.5 * r
     if not region.any():
         return 0.0
@@ -889,7 +872,6 @@ def save_valstats(path: Path, stats: dict) -> None:
         "bg_hist": np.asarray(stats["bg_hist"], np.int64),
         "pm_keys": np.array(list(pm.keys()), dtype=str),
         "pm_vals": np.array(list(pm.values()), np.float64),
-        "reenc_median": np.array(float(stats["reenc_median"]), np.float64),
         "reg_method": np.array([r[0] for r in regs], dtype=str),
         "reg_eye": np.array([float(r[3]) for r in regs], np.float64),
     }
@@ -900,14 +882,14 @@ def save_valstats(path: Path, stats: dict) -> None:
 
 
 def load_valstats(path: Path, regions: bool = True) -> dict:
-    """Đọc npz thống kê val. regions=False: chỉ phần nhẹ (bg_hist, pair_medians, reenc_median), regions = []."""
+    """Đọc npz thống kê val. regions=False: chỉ phần nhẹ (bg_hist, pair_medians), regions = []."""
     with np.load(Path(path), allow_pickle=False) as z:
         methods, eyes = z["reg_method"], z["reg_eye"]
         regions = ([(str(methods[i]), z[f"de_{i}"], z[f"lab_{i}"], float(eyes[i])) for i in range(len(methods))]
                    if regions else [])
         return {"tid": str(z["tid"]), "bg_hist": z["bg_hist"].astype(np.int64),
                 "pair_medians": {str(k): float(v) for k, v in zip(z["pm_keys"], z["pm_vals"])},
-                "reenc_median": float(z["reenc_median"]), "regions": regions}
+                "regions": regions}
 
 
 def _crop(img: np.ndarray, box) -> np.ndarray:
@@ -947,17 +929,16 @@ def _hist_add(hist: np.ndarray, de_vals: np.ndarray) -> None:
 
 
 def val_target_stats(tid: str, real: Video, fakes: dict, keep: list, dets: dict, cfg: Config,
-                     parser: FaceParser, reenc_path: Path) -> dict:
+                     parser: FaceParser) -> dict:
     """Thống kê val cho một target. `keep`/`dets` lấy từ process_raw_video của video real.
 
-    Nền: trên crop ngữ cảnh (ΔE real↔fake, real↔reenc, chỉ pixel nền). Mask: trên crop thường
+    Nền: trên crop ngữ cảnh (ΔE real↔fake, chỉ pixel nền). Mask: trên crop thường
     (ΔE uint8 và labels vùng đủ điều kiện). Mỗi video đọc tuần tự một lần. Lưu `_state/valstats/{tid}.npz`.
     """
     if real.split != "val":
         raise GateError(f"val_target_stats chỉ chạy cho target thuộc val, nhận split={real.split!r} (tid={tid})")
     keep = [int(f) for f in keep]
     real_fr = read_frames(real.path, keep)
-    reenc_fr = read_frames(Path(reenc_path), keep)
     sz_real = frame_size(real.path)
     dxs, fake_fr = {}, {}
     for m, v in fakes.items():
@@ -976,7 +957,6 @@ def val_target_stats(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     fakes = {m: fakes[m] for m in fake_fr}
     bg_hist = np.zeros(HIST_BINS, np.int64)
     pair_vals: dict[str, list] = {m: [] for m in fakes}
-    reenc_vals: list = []
     regions: list = []
     for f in keep:
         img = real_fr[f]
@@ -991,8 +971,6 @@ def val_target_stats(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
         parse_ctx = parser.parse([real_ctx])[0]
         bg = background_mask(face_hull(parse_ctx), cfg)
         if bg.any():
-            de_r = delta_e(real_ctx, _crop(reenc_fr[f], cbox), cfg.de_blur_sigma)
-            reenc_vals.append(float(np.median(de_r[bg])))
             for m in avail:
                 W_f = fake_fr[m][f].shape[1]
                 cols = align_cols(cbox, dxs[m], W_f)
@@ -1020,7 +998,6 @@ def val_target_stats(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
             regions.append((m, de_u8, labels, eye_dist))
     stats = {"tid": tid, "bg_hist": bg_hist,
              "pair_medians": {m: float(np.median(v)) for m, v in pair_vals.items() if v},
-             "reenc_median": float(np.median(reenc_vals)) if reenc_vals else float("nan"),
              "regions": regions}
     save_valstats(_valstats_path(cfg, tid), stats)
     return stats
@@ -1055,11 +1032,11 @@ def _median_finite(vals: list) -> float:
 
 
 def thresholds(stats: list, cfg: Config) -> dict:
-    """Ngưỡng từ thống kê val: tau, misaligned_thr, seam_bg_thr, min_mask_frac (+ bảng fallback)."""
+    """Ngưỡng từ thống kê val: tau, misaligned_thr, min_mask_frac (+ bảng fallback)."""
     if not stats:
         raise ValueError("Không có thống kê val để tính ngưỡng")
-    tau, pair, reenc = _light_thresholds(stats, cfg)
-    return _finish_thresholds(tau, pair, reenc, fallback_rates(stats, tau, cfg), len(stats), cfg)
+    tau, pair = _light_thresholds(stats, cfg)
+    return _finish_thresholds(tau, pair, fallback_rates(stats, tau, cfg), len(stats), cfg)
 
 
 def thresholds_from_files(paths, cfg: Config) -> dict:
@@ -1068,43 +1045,40 @@ def thresholds_from_files(paths, cfg: Config) -> dict:
     paths = list(paths)
     if not paths:
         raise ValueError("Không có thống kê val để tính ngưỡng")
-    tau, pair, reenc = _light_thresholds([load_valstats(p, regions=False) for p in paths], cfg)
+    tau, pair = _light_thresholds([load_valstats(p, regions=False) for p in paths], cfg)
     fails: dict = {thr: {} for thr in cfg.min_mask_frac_grid}
     count: dict[str, int] = {}
     for p in paths:
         _fallback_accumulate(load_valstats(p)["regions"], tau, cfg, fails, count)
-    return _finish_thresholds(tau, pair, reenc, _fallback_finish(fails, count, cfg), len(paths), cfg)
+    return _finish_thresholds(tau, pair, _fallback_finish(fails, count, cfg), len(paths), cfg)
 
 
 def _light_thresholds(stats: list, cfg: Config) -> tuple:
-    """tau (phân vị histogram nền), list median nền theo cặp, list median reenc."""
+    """tau (phân vị histogram nền), list median nền theo cặp."""
     hist = np.sum([np.asarray(s["bg_hist"], np.int64) for s in stats], axis=0)
     cum = np.cumsum(hist) / max(1, hist.sum())
     b = int(np.argmax(cum >= cfg.tau_percentile / 100.0 - 1e-12))
     tau = (b + 1) * HIST_W
     pair = [v for s in stats for v in s.get("pair_medians", {}).values()]
-    reenc = [s.get("reenc_median", float("nan")) for s in stats]
-    return tau, pair, reenc
+    return tau, pair
 
 
-def _finish_thresholds(tau: float, pair: list, reenc: list, rates: dict, n: int, cfg: Config) -> dict:
+def _finish_thresholds(tau: float, pair: list, rates: dict, n: int, cfg: Config) -> dict:
     ok = [thr for thr in cfg.min_mask_frac_grid if all(r <= cfg.fallback_max for r in rates[thr].values())]
-    mis, seam_bg = cfg.bg_factor * _median_finite(pair), cfg.bg_factor * _median_finite(reenc)
-    bad = {k: v for k, v in (("tau", tau), ("misaligned_thr", mis), ("seam_bg_thr", seam_bg)) if not np.isfinite(v)}
+    mis = cfg.bg_factor * _median_finite(pair)
+    bad = {k: v for k, v in (("tau", tau), ("misaligned_thr", mis)) if not np.isfinite(v)}
     if bad:
         raise GateError(f"Ngưỡng không hữu hạn (thiếu thống kê nền trên val?): {bad}")
     return {"tau": float(tau),
             "misaligned_thr": float(mis),
-            "seam_bg_thr": float(seam_bg),
             "min_mask_frac": float(max(ok)) if ok else float(min(cfg.min_mask_frac_grid)),
             "min_mask_frac_rule_met": bool(ok),
             "n_val_targets": n,
             "fallback": {str(thr): {m: float(r) for m, r in d.items()} for thr, d in rates.items()}}
 
 
-# ---------- Task 8: nhánh tăng cường rep/seam cho một target train ----------
-# rep (label FAKE): dán một bộ phận mặt của fake_m[f] lên real[f]. seam (label REAL): dán đúng loại bộ phận đó
-# từ frame lân cận real[f±δ] lên real[f], nên đường ghép xuất hiện ở cả hai lớp.
+# ---------- Task 8: nhánh tăng cường rep cho một target train ----------
+# rep (label FAKE): dán một bộ phận mặt của fake_m[f] lên real[f].
 
 
 def _adrop(real: Video, frame_idx: int, level: str, kind: str, reason: str, method: str = "") -> dict:
@@ -1170,25 +1144,15 @@ def _build_mask(parse_real, parse_other, real_crop, other_crop, eye_dist, s, rng
     return last
 
 
-def choose_seam(scored: list, tau: float):
-    """Chọn láng giềng seam. scored: [(tries_idx 1-based trong cands[f], delta, de_vis)] của các ứng viên đã qua
-    kiểm nền và geo_iou. Rỗng → "no_neighbor"; mọi de_vis ≥ tau → "seam_visible"; còn lại → (de_vis, tries_idx) nhỏ nhất."""
-    if not scored:
-        return "no_neighbor"
-    best = min(scored, key=lambda t: (t[2], t[0]))
-    return best if best[2] < tau else "seam_visible"
-
-
-def _aug_row(path, mask_path, kind, tid, real, f, method, res, delta, tries, de_bg, geo_min, seed,
-             jpeg_q) -> dict:
+def _aug_row(path, mask_path, tid, real, f, method, res, seed, jpeg_q) -> dict:
+    """Một dòng manifest_aug cho ảnh rep (kind "rep", label 1 = FAKE)."""
     p = res["p"]
     h, w = res["M"].shape[:2]
-    return {"path": path, "mask_path": mask_path, "kind": kind, "label": 1 if kind == "rep" else 0, "tid": tid,
+    return {"path": path, "mask_path": mask_path, "kind": "rep", "label": 1, "tid": tid,
             "video_id": real.video_id, "frame_idx": f, "method": method, "regions": "+".join(res["regs"]),
             "k_reg": len(res["regs"]), "r": p["r"], "erode_k": res["erode_k"], "blur1_k": p["blur1_k"],
             "blur2_k": p["blur2_k"], "blur2_sigma": p["blur2_sigma"], "m0_frac": float(res["m0e"].mean()),
-            "mask_frac_final": res["mask_frac_final"], "delta": delta, "tries": tries, "de_bg": de_bg,
-            "geo_min": geo_min, "seed": seed, "mask_tries": res["mask_tries"],
+            "mask_frac_final": res["mask_frac_final"], "seed": seed, "mask_tries": res["mask_tries"],
             "de_vis": float(res.get("de_vis", float("nan"))), "w": w, "h": h, "jpeg_q": jpeg_q}
 
 
@@ -1199,9 +1163,8 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     `keep`/`dets` của video real; `out_dir` là gốc dataset (out_root/ffpp). Mỗi video chỉ đọc một lượt tuần tự.
     Mọi xử lý và mọi ảnh lưu đều ở độ phân giải gốc của crop (không resize). Chỉ crop ngữ cảnh được giữ trong bộ nhớ.
 
-    Ghi chú cột: `m0_frac` tính SAU erode; `tries` chỉ đếm ứng viên δ nằm trong khung; với seam, `method` = m'
-    (nguồn hình dạng mask, label vẫn là REAL). Frame có nền rỗng bị bỏ qua khi kiểm lag/misaligned và làm
-    ứng viên seam bị loại (de_bg = inf). Lý do "no_usable_method" (U_f rỗng) là phần mở rộng được chấp nhận (R13).
+    Ghi chú cột: `m0_frac` tính SAU erode. Frame có nền rỗng bị bỏ qua khi kiểm lag/misaligned.
+    Lý do "no_usable_method" (U_f rỗng) là phần mở rộng được chấp nhận (R13).
     """
     if real.split != "train":
         raise GateError(f"build_aug_target chỉ chạy cho target thuộc train, nhận split={real.split!r} (tid={tid})")
@@ -1210,7 +1173,6 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     methods = sorted(fakes)
     drops: list = []
     rows: list = []
-    n_real = count_frames(real.path)
     L = cfg.lag_shifts
     # fake là real cắt giữa theo W (F2F/NT) → căn bằng dx; khác H → không căn được: bỏ method (video-level)
     sz_real = frame_size(real.path)
@@ -1235,20 +1197,6 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     def ccols(m, b):
         return align_cols(b, dxs[m], wfs[m])
 
-    # δ ứng viên và rng_s từng frame (thứ tự rút: ứng viên, rồi m', vùng, erode, soft_mask)
-    rng_s, cands = {}, {}
-    for f in keep:
-        rng = np.random.default_rng(item_seed(tid, f, "seam"))
-        lst = []
-        for _ in range(cfg.seam_tries):
-            d = int(rng.integers(cfg.seam_delta[0], cfg.seam_delta[1] + 1))
-            d *= 1 if rng.random() < 0.5 else -1
-            if not 0 <= f + d < n_real:
-                d = -d
-            if 0 <= f + d < n_real:
-                lst.append(d)
-        rng_s[f], cands[f] = rng, lst
-
     # hộp crop biết trước từ dets: chỉ giữ crop ngữ cảnh của từng (video, chỉ số) cần dùng, không giữ cả frame
     W, H = frame_size(real.path)
     geo = {}
@@ -1258,12 +1206,8 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
         eye = float(np.linalg.norm(np.asarray(dets[f].kps[1], float) - np.asarray(dets[f].kps[0], float)))
         geo[f] = (box, cbox, eye, scale_px(eye, cfg))
 
-    # một lượt đọc mỗi video; một chỉ số có thể cần nhiều cbox (của các f khác nhau) nên lưu hộp hợp
-    real_need: dict = {}
-    for f in keep:
-        for i in [f] + [f + d for d in cands[f]]:
-            real_need.setdefault(i, []).append(geo[f][1])
-    real_st = _read_cropped(real.path, real_need)
+    # một lượt đọc mỗi video; real chỉ cần crop ngữ cảnh của chính các frame keep
+    real_st = _read_cropped(real.path, {f: [geo[f][1]] for f in keep})
 
     def _read_fake(m):
         n_m = count_frames(fakes[m].path)
@@ -1313,11 +1257,10 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
             dropped.add(m)
             drops.append(_adrop(real, -1, "video", "rep", "misaligned", m))
 
-    # từng frame: seam trước, rồi rep
+    # từng frame: rep cho mọi method dùng được
     base = Path("aug") / "train"
     for f in keep:
         box, cbox, eye, s = geo[f]
-        bg = bgs[f]
         rc = _view(real_st, f, box)
         U = []
         for m in methods:
@@ -1330,51 +1273,11 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
             else:  # fake ngắn hơn real: không có frame f
                 drops.append(_adrop(real, f, "frame", "rep", "fake_short", m))
         if not U:
-            drops.append(_adrop(real, f, "frame", "seam", "no_usable_method"))
+            drops.append(_adrop(real, f, "frame", "rep", "no_usable_method"))
             continue
         fcrops = [_view(fake_st[m], f, _fake_box(box, (0, box[2] - box[0]), dxs[m])) for m in U]
         parsed = parser.parse([rc] + fcrops)  # một lần gọi cho real và mọi fake của frame
         parse_real, pf, fc = parsed[0], dict(zip(U, parsed[1:])), dict(zip(U, fcrops))
-
-        rng = rng_s[f]
-        mp = U[int(rng.integers(0, len(U)))]
-        sres = _build_mask(parse_real, pf[mp], rc, fc[mp], eye, s, rng, cfg, params)
-        seam_fail = sres if isinstance(sres, str) else None
-        if seam_fail is None:
-            # duyệt MỌI ứng viên δ (không dừng ở ứng viên đạt đầu tiên): kiểm nền → geo_iou → mức thấy được trong mask
-            real_ctx = _view(real_st, f, cbox)
-            ok = []
-            for i, d in enumerate(cands[f], 1):
-                # nền rỗng → de_bg = inf → ứng viên bị loại
-                de_bg = (_median_bg(delta_e(real_ctx, _view(real_st, f + d, cbox), cfg.de_blur_sigma), bg)
-                         if bg.any() else float("inf"))
-                if de_bg <= params["seam_bg_thr"]:
-                    ok.append((i, d, de_bg, _view(real_st, f + d, box)))
-            info, scored = {}, []
-            if ok:
-                parsed_nb = parser.parse([t[3] for t in ok])  # một lần gọi cho mọi láng giềng đạt nền
-                for (i, d, de_bg, nb), parse_nb in zip(ok, parsed_nb):
-                    geo_min = min(geo_iou(parse_real, parse_nb, r, eye) for r in sres["regs"])
-                    if geo_min < cfg.geo_iou_min:
-                        continue
-                    dv = visible_de(rc, nb, sres["M"], sres["p"]["r"], cfg.de_blur_sigma)
-                    scored.append((i, d, dv))
-                    info[i] = (de_bg, geo_min, nb)
-            pick = choose_seam(scored, params["tau"])
-            if isinstance(pick, str):
-                seam_fail = pick
-        if seam_fail is not None:
-            # seam hỏng không kéo rep theo: chỉ ghi drop seam, vẫn sinh rep của frame này
-            drops.append(_adrop(real, f, "frame", "seam", seam_fail, mp))
-        else:
-            tries, d, dv = pick
-            de_bg, geo_min, nb_crop = info[tries]
-            rel = base / "seam" / tid / f"{f:05d}.jpg"
-            mrel = base / "masks" / "seam" / tid / f"{f:05d}.png"
-            save_img(out_dir / rel, paste(rc, nb_crop, sres["M"]), cfg.jpeg_quality)
-            save_mask(out_dir / mrel, sres["m0e"].astype(np.uint8) * 255)
-            rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), "seam", tid, real, f, mp, {**sres, "de_vis": dv},
-                                 d, tries, de_bg, geo_min, item_seed(tid, f, "seam"), cfg.jpeg_quality))
 
         for m in U:
             rr = np.random.default_rng(item_seed(tid, f, m, "rep"))
@@ -1386,17 +1289,9 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
             mrel = base / "masks" / f"rep_{m}" / tid / f"{f:05d}.png"
             save_img(out_dir / rel, paste(rc, fc[m], res["M"]), cfg.jpeg_quality)
             save_mask(out_dir / mrel, res["m0e"].astype(np.uint8) * 255)
-            rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), "rep", tid, real, f, m, res, 0, 0,
-                                 float("nan"), float("nan"), item_seed(tid, f, m, "rep"), cfg.jpeg_quality))
+            rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), tid, real, f, m, res,
+                                 item_seed(tid, f, m, "rep"), cfg.jpeg_quality))
     return rows, drops
-
-
-def seam_fraction(raw_counts: dict, aug_counts: dict) -> dict:
-    """Tỉ lệ ảnh seam trong lớp real và ảnh rep trong lớp fake (mẫu 0 → 0.0)."""
-    def frac(a, b):
-        return a / (a + b) if (a + b) else 0.0
-    return {"real": frac(aug_counts.get("seam", 0), raw_counts.get("real", 0)),
-            "fake": frac(aug_counts.get("rep", 0), raw_counts.get("fake", 0))}
 
 
 # ---------- Task 9: main, chạy tiếp, chốt kiểm, Celeb-DF ----------
@@ -1405,8 +1300,8 @@ def seam_fraction(raw_counts: dict, aug_counts: dict) -> dict:
 RAW_COLS = ["path", "split", "label", "method", "tid", "video_id", "frame_idx", "crop_x0", "crop_y0", "crop_x1",
             "crop_y1", "src_w", "src_h", "det_score", "face_px", "yaw", "eye_dist", "w", "h", "jpeg_q"]
 AUG_COLS = ["path", "mask_path", "kind", "label", "tid", "video_id", "frame_idx", "method", "regions", "k_reg", "r",
-            "erode_k", "blur1_k", "blur2_k", "blur2_sigma", "m0_frac", "mask_frac_final", "delta", "tries", "de_bg",
-            "geo_min", "seed", "mask_tries", "de_vis", "w", "h", "jpeg_q"]
+            "erode_k", "blur1_k", "blur2_k", "blur2_sigma", "m0_frac", "mask_frac_final", "seed", "mask_tries",
+            "de_vis", "w", "h", "jpeg_q"]
 DROP_COLS = ["level", "split", "method", "tid", "video_id", "frame_idx", "kind", "reason"]
 CELEB_COLS = ["path", "label", "source_dir", "video_id", "frame_idx", "crop_x0", "crop_y0", "crop_x1", "crop_y1",
               "src_w", "src_h", "det_score", "face_px", "yaw", "w", "h", "jpeg_q"]
@@ -1460,7 +1355,7 @@ def _celeb_files(cfg: Config, v: Video) -> dict:
             "done": d / f"{v.video_id}.done"}
 
 
-THRESH_KEYS = ("tau", "misaligned_thr", "seam_bg_thr", "min_mask_frac")
+THRESH_KEYS = ("tau", "misaligned_thr", "min_mask_frac")
 
 
 def _sha_json(obj) -> str:
@@ -1478,7 +1373,6 @@ STAMP_EXCLUDE = frozenset({
     "data_root",            # vị trí dữ liệu nguồn (chuyển ổ đĩa không đổi nội dung; trùng nội dung kiểm bằng SHA-256)
     "out_root",             # vị trí đầu ra (đường dẫn trong manifest là tương đối)
     "splits_dir",           # vị trí file split; nội dung split được kiểm lại mỗi lần chạy (ffpp_videos, final_checks)
-    "seam_balance_max",     # chỉ là ngưỡng chốt kiểm sau gộp
     "mask_keep_ratio_min",  # chỉ là ngưỡng chốt kiểm sau gộp
     "phash_max_hamming",    # chỉ dùng cho báo cáo pHash trong summary
 })
@@ -1537,18 +1431,17 @@ def _concat_parquets(paths, cols: list) -> pd.DataFrame:
 
 
 def _clean_target(cfg: Config, t: Target) -> None:
-    """Xóa mọi đầu ra dở của một target: ảnh raw từng video_id, ảnh aug, state, valstats, mp4 reenc tạm."""
+    """Xóa mọi đầu ra dở của một target: ảnh raw từng video_id, ảnh aug, state, valstats."""
     ff = _ffpp_dir(cfg)
     for v in ([t.real] if t.real is not None else []) + list(t.fakes.values()):
         shutil.rmtree(ff / "raw" / t.split / v.method / v.video_id, ignore_errors=True)
     if t.split == "train":
         aug = ff / "aug" / "train"
-        for d in [*(aug / "rep").glob(f"*/{t.tid}"), aug / "seam" / t.tid, *(aug / "masks").glob(f"*/{t.tid}")]:
+        for d in [*(aug / "rep").glob(f"*/{t.tid}"), *(aug / "masks").glob(f"*/{t.tid}")]:
             shutil.rmtree(d, ignore_errors=True)
     for p in _target_files(cfg, t).values():
         p.unlink(missing_ok=True)
     _valstats_path(cfg, t.tid).unlink(missing_ok=True)
-    (ff / "_state" / "tmp" / f"{t.tid}.mp4").unlink(missing_ok=True)
 
 
 def _clean_celeb(cfg: Config, v: Video) -> None:
@@ -1572,7 +1465,7 @@ def _tick(key: str) -> None:
             pass
 
 
-def _ffpp_unit(t: Target, cfg: Config, params: dict | None, reencoder, det: FaceDetector,
+def _ffpp_unit(t: Target, cfg: Config, params: dict | None, det: FaceDetector,
                parser: FaceParser | None) -> None:
     """Chạy trọn một target FF++ rồi ghi state; `.done` ghi sau cùng."""
     if t.real is None:
@@ -1587,17 +1480,8 @@ def _ffpp_unit(t: Target, cfg: Config, params: dict | None, reencoder, det: Face
         rows += r.rows
         drops += r.drops
     if t.split == "val" and rr.keep:
-        tmp = ff / "_state" / "tmp" / f"{t.tid}.mp4"  # reenc chỉ ở val (ngưỡng nền seam)
-        tmp.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            reencoder(t.real.path, tmp, cfg.crf)
-            n_re, n_real = count_frames(tmp), count_frames(t.real.path)
-            if n_re != n_real:  # reenc lệch số frame → median reenc sai; target này thành lỗi cô lập
-                raise IOError(f"reenc lệch số frame: {n_re} != {n_real} (tid={t.tid})")
-            val_target_stats(t.tid, t.real, t.fakes, rr.keep, rr.dets, cfg, parser, tmp)
-            _tick(t.tid)
-        finally:
-            tmp.unlink(missing_ok=True)
+        val_target_stats(t.tid, t.real, t.fakes, rr.keep, rr.dets, cfg, parser)
+        _tick(t.tid)
     elif t.split == "train" and rr.keep:
         aug_rows, ad = build_aug_target(t.tid, t.real, t.fakes, rr.keep, rr.dets, cfg, parser, params, ff)
         drops += ad
@@ -1870,9 +1754,9 @@ def _run_units(units: list, workers: int, models: _Models, cfg: Config, retry_fa
     return errored
 
 
-def _target_units(cfg: Config, targets: list, params: dict | None, reencoder) -> list:
+def _target_units(cfg: Config, targets: list, params: dict | None) -> list:
     errs = _ffpp_dir(cfg) / "_state" / "errors"
-    return [_Unit(t.tid, "ffpp", (t, cfg, params, reencoder), _target_files(cfg, t)["done"],
+    return [_Unit(t.tid, "ffpp", (t, cfg, params), _target_files(cfg, t)["done"],
                   errs / f"{t.tid}.json", t.split != "test", _stamp(cfg, params),
                   1 + len(t.fakes) + (t.split != "test")) for t in targets]
 
@@ -1996,60 +1880,6 @@ def _real_phashes(ff: Path, man_raw: pd.DataFrame, split: str) -> dict:
     return out
 
 
-def _balance_one(R: int, F: int, aug: pd.DataFrame) -> tuple[str | None, list]:
-    """Một nhóm (một target): p_real = S/(R+S), p_fake = P/(F+P); trả (kind bị bớt, chỉ số bị bỏ)."""
-    S = int((aug.kind == "seam").sum())
-    P = int((aug.kind == "rep").sum())
-    p_real = S / (R + S) if (R + S) else 0.0
-    p_fake = P / (F + P) if (F + P) else 0.0
-    # Giữ S' = floor(P·R/F) (seam) hoặc P' = floor(S·F/R) (rep) bằng số nguyên (tương đương công thức p_fake·R/(1−p_fake)
-    # nhưng không dính sai số float). Dung sai một mẫu: bên cao hơn chỉ bị bỏ khi vẫn cao hơn bên kia dù bên kia thêm
-    # một mẫu. Lý do: sau floor nguyên, khi tỉ lệ không nguyên bên bị cắt có thể thấp hơn hẳn bên kia, nên gọi lại sẽ
-    # cắt chiều ngược lại (mất idempotent).
-    if p_real > p_fake and p_real > (P + 1) / (F + P + 1):
-        kind, keep_n, total = "seam", (P * R // F if F else 0), S
-    elif p_fake > p_real and p_fake > (S + 1) / (R + S + 1):
-        kind, keep_n, total = "rep", (S * F // R if R else 0), P
-    else:
-        return None, []
-
-    def key(i):
-        r = aug.loc[i]
-        parts = (r.tid, int(r.frame_idx)) if kind == "seam" else (r.tid, int(r.frame_idx), r.method)
-        return (item_seed(*parts, "balance"), *parts)
-    idx = [i for i, k in zip(aug.index, aug.kind) if k == kind]
-    return kind, sorted(idx, key=key)[:max(0, total - keep_n)]
-
-
-def balance_aug(man_raw_train: pd.DataFrame, man_aug: pd.DataFrame) -> tuple[pd.DataFrame, list]:
-    """Cân bằng seam_fraction THEO TỪNG TARGET (file chốt, Bước 6; v2). Hàm thuần, xác định.
-
-    Trong mỗi tid: p_real = S/(R+S), p_fake = P/(F+P); bên cao hơn bị bỏ bớt về mức bên kia: seam có
-    item_seed(tid, f, "balance") nhỏ nhất, hoặc rep có item_seed(tid, f, method, "balance") nhỏ nhất.
-    Cân theo target (không toàn cục) để seam và rep có cùng phân bố target, do đó cùng phân bố cỡ mặt
-    (smoke v2: target mặt nhỏ ít seam → cân toàn cục để seam thiên về mặt lớn). Ảnh/mask giữ trên đĩa.
-    Trả (man_aug đã giữ, list drops reason "balance").
-    """
-    if not len(man_aug):
-        return man_aug, []
-    tr = man_raw_train[man_raw_train.split == "train"] if len(man_raw_train) else man_raw_train
-    if len(tr):
-        R_t = tr[tr.label == 0].groupby("tid").size().to_dict()
-        F_t = tr[tr.label == 1].groupby("tid").size().to_dict()
-    else:
-        R_t, F_t = {}, {}
-    drops, drop_idx = [], []
-    for tid in sorted(set(man_aug.tid)):
-        sub = man_aug[man_aug.tid == tid]
-        kind, idx = _balance_one(int(R_t.get(tid, 0)), int(F_t.get(tid, 0)), sub)
-        for i in idx:
-            r = man_aug.loc[i]
-            drops.append({"level": "sample", "split": "train", "method": r.method, "tid": r.tid,
-                          "video_id": r.video_id, "frame_idx": int(r.frame_idx), "kind": kind, "reason": "balance"})
-        drop_idx += idx
-    return man_aug.drop(index=drop_idx).reset_index(drop=True), drops
-
-
 # ---- chốt kiểm ----
 
 
@@ -2083,13 +1913,9 @@ def final_checks(man_raw: pd.DataFrame, man_aug: pd.DataFrame, cfg: Config, vide
         med = float(np.median(ratio)) if len(ratio) else float("nan")
         if not med >= cfg.mask_keep_ratio_min:
             raise GateError(f"mask: median mask_frac_final/m0_frac = {med:.3f} < {cfg.mask_keep_ratio_min}")
-    tr = man_raw[man_raw.split == "train"] if len(man_raw) else man_raw
-    raw_counts = {"real": int((tr.label == 0).sum()), "fake": int((tr.label == 1).sum())} if len(tr) else {}
-    aug_counts = {str(k): int(v) for k, v in man_aug.kind.value_counts().items()} if len(man_aug) else {}
-    sf = seam_fraction(raw_counts, aug_counts)
-    if abs(sf["real"] - sf["fake"]) > cfg.seam_balance_max:
-        raise GateError(f"seam_fraction lệch: real {sf['real']:.4f}, fake {sf['fake']:.4f} "
-                        f"(> {cfg.seam_balance_max})")
+        bad_kind = sorted(set(man_aug.kind.astype(str)) - {"rep"})
+        if bad_kind or (man_aug.label.astype(int) != 1).any():
+            raise GateError(f"manifest_aug chỉ được chứa rep nhãn 1 (FAKE); thấy kind {bad_kind}")
 
 
 # ---- summary ----
@@ -2112,17 +1938,19 @@ def _counts(df: pd.DataFrame, by: list) -> pd.DataFrame:
     return df.groupby(by, dropna=False).size().rename("n").reset_index()
 
 
-def summary_grid(ff: Path, man_aug: pd.DataFrame, out_path: Path, n: int = GRID_N, tile: int = 224) -> int:
-    """Lưới tối đa n cặp [rep (method bất kỳ), seam] cùng (tid, frame), mỗi ô 224 px, 4 cặp/hàng.
+def summary_grid(ff: Path, man_raw: pd.DataFrame, man_aug: pd.DataFrame, out_path: Path, n: int = GRID_N,
+                 tile: int = 224) -> int:
+    """Lưới tối đa n cặp [rep (method bất kỳ), real gốc] cùng (tid, frame), mỗi ô 224 px, 4 cặp/hàng.
 
     Ảnh báo cáo (không phải dữ liệu) nên ghi trực tiếp bằng cv2, không qua save_img. Trả số cặp."""
-    if not len(man_aug):
+    if not len(man_aug) or not len(man_raw):
         return 0
     rep = man_aug[man_aug.kind == "rep"]
-    seam = {(t, int(f)): p for t, f, p in zip(*(man_aug[man_aug.kind == "seam"][c] for c in ("tid", "frame_idx", "path")))}
+    rr = man_raw[(man_raw.split == "train") & (man_raw.label == 0)]
+    real = {(t, int(f)): p for t, f, p in zip(rr.tid, rr.frame_idx, rr.path)}
     reps: dict = {}
     for t, f, p, m in zip(rep.tid, rep.frame_idx, rep.path, rep.method):
-        if (t, int(f)) in seam:
+        if (t, int(f)) in real:
             reps.setdefault((t, int(f)), []).append((p, m))
     keys = sorted(reps)
     if not keys:
@@ -2134,7 +1962,7 @@ def summary_grid(ff: Path, man_aug: pd.DataFrame, out_path: Path, n: int = GRID_
         k = keys[i]
         p, m = sorted(reps[k])[int(rng.integers(len(reps[k])))]
         cells = []
-        for path, txt in ((p, f"rep {m} {k[0]}/{k[1]}"), (seam[k], "seam")):
+        for path, txt in ((p, f"rep {m} {k[0]}/{k[1]}"), (real[k], "real")):
             img = cv2.imread(str(ff / path))
             img = np.zeros((tile, tile, 3), np.uint8) if img is None else cv2.resize(img, (tile, tile))
             cv2.putText(img, txt, (4, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1, cv2.LINE_AA)
@@ -2153,7 +1981,7 @@ def summary_grid(ff: Path, man_aug: pd.DataFrame, out_path: Path, n: int = GRID_
 
 def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: list, errors: list,
                        n_grid: int, cfg: Config, gate_failed: str | None = None, counts: dict | None = None,
-                       val_med: dict | None = None, man_aug_pre=None) -> None:
+                       val_med: dict | None = None) -> None:
     L = [f"GATE FAILED: {gate_failed}", ""] if gate_failed else []
     L += ["# Tóm tắt preprocessing FF++", ""]
     if counts:
@@ -2174,30 +2002,21 @@ def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: li
     if len(lm):
         L.append("tid: " + ", ".join(f"{t}/{m}/{r}" for t, m, r in zip(lm.tid, lm.method, lm.reason)) + "\n")
     L += ["## Ngưỡng (ffpp/params.json, chỉ từ val)", ""]
-    L.append(_md_table(pd.DataFrame([{k: params[k] for k in ("tau", "misaligned_thr", "seam_bg_thr", "min_mask_frac",
+    L.append(_md_table(pd.DataFrame([{k: params[k] for k in ("tau", "misaligned_thr", "min_mask_frac",
                                                                "min_mask_frac_rule_met", "n_val_targets")}])))
     if val_med:
-        L += ["Median ΔE nền trên val (median qua các target val): cặp real↔fake theo method và real↔reenc "
-              "(reenc là mốc nhiễu nén của seam):", "",
+        L += ["Median ΔE nền trên val (median qua các target val): cặp real↔fake theo method:", "",
               _md_table(pd.DataFrame([{**{f"pair_{m}": v for m, v in val_med["pair"].items()},
-                                       "pair_all": val_med["pair_all"], "reenc": val_med["reenc"]}]))]
+                                       "pair_all": val_med["pair_all"]}]))]
     fb = pd.DataFrame(params.get("fallback", {})).T
     fb.index.name = "min_mask_frac"
     L += ["Tỉ lệ fallback (frame không bốc được mask) theo method:", "", _md_table(fb if len(fb) else None)]
     tr = man_raw[man_raw.split == "train"] if len(man_raw) else man_raw
-    raw_c = {"real": int((tr.label == 0).sum()), "fake": int((tr.label == 1).sum())} if len(tr) else {}
-
-    def _sf(m):
-        return seam_fraction(raw_c, {str(k): int(v) for k, v in m.kind.value_counts().items()} if len(m) else {})
-    pre = man_aug if man_aug_pre is None else man_aug_pre
-    sf0, sf = _sf(pre), _sf(man_aug)
-    nb = {k: int((pre.kind == k).sum() - (man_aug.kind == k).sum()) if len(pre) else 0 for k in ("seam", "rep")}
-    L += ["## seam_fraction (tỉ lệ ảnh có đường ghép)", "",
-          f"trước cân bằng: real {sf0['real']:.4f}; fake {sf0['fake']:.4f}; chênh {abs(sf0['real'] - sf0['fake']):.4f}",
-          "",
-          f"sau cân bằng: real: {sf['real']:.4f}; fake: {sf['fake']:.4f}; chênh {abs(sf['real'] - sf['fake']):.4f} "
-          f"(ngưỡng {cfg.seam_balance_max})", "",
-          f"bỏ vì balance: {nb['seam']} seam, {nb['rep']} rep", ""]
+    n_real, n_fake = (int((tr.label == 0).sum()), int((tr.label == 1).sum())) if len(tr) else (0, 0)
+    n_rep = int((man_aug.kind == "rep").sum()) if len(man_aug) else 0
+    L += ["## Số ảnh train theo nguồn", "",
+          f"raw real {n_real}; raw fake {n_fake}; rep {n_rep}. Tỉ lệ real nếu train raw + rep: "
+          f"{n_real / max(1, n_real + n_fake + n_rep):.4f}", ""]
     vp: dict = {}
     for ka, kb, h in near:
         k = (ka.split("/")[0], kb.split("/")[0])
@@ -2207,7 +2026,7 @@ def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: li
     L.append(_md_table(pd.DataFrame([{"train_video": a, "test_video": b, "min_hamming": h}
                                      for (a, b), h in sorted(vp.items())])))
     L += ["## Target lỗi", "", (", ".join(sorted(errors)) if errors else "_(không có)_"), ""]
-    L += [f"## Lưới xem tay ({n_grid} cặp rep | seam)", "", "![summary_grid](summary_grid.png)", ""]
+    L += [f"## Lưới xem tay ({n_grid} cặp rep | real gốc)", "", "![summary_grid](summary_grid.png)", ""]
     _write_text(ff / "summary.md", "\n".join(L))
 
 
@@ -2215,18 +2034,17 @@ def write_ffpp_summary(ff: Path, man_raw, man_aug, drops, params: dict, near: li
 
 
 def val_medians(paths: list) -> dict:
-    """Median (qua target val) của median nền cặp theo method, của mọi cặp, và của reenc. Dùng cho summary."""
+    """Median (qua target val) của median nền cặp theo method và của mọi cặp. Dùng cho summary."""
     stats = [load_valstats(p, regions=False) for p in paths]
     by: dict = {}
     for st in stats:
         for m, v in st["pair_medians"].items():
             by.setdefault(m, []).append(v)
     return {"pair": {m: _median_finite(v) for m, v in sorted(by.items())},
-            "pair_all": _median_finite([v for vs in by.values() for v in vs]),
-            "reenc": _median_finite([st["reenc_median"] for st in stats])}
+            "pair_all": _median_finite([v for vs in by.values() for v in vs])}
 
 
-def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers: int, retry_failed: bool,
+def run_ffpp(cfg: Config, models: _Models, limit: int | None, workers: int, retry_failed: bool,
              progress: bool = True) -> list:
     """Toàn bộ FF++: val → params → test → train → gộp → chốt kiểm → summary. Trả list tid lỗi."""
     ff = _ffpp_dir(cfg)
@@ -2238,7 +2056,7 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
         targets = {s: ts[:limit] for s, ts in targets.items()}
     errors: list = []
 
-    errors += _run_units(_target_units(cfg, targets["val"], None, reencoder), workers, models, cfg, retry_failed,
+    errors += _run_units(_target_units(cfg, targets["val"], None), workers, models, cfg, retry_failed,
                          "ffpp val", progress)
     vs_paths = [_valstats_path(cfg, t.tid) for t in targets["val"]
                 if _is_done(_target_files(cfg, t)["done"], _stamp(cfg)) and _valstats_path(cfg, t.tid).exists()]
@@ -2248,9 +2066,9 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
     pp = ff / "params.json"
     _write_text(pp, json.dumps(params, ensure_ascii=False, indent=2))
 
-    errors += _run_units(_target_units(cfg, targets["test"], None, reencoder), workers, models, cfg, retry_failed,
+    errors += _run_units(_target_units(cfg, targets["test"], None), workers, models, cfg, retry_failed,
                          "ffpp test", progress)
-    errors += _run_units(_target_units(cfg, targets["train"], params, reencoder), workers, models, cfg,
+    errors += _run_units(_target_units(cfg, targets["train"], params), workers, models, cfg,
                          retry_failed, "ffpp train", progress)
 
     # gộp _state → manifest (chỉ target có .done khớp config/params hiện tại)
@@ -2259,10 +2077,6 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
     man_raw = _concat_parquets([_target_files(cfg, t)["raw"] for t in done], RAW_COLS)
     man_aug = _concat_parquets([_target_files(cfg, t)["aug"] for t in done if t.split == "train"], AUG_COLS)
     drops = _concat_parquets([_target_files(cfg, t)["drops"] for t in done], DROP_COLS)
-    man_aug_pre = man_aug
-    man_aug, bdrops = balance_aug(man_raw, man_aug)  # drops balance chỉ sinh ở đây, không lưu vào _state
-    if bdrops:
-        drops = pd.concat([drops, pd.DataFrame(bdrops, columns=DROP_COLS)], ignore_index=True)
     _write_parquet(ff / "manifest_raw.parquet", man_raw, RAW_COLS)
     _write_parquet(ff / "manifest_aug.parquet", man_aug, AUG_COLS)
     _write_parquet(ff / "drops.parquet", drops, DROP_COLS)
@@ -2277,10 +2091,10 @@ def run_ffpp(cfg: Config, models: _Models, reencoder, limit: int | None, workers
 
     near = near_duplicates(_real_phashes(ff, man_raw, "train"), _real_phashes(ff, man_raw, "test"),
                            cfg.phash_max_hamming) if len(man_raw) else []
-    n_grid = summary_grid(ff, man_aug, ff / "summary_grid.png")
+    n_grid = summary_grid(ff, man_raw, man_aug, ff / "summary_grid.png")
     write_ffpp_summary(ff, man_raw, man_aug, drops, params, near, errors, n_grid, cfg,
                        gate_failed=None if gate is None else str(gate), counts=counts,
-                       val_med=val_medians(vs_paths), man_aug_pre=man_aug_pre)
+                       val_med=val_medians(vs_paths))
     if gate is not None:
         raise gate
     return errors
@@ -2361,7 +2175,7 @@ def run_celebdf(cfg: Config, det=None, *, limit: int | None, workers: int, retry
 # ---- CLI ----
 
 
-def main(argv=None, *, det=None, parser=None, reencoder=reencode_x264) -> int:
+def main(argv=None, *, det=None, parser=None) -> int:
     """0 = ổn; 1 = có target lỗi hoặc worker crash (chốt kiểm vẫn chạy khi chỉ có target lỗi); 2 = GateError."""
     ap = argparse.ArgumentParser(description="Tiền xử lý FF++ (và Celeb-DF) thành crop mặt JPEG kích thước gốc.")
     ap.add_argument("--config", required=True, type=Path)
@@ -2383,7 +2197,7 @@ def main(argv=None, *, det=None, parser=None, reencoder=reencode_x264) -> int:
     cfg = load_config(a.config)
     models = _Models(cfg, det, parser)
     try:
-        errors = run_ffpp(cfg, models, reencoder, a.limit, a.workers, a.retry_failed,
+        errors = run_ffpp(cfg, models, a.limit, a.workers, a.retry_failed,
                           not a.no_progress)
         if cfg.celebdf_root is not None:
             errors += run_celebdf(cfg, limit=a.limit, workers=a.workers, retry_failed=a.retry_failed, models=models,

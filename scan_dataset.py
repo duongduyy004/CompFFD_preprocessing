@@ -1,4 +1,6 @@
-"""Quét dataset preprocessing v2 và chấm các chốt C1–C6 (thiet_ke_preprocessing_v2_2026-11-26.md, mục 5).
+"""Quét dataset preprocessing v2 và chấm các chốt C1, C3–C6 (thiet_ke_preprocessing_v2_2026-11-26.md, mục 5).
+
+C2 (seam sạch) đã bỏ cùng seam ngày 02/12/2026. Manifest cũ còn dòng seam thì các dòng đó bị bỏ qua khi quét.
 
 Chỉ đọc đầu ra. Độ đo `d_in` giữ đúng như quét v1 (results/scan_v1): trung bình |ảnh aug − real raw| (RGB, float)
 trên mask > 127; `d_far` là trung bình đó trên vùng ngoài mask nới `far_dilate(w)` px (41 px ở crop rộng 224,
@@ -20,8 +22,6 @@ import numpy as np
 import pandas as pd
 
 # Mức đạt (spec mục 5; đặt trước khi chạy)
-SEAM_BAD, SEAM_SUSPECT = 15.0, 10.0
-C2_BAD_MAX, C2_SUSPECT_MAX = 0.01, 0.05
 REP_INVISIBLE = 2.0
 C3_MAX = 0.05  # smoke 2 (26/11): rep r = 0.25 có ~2,7% d < 2; anh chấp nhận giữ r = 0.25
 C4_RATIO = 0.8
@@ -29,8 +29,6 @@ C5_FLAG = 0.10
 C6_N, C6_MAX = 2000, 2.0
 D_FAR_MAX = 1.0
 FAR_DILATE = 41  # ở bề rộng 224 (như quét v1)
-PARAM_TV_FLAG = 0.10
-BALANCE_COLS = ("r", "k_reg")
 
 
 def _map(fn, items, workers: int, chunksize: int = 200) -> list:
@@ -72,26 +70,6 @@ def _aug_one(a: tuple) -> tuple:
     if im.shape != rl.shape or im.shape[:2] != m.shape:
         return (np.nan, np.nan, "shape")
     return (*aug_diffs(im, rl, m), "ok")
-
-
-def param_balance(aug: pd.DataFrame) -> dict:
-    """Phân bố tham số mask theo kind (seam REAL vs rep FAKE): khoảng cách total variation, cờ khi > PARAM_TV_FLAG.
-
-    Lệch phân bố (vd r: rep dồn về r cao vì phải thấy được) là tín hiệu nhãn mà detector có thể học."""
-    out = {}
-    for c in BALANCE_COLS:
-        if c not in aug.columns:
-            continue
-        sp = aug[aug.kind == "seam"][c].value_counts(normalize=True)
-        rp = aug[aug.kind == "rep"][c].value_counts(normalize=True)
-        if not len(sp) or not len(rp):
-            continue
-        keys = sorted(set(sp.index) | set(rp.index))
-        tv = 0.5 * float(sum(abs(sp.get(k, 0.0) - rp.get(k, 0.0)) for k in keys))
-        out[c] = {"tv": round(tv, 4), "flag": bool(tv > PARAM_TV_FLAG),
-                  "seam": {str(k): round(float(sp.get(k, 0.0)), 4) for k in keys},
-                  "rep": {str(k): round(float(rp.get(k, 0.0)), 4) for k in keys}}
-    return out
 
 
 def scan_basic(ff: Path, man_raw: pd.DataFrame, man_aug: pd.DataFrame, workers: int) -> pd.DataFrame:
@@ -162,11 +140,7 @@ def gates(basic: pd.DataFrame, aug: pd.DataFrame, man_aug: pd.DataFrame, drops: 
     g["C1"] = {"value": {"unreadable": n_unread, "wh_mismatch": n_wh, "d_far_ge_max": far_bad,
                          "aug_missing_or_shape": n_aug_bad, "aug_no_real": n_no_real, "n_files": len(basic)},
                "pass": n_unread == 0 and n_wh == 0 and far_bad == 0 and n_aug_bad == 0 and n_no_real == 0}
-    seam, rep = aug[aug.kind == "seam"], aug[aug.kind == "rep"]
-    fb = float((seam.d_in > SEAM_BAD).mean()) if len(seam) else 0.0
-    fs = float(((seam.d_in > SEAM_SUSPECT) & (seam.d_in <= SEAM_BAD)).mean()) if len(seam) else 0.0
-    g["C2"] = {"value": {"n_seam": len(seam), "frac_d_gt_15": fb, "frac_d_10_15": fs},
-               "pass": fb < C2_BAD_MAX and fs < C2_SUSPECT_MAX}
+    rep = aug[aug.kind == "rep"]
     ninv = int((rep.d_in < REP_INVISIBLE).sum())
     finv = ninv / len(rep) if len(rep) else 0.0
     g["C3"] = {"value": {"n_rep": len(rep), "n_d_lt_2": ninv, "frac_d_lt_2": finv}, "pass": finv < C3_MAX}
@@ -181,14 +155,12 @@ def gates(basic: pd.DataFrame, aug: pd.DataFrame, man_aug: pd.DataFrame, drops: 
     ok["bpp"] = ok.bytes / ok.px
     med = ok.groupby("group")[["px", "bpp"]].median()
     flags = {}
-    for a, b in (("raw_real", "raw_fake"), ("seam", "rep")):
+    for a, b in (("raw_real", "raw_fake"), ("raw_real", "rep")):
         if a in med.index and b in med.index:
             for c in ("px", "bpp"):
                 flags[f"{a}_vs_{b}_{c}"] = bool(_med_diff(med.loc[a, c], med.loc[b, c]) > C5_FLAG)
-    pb = param_balance(man_aug) if len(man_aug) else {}
-    flags.update({f"seam_vs_rep_{c}_dist": v["flag"] for c, v in pb.items()})
     g["C5"] = {"value": {"median": {k: {c: float(v) for c, v in r.items()} for k, r in med.to_dict("index").items()},
-                         "param_balance": pb, "flag": flags}, "pass": True}  # chỉ báo cờ, không tính trượt
+                         "flag": flags}, "pass": True}  # chỉ báo cờ, không tính trượt
     return g
 
 
@@ -200,7 +172,7 @@ def _gates_md(g: dict) -> str:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Quét dataset preprocessing v2 và chấm chốt C1–C6")
+    ap = argparse.ArgumentParser(description="Quét dataset preprocessing v2 và chấm chốt C1, C3–C6")
     ap.add_argument("--root", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--v1", type=Path, default=None)
@@ -209,6 +181,7 @@ def main(argv=None) -> int:
     ff = a.root / "ffpp"
     man_raw = pd.read_parquet(ff / "manifest_raw.parquet")
     man_aug = pd.read_parquet(ff / "manifest_aug.parquet")
+    man_aug = man_aug[man_aug.kind == "rep"].reset_index(drop=True)  # manifest cũ có thể còn dòng seam
     drops = pd.read_parquet(ff / "drops.parquet") if (ff / "drops.parquet").exists() else pd.DataFrame(
         columns=["level", "reason"])
     a.out.mkdir(parents=True, exist_ok=True)
@@ -216,9 +189,6 @@ def main(argv=None) -> int:
     aug = scan_aug(ff, man_raw, man_aug, a.workers)
     basic.to_parquet(a.out / "scan_basic.parquet")
     aug.to_parquet(a.out / "scan_aug.parquet")
-    seam = aug[(aug.kind == "seam") & (aug.d_in > SEAM_SUSPECT)].copy()
-    seam["severity"] = np.where(seam.d_in > SEAM_BAD, "hong_ro", "nghi_hong")
-    seam.sort_values("d_in", ascending=False).to_csv(a.out / "seam_bong_doi.csv", index=False)
     aug[(aug.kind == "rep") & (aug.d_in < REP_INVISIBLE)].sort_values("d_in").to_csv(
         a.out / "rep_khong_thay_dan.csv", index=False)
     g = gates(basic, aug, man_aug, drops)

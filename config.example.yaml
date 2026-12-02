@@ -15,7 +15,6 @@ second_face_ratio: 0.25
 crop_margin_w: 0.125
 crop_margin_h: 0.125
 jpeg_quality: 95  # ảnh JPEG kích thước gốc, 4:4:4; mask PNG
-crf: 23
 
 de_blur_sigma: 1.0
 bg_dilate_frac: 0.10
@@ -37,8 +36,6 @@ blur1_k: [5, 25]
 blur2_k: [5, 25]
 blur2_sigma: [5, 45]
 blend_r: [0.25, 0.5, 0.75, 1, 1, 1]
-seam_delta: [5, 10]
-seam_tries: 8
 mask_tries: 5  # bốc lại vùng/mask khi small_mask (1 = hành vi cũ)
 
 lag_shifts: 3
@@ -49,4 +46,3 @@ eye_dist_ref: 66.07
 
 phash_max_hamming: 8
 mask_keep_ratio_min: 0.5
-seam_balance_max: 0.05

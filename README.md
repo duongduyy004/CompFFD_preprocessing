@@ -1,6 +1,6 @@
 # preprocess_ffpp — tiền xử lý FF++ và Celeb-DF v2
 
-Một script (`preprocess_ffpp.py`) sinh crop mặt ở **độ phân giải gốc** (JPEG q95, 4:4:4; mask PNG; không resize) cho FF++ c23 (raw + ảnh tăng cường `rep`/`seam` cho train) và Celeb-DF v2 (test).
+Một script (`preprocess_ffpp.py`) sinh crop mặt ở **độ phân giải gốc** (JPEG q95, 4:4:4; mask PNG; không resize) cho FF++ c23 (raw + ảnh tăng cường `rep` cho train) và Celeb-DF v2 (test).
 
 - Luồng v1: `CompFFD/luong_preprocessing_224_2026-11-14.md`.
 - Thay đổi v2: `CompFFD/thiet_ke_preprocessing_v2_2026-11-26.md`.
@@ -27,7 +27,6 @@ Kiểm tra:
 ```powershell
 python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
 python -c "import retinaface, facexlib, cv2, tqdm; print('ok')"
-ffmpeg -version          # cần ffmpeg có libx264 trong PATH (cài ngoài pip)
 ```
 
 - `Activate.ps1` bị chặn: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` (một lần).
@@ -40,7 +39,7 @@ ffmpeg -version          # cần ffmpeg có libx264 trong PATH (cài ngoài pip)
 Copy-Item config.example.yaml config.yaml
 ```
 
-Sửa trong `config.yaml`: `data_root` (thư mục FF++ c23 chứa `original/`, `Deepfakes/`, `Face2Face/`, `FaceSwap/`, `NeuralTextures/`, `FaceShifter/`), `out_root` (nơi ghi kết quả), `celebdf_root` (thư mục Celeb-DF v2 có `List_of_testing_videos.txt`; để `null` nếu chưa chạy Celeb-DF), `device` (`cuda` hoặc `cpu`). Các ngưỡng còn lại giữ như file mẫu (đã chốt; chỉ chỉnh trên val). Config v1 có khóa `save_size` sẽ bị báo lỗi khóa lạ: thay bằng `jpeg_quality: 95`.
+Sửa trong `config.yaml`: `data_root` (thư mục FF++ c23 chứa `original/`, `Deepfakes/`, `Face2Face/`, `FaceSwap/`, `NeuralTextures/`, `FaceShifter/`), `out_root` (nơi ghi kết quả), `celebdf_root` (thư mục Celeb-DF v2 có `List_of_testing_videos.txt`; để `null` nếu chưa chạy Celeb-DF), `device` (`cuda` hoặc `cpu`). Các ngưỡng còn lại giữ như file mẫu (đã chốt; chỉ chỉnh trên val). Config v1 có khóa `save_size` sẽ bị báo lỗi khóa lạ: thay bằng `jpeg_quality: 95`. Config cũ có `crf`, `seam_delta`, `seam_tries`, `seam_balance_max` cũng bị báo khóa lạ: xóa các khóa đó (seam đã bỏ ngày 02/12/2026).
 
 ## Chạy
 
@@ -73,11 +72,11 @@ python preprocess_ffpp.py --config config.yaml --workers 4
 <out_root>/
 ├─ ffpp/
 │   ├─ raw/{train,val,test}/{real,DF,F2F,FS,NT,FSh}/<video_id>/<frame>.jpg
-│   ├─ aug/train/{rep/<method>,seam}/<tid>/<frame>.jpg, aug/train/masks/.../<tid>/<frame>.png
+│   ├─ aug/train/rep/<method>/<tid>/<frame>.jpg, aug/train/masks/rep_<method>/<tid>/<frame>.png
 │   ├─ manifest_raw.parquet, manifest_aug.parquet, drops.parquet
 │   ├─ params.json        ← ngưỡng (từ val), config, phiên bản thư viện, git commit
-│   ├─ summary.md         ← số liệu, lý do loại, seam_fraction trước/sau cân bằng
-│   └─ summary_grid.png   ← 20 cặp rep | seam để xem tay
+│   ├─ summary.md         ← số liệu, lý do loại, số ảnh train theo nguồn (raw real, raw fake, rep)
+│   └─ summary_grid.png   ← 20 cặp rep | real gốc cùng frame để xem tay
 └─ celebdf/
     ├─ test/{real,fake}/<video_id>/<frame>.jpg
     └─ manifest.parquet, drops.parquet, summary.md
@@ -92,23 +91,22 @@ python preprocess_ffpp.py --config config.yaml --workers 4
   - Hộp crop vượt khung fake: `out_of_frame` (frame).
 - **Video fake hỏng:** chỉ bỏ method đó (`unreadable`), không bỏ cả target.
 - **Rep phải thấy được:** `de_vis` = median ΔE giữa ảnh real và **ảnh nguồn sắp dán** (đo trước paste), trên vùng {M > 0,5·r}. Phải ≥ `tau`; nếu không thì bốc lại mask, hết lượt thì loại `invisible`.
-  - Đo trước paste nên r không tham gia chọn lọc, và phân bố r của seam và rep giữ như lúc bốc.
-- **Seam:** duyệt mọi ứng viên δ, rồi chọn láng giềng có `de_vis` (ΔE real↔láng giềng trên cùng vùng) nhỏ nhất.
-  - Nhận khi `de_vis < tau`.
-  - Không còn láng giềng nào qua kiểm nền và `geo_iou`: `no_neighbor`. Có láng giềng nhưng mọi láng giềng đều thấy được: `seam_visible`.
-  - Seam hỏng **không** kéo rep của frame đó theo (bỏ lý do `no_seam_pair`).
-- **Cân bằng seam/rep theo từng target**, không cân toàn cục. Nhờ vậy seam và rep có cùng phân bố target, tức cùng phân bố cỡ mặt.
+  - Đo trước paste nên r không tham gia chọn lọc, và phân bố r của rep giữ như lúc bốc.
+- **Không còn seam (02/12/2026).** Seam (real ghép vùng từ frame lân cận, nhãn REAL) đã bị bỏ, vì ghép ảnh là chỉnh sửa
+  nên không được mang nhãn REAL. Kéo theo: bỏ bước encode lại video val (chỉ dùng cho ngưỡng nền của seam),
+  bỏ cân bằng seam/rep (bước này sẽ xóa hết rep khi không còn seam), bỏ chốt kiểm `seam_fraction`.
+  Chốt kiểm mới: `manifest_aug` chỉ chứa `kind = rep`, nhãn 1. Lý do: `CompFFD/de_xuat_da_dang_fake_2026-12-02.md`.
 - Frame vượt độ dài video fake: `fake_short`.
 
-Sau mỗi lần chạy, xem `ffpp/summary.md` (không có `GATE FAILED`; seam_fraction hai lớp chênh ≤ 0,05), `ffpp/summary_grid.png` (rep dán đúng bộ phận, seam không lệch) và `celebdf/summary.md`.
+Sau mỗi lần chạy, xem `ffpp/summary.md` (không có `GATE FAILED`), `ffpp/summary_grid.png` (rep dán đúng bộ phận) và `celebdf/summary.md`.
 
-## Quét chốt kiểm (C1–C6)
+## Quét chốt kiểm (C1, C3–C6)
 
 ```powershell
 python scan_dataset.py --root <out_root> --out <thư_mục_kết_quả> [--v1 <out_root_v1>] [--workers 12]
 ```
 
-- Ghi `gates.json` / `gates.md`, `scan_*.parquet`, `seam_bong_doi.csv`, `rep_khong_thay_dan.csv`.
+- Ghi `gates.json` / `gates.md`, `scan_*.parquet`, `rep_khong_thay_dan.csv`. C2 (seam sạch) đã bỏ cùng seam; manifest cũ còn dòng seam thì các dòng đó bị bỏ qua.
 - Mã thoát `1` nếu có chốt trượt.
 - `d_in` đo giống lần quét v1: trung bình |aug − real raw| trong mask.
 
@@ -119,3 +117,18 @@ python -m pytest test_preprocess_ffpp.py test_scan_dataset.py -q
 ```
 
 Test dùng detector/parser giả và video tổng hợp; code GPU (RetinaFace, BiSeNet) chỉ kiểm được khi chạy thật trên máy GPU.
+
+## Bổ sung rep cho dữ liệu v2 đã có (`rebuild_aug_v2.py`)
+
+Dữ liệu v2 (sinh trước 02/12/2026) bị bước cân bằng seam/rep cắt bớt rep. Rep bị cắt vẫn có ảnh trên đĩa và có dòng trong
+`ffpp/_state/train/<tid>_aug.parquet`. Script dựng lại `manifest_aug` gồm mọi rep (bỏ seam), không chạy lại preprocessing.
+
+```powershell
+python rebuild_aug_v2.py --root C:\duy_output\preprocessing_v2           # dry-run: chỉ in báo cáo
+python rebuild_aug_v2.py --root C:\duy_output\preprocessing_v2 --write   # ghi (sao lưu trước)
+```
+
+- Kiểm trước khi ghi: `.done` khớp params v2; mọi rep v2 có mặt và giống hệt; số rep thêm = số drops `balance` của rep
+  (cả theo method và theo từng (tid, frame, method)); mọi file ảnh/mask tồn tại. Không đạt → mã 2, không ghi gì.
+- Ghi: sao lưu `manifest_aug.parquet`, `drops.parquet` vào `ffpp/_backup_truoc_bo_sung_rep/`; ghi `ffpp/rebuild_aug_v2.json`.
+- Sau khi ghi, **không** chạy `preprocess_ffpp.py` bản mới trên out_root này (stamp đã đổi, sẽ chạy lại toàn bộ).

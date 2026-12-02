@@ -31,7 +31,7 @@ def _wr(root: Path, rel: str, img, q=95):
         cv2.imwrite(str(p), img, [cv2.IMWRITE_JPEG_QUALITY, q])
 
 
-def _build(root: Path, bad_seam=True, bad_rep=True, bad_w=False):
+def _build(root: Path, bad_rep=True, bad_w=False, old_seam=False):
     ff = root / "ffpp"
     base = _img()
     raw = []
@@ -56,9 +56,8 @@ def _build(root: Path, bad_seam=True, bad_rep=True, bad_w=False):
         aug.append({"path": rel, "mask_path": "aug/train/masks/x.png", "kind": kind, "label": int(kind == "rep"),
                     "tid": "000", "video_id": "000", "frame_idx": f, "method": method, "w": W, "h": H, "jpeg_q": 95})
 
-    add("seam", "DF", 0, 1, "s")
-    if bad_seam:
-        add("seam", "DF", 1, 50, "s")  # bóng đôi: d_in ≈ 50
+    if old_seam:  # manifest cũ (trước 02/12/2026) còn dòng seam: scan phải bỏ qua
+        add("seam", "DF", 0, 50, "s")
     for f, meth in enumerate(["DF", "F2F", "NT"]):
         add("rep", meth, f, 30, meth)
     if bad_rep:
@@ -77,28 +76,28 @@ def _gates(tmp_path, **kw):
     return json.loads((out / "gates.json").read_text(encoding="utf-8")), out
 
 
-def test_gates_catch_bad_seam_and_rep(tmp_path):
+def test_gates_catch_bad_rep(tmp_path):
     g, out = _gates(tmp_path)
-    assert g["C2"]["pass"] is False and g["C3"]["pass"] is False
+    assert g["C3"]["pass"] is False and "C2" not in g
     assert g["C1"]["pass"] is True and g["C4"]["pass"] is True
-    assert len(pd.read_csv(out / "seam_bong_doi.csv")) == 1
+    assert not (out / "seam_bong_doi.csv").exists()
     assert len(pd.read_csv(out / "rep_khong_thay_dan.csv")) == 1
     assert (out / "gates.md").exists() and (out / "scan_aug.parquet").exists()
 
 
 def test_gates_pass_when_clean(tmp_path):
-    g, _ = _gates(tmp_path, bad_seam=False, bad_rep=False)
-    assert all(g[k]["pass"] for k in ("C1", "C2", "C3", "C4", "C5"))
+    g, _ = _gates(tmp_path, bad_rep=False)
+    assert all(g[k]["pass"] for k in ("C1", "C3", "C4", "C5"))
     assert "C6" not in g
 
 
 def test_c1_catches_wh_mismatch(tmp_path):
-    g, _ = _gates(tmp_path, bad_seam=False, bad_rep=False, bad_w=True)
+    g, _ = _gates(tmp_path, bad_rep=False, bad_w=True)
     assert g["C1"]["pass"] is False and g["C1"]["value"]["wh_mismatch"] == 1
 
 
 def test_c6_compares_with_v1(tmp_path):
-    root = _build(tmp_path / "ds", bad_seam=False, bad_rep=False)
+    root = _build(tmp_path / "ds", bad_rep=False)
     v1 = tmp_path / "v1"
     man = pd.read_parquet(root / "ffpp/manifest_raw.parquet")
     rows = []
@@ -117,7 +116,7 @@ def test_c6_compares_with_v1(tmp_path):
 # ---------- sửa sau review cuối ----------
 def test_c6_two_methods_same_video_id(tmp_path):
     """FF++ thật: DF/F2F/... của cùng cặp có chung video_id → khóa phải gồm method."""
-    root = _build(tmp_path / "ds", bad_seam=False, bad_rep=False)
+    root = _build(tmp_path / "ds", bad_rep=False)
     ff = root / "ffpp"
     man = pd.read_parquet(ff / "manifest_raw.parquet")
     extra = man[man.method == "DF"].copy()
@@ -141,7 +140,7 @@ def test_c6_two_methods_same_video_id(tmp_path):
 
 
 def test_c1_counts_aug_without_real(tmp_path):
-    root = _build(tmp_path / "ds", bad_seam=False, bad_rep=False)
+    root = _build(tmp_path / "ds", bad_rep=False)
     ff = root / "ffpp"
     aug = pd.read_parquet(ff / "manifest_aug.parquet")
     orphan = aug.iloc[[0]].assign(tid="999", video_id="999")
@@ -168,16 +167,15 @@ def test_far_ring_scales_with_crop_width():
     assert sd.aug_diffs(aug2, base, m)[1] > 0
 
 
-def test_c5_flags_r_distribution_gap():
-    aug = pd.DataFrame({"kind": ["seam"] * 10 + ["rep"] * 10, "r": [0.25] * 10 + [1.0] * 10})
-    rep = sd.param_balance(aug)
-    assert rep["r"]["flag"] is True and rep["r"]["tv"] == 1.0
-    same = pd.DataFrame({"kind": ["seam", "rep"] * 4, "r": [0.25, 0.25, 1.0, 1.0] * 2})
-    assert sd.param_balance(same)["r"]["flag"] is False
+def test_old_manifest_seam_rows_ignored(tmp_path):
+    g, out = _gates(tmp_path, bad_rep=False, old_seam=True)
+    scanned = pd.read_parquet(out / "scan_aug.parquet")
+    assert set(scanned.kind) == {"rep"} and g["C1"]["pass"] is True
+    assert "raw_real_vs_rep_px" in g["C5"]["value"]["flag"]
 
 
 def test_c6_parallel_matches_serial(tmp_path):
-    root = _build(tmp_path / "ds", bad_seam=False, bad_rep=False)
+    root = _build(tmp_path / "ds", bad_rep=False)
     man = pd.read_parquet(root / "ffpp/manifest_raw.parquet")
     v1 = tmp_path / "v1"
     for r in man.itertuples():
