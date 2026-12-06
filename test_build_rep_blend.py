@@ -285,3 +285,32 @@ def test_report_records_manifest_aug_sha256(tmp_path):
     want = hashlib.sha256((root / "ffpp" / "manifest_aug.parquet").read_bytes()).hexdigest()
     assert rep["manifest_aug_sha256"] == want
     assert json.loads((root / "ffpp" / "rep_blend_report.json").read_text(encoding="utf-8"))["manifest_aug_sha256"] == want
+
+
+# ---- sau review ----
+def test_blend_mask_shape_mismatch_raises_clear_error():
+    with pytest.raises(ValueError, match="mask"):
+        rb.blend(_tex(1), _tex(2), np.ones((50, 50), bool), np.random.default_rng(0), use_clone=False)
+
+
+def test_dryrun_counts_all_missing_sources_and_write_raises_after(tmp_path):
+    root = make_root(tmp_path, n_rows=40, all_pass=True)
+    ff = root / "ffpp"
+    raw = pd.read_parquet(ff / "manifest_raw.parquet")
+    gone = raw[(raw.method == "DF") & (raw.frame_idx == 0)]  # xóa mọi nguồn fake DF frame 0
+    pd.read_parquet(ff / "manifest_raw.parquet").drop(gone.index).to_parquet(ff / "manifest_raw.parquet", index=False)
+    rep = rb.build(root, write=False)
+    want = int(((_kept(root).method == "DF") & (_kept(root).frame_idx == 0)).sum())
+    assert want > 1 and rep["missing_sources"] == want and 1 <= len(rep["missing_examples"]) <= 5
+    with pytest.raises(ValueError, match=str(want)):
+        rb.build(root, write=True)
+    assert not (ff / "manifest_aug_blend.parquet").exists()
+
+
+def test_blend_images_saved_lossless_png_not_recompressed(tmp_path):
+    root = make_root(tmp_path, n_rows=16, all_pass=True)
+    rb.build(root, write=True)
+    man = pd.read_parquet(root / "ffpp" / "manifest_aug_blend.parquet")
+    assert man.path.str.endswith(".png").all()
+    head = (root / "ffpp" / man.path.iloc[0]).read_bytes()[:8]
+    assert head == b"\x89PNG\r\n\x1a\n"  # PNG, không phải JPEG: ảnh nguồn đã nén một lần, không nén lần hai

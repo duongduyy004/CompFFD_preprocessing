@@ -9,7 +9,7 @@ Tiến trình (chạy từ preprocessing/, trong venv preprocessing):
 Đầu vào: dòng rep của `ffpp/manifest_aug.parquet` SAU `ffd.data.augfilter.filter_aug` (cùng tập với Arm 0; import từ
 detector, không viết lại). Với mỗi dòng: real = frame raw `method == "real"` cùng (tid, frame_idx); fake = frame raw
 `method == row.method` cùng (tid, frame_idx); mask nhị phân từ `mask_path` (> 127).
-Đầu ra (--write): ffpp/aug_blend/train/{rep,masks}/..., ffpp/manifest_aug_blend.parquet (+ soft, weight, target),
+Đầu ra (--write): ffpp/aug_blend/train/{rep (PNG, không nén lại),masks}/..., ffpp/manifest_aug_blend.parquet (+ soft, weight, target),
 ffpp/drops_blend.parquet, ffpp/rep_blend_report.json.
 
 Giả thiết CHƯA kiểm trên dữ liệu thật: crop fake dùng để dán rep (có dịch `dxs` theo lag) ≈ frame raw cùng
@@ -80,6 +80,8 @@ def blend(real: np.ndarray, fake: np.ndarray, mask_bin: np.ndarray, rng: np.rand
     cv2.seamlessClone(NORMAL_CLONE) với mask NHỊ PHÂN 0/255 (không bao giờ mask mềm), tâm = tâm boundingRect;
     mask rỗng -> trả real; lùi về alpha blend khi bbox cách biên < 2 px hoặc cv2.error."""
     m = np.asarray(mask_bin) > 0
+    if m.shape[:2] != real.shape[:2]:
+        raise ValueError(f"mask {m.shape[:2]} khác kích thước ảnh real {real.shape[:2]}")
     sigma = float(rng.uniform(*SIGMA))
     soft = np.clip(cv2.GaussianBlur(m.astype(np.float32), (0, 0), sigma), 0.0, 1.0)
     if not m.any():
@@ -122,10 +124,15 @@ def _sources(idx: dict, row) -> tuple[str, str]:
     return idx[kr], idx[kf]
 
 
-def _blend_path(p: str) -> str:
+def _has_sources(idx: dict, row) -> bool:
+    return ("real", str(row.tid), int(row.frame_idx)) in idx and (str(row.method), str(row.tid), int(row.frame_idx)) in idx
+
+
+def _blend_path(p: str, png: bool = False) -> str:
     if not p.startswith("aug/"):
         raise ValueError(f"Đường dẫn rep không bắt đầu bằng 'aug/': {p}")
-    return "aug_blend/" + p[len("aug/"):]
+    q = "aug_blend/" + p[len("aug/"):]
+    return str(Path(q).with_suffix(".png").as_posix()) if png else q
 
 
 def build(root, write: bool = False, seed: int = 0) -> dict:
@@ -133,9 +140,16 @@ def build(root, write: bool = False, seed: int = 0) -> dict:
     {n_rep_before_filter, tau_m, n_rep, n_rep_before_blend_drop, n_rep_after_blend_drop, drops}."""
     ff, kept, fs = _rep_rows(root)
     idx = _raw_index(ff)
+    missing = [r for r in kept.itertuples() if not _has_sources(idx, r)]  # đếm HẾT trước, kể cả dry-run
+    if missing and write:  # thiếu nguồn -> lỗi rõ kèm tổng số, không bỏ lặng lẽ
+        raise ValueError(f"Thiếu frame raw nguồn cho {len(missing)} rep (ví dụ {[m.path for m in missing[:5]]}); "
+                         "chạy dry-run để xem báo cáo, sửa manifest_raw rồi chạy lại")
+    miss_paths = {m.path for m in missing}
     out, drops, soft_count = [], [], 0
     for row in kept.itertuples():
-        real_p, fake_p = _sources(idx, row)  # thiếu nguồn -> lỗi rõ, không bỏ lặng lẽ
+        if row.path in miss_paths:
+            continue  # chỉ xảy ra ở dry-run (write=True đã raise ở trên)
+        real_p, fake_p = _sources(idx, row)
         mask = _imread_gray(ff / row.mask_path) > 127
         if mask.mean() < MIN_AREA:
             drops.append({"path": row.path, "tid": row.tid, "video_id": row.video_id, "frame_idx": row.frame_idx,
@@ -146,8 +160,8 @@ def build(root, write: bool = False, seed: int = 0) -> dict:
         rec = {"row": row, "soft": soft}
         if write:
             img, sm = blend(_imread(ff / real_p), _imread(ff / fake_p), mask, rng, use_clone=use_clone)
-            q = int(getattr(row, "jpeg_q", 95)) or 95
-            pp.save_img(ff / _blend_path(row.path), img, q)
+            # PNG lossless: crop raw đã nén JPEG một lần; lưu JPEG nữa là nén lần hai (rep Arm 0 chỉ nén một lần)
+            pp._atomic_imwrite(ff / _blend_path(row.path, png=True), img, [cv2.IMWRITE_PNG_COMPRESSION, 3])
             pp.save_mask(ff / _blend_path(row.mask_path), np.round(sm * 255).astype(np.uint8))
         out.append(rec)
     reasons: dict = {}
@@ -157,6 +171,9 @@ def build(root, write: bool = False, seed: int = 0) -> dict:
               "n_rep_before_filter": int(fs["n_rep_before"]), "tau_m": float(fs["tau_m"]),
               "n_rep": int(fs["n_rep_kept"]), "n_rep_before_blend_drop": int(fs["n_rep_kept"]),
               "n_rep_after_blend_drop": len(out), "drops": reasons}
+    if not write:  # chỉ dry-run mới có thể có nguồn thiếu (write=True đã raise)
+        report["missing_sources"] = len(missing)
+        report["missing_examples"] = [m.path for m in missing[:5]]
     if not write:
         return report
     keep_idx = {(r["row"].tid, r["row"].frame_idx, r["row"].method): r["soft"] for r in out}
@@ -164,7 +181,7 @@ def build(root, write: bool = False, seed: int = 0) -> dict:
     man["soft"] = [keep_idx[(t, f, m)] for t, f, m in zip(man.tid, man.frame_idx, man.method)]
     man["weight"] = np.where(man.soft, 0.5, 1.0)
     man["target"] = np.where(man.soft, 0.85, 0.9)
-    man["path"] = man.path.map(_blend_path)
+    man["path"] = man.path.map(lambda p: _blend_path(p, png=True))
     man["mask_path"] = man.mask_path.map(_blend_path)
     _write_parquet(pd.DataFrame(drops, columns=["path", "tid", "video_id", "frame_idx", "method", "reason"]),
                    ff / "drops_blend.parquet")
