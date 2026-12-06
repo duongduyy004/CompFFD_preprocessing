@@ -1,0 +1,220 @@
+"""Sinh `rep_blend` cho Arm 2 (CompFFD/ablation_arms_design.md): dựng lại các rep của Arm 0 (`raw_rep_filt`) với
+color matching + ghép mềm/Poisson thay vì paste cứng, kèm mask mềm (GT cho Arm 3) và nhãn/trọng số mềm.
+
+Tiến trình (chạy từ preprocessing/, trong venv preprocessing):
+    python build_rep_blend.py <out_root> --check          # kiểm giả thiết nguồn fake, rồi dừng
+    python build_rep_blend.py <out_root>                  # dry-run: chỉ đếm, không ghi gì
+    python build_rep_blend.py <out_root> --write [--seed 0]
+
+Đầu vào: dòng rep của `ffpp/manifest_aug.parquet` SAU `ffd.data.augfilter.filter_aug` (cùng tập với Arm 0; import từ
+detector, không viết lại). Với mỗi dòng: real = frame raw `method == "real"` cùng (tid, frame_idx); fake = frame raw
+`method == row.method` cùng (tid, frame_idx); mask nhị phân từ `mask_path` (> 127).
+Đầu ra (--write): ffpp/aug_blend/train/{rep,masks}/..., ffpp/manifest_aug_blend.parquet (+ soft, weight, target),
+ffpp/drops_blend.parquet, ffpp/rep_blend_report.json.
+
+Giả thiết CHƯA kiểm trên dữ liệu thật: crop fake dùng để dán rep (có dịch `dxs` theo lag) ≈ frame raw cùng
+(method, tid, frame_idx). `--check` dán lại bằng mask cứng và so với ảnh rep hiện có; lệch TB >= 3 mức xám thì dừng.
+Trạng thái: chưa chạy trên dữ liệu thật (chỉ test với dữ liệu tổng hợp MINH HỌA).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+
+import preprocess_ffpp as pp
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "detector"))  # ffd.data.augfilter (không có torch)
+from ffd.data.augfilter import filter_aug  # noqa: E402
+
+MIN_AREA = 0.05  # bỏ mẫu có mask.mean() < 0.05 (tỉ lệ diện tích mask / ảnh crop)
+P_CLONE, P_SOFT = 0.5, 0.2
+SIGMA = (3.0, 9.0)
+BORDER = 2  # bbox mask cách biên < 2 px -> không dùng seamlessClone
+CHECK_MAX_DIFF = 3.0  # mức xám
+
+
+def _imread_gray(path) -> np.ndarray:
+    img = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        raise IOError(f"Không đọc được mask: {path}")
+    return img
+
+
+def _imread(path) -> np.ndarray:
+    img = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise IOError(f"Không đọc được ảnh: {path}")
+    return img
+
+
+def color_match(src: np.ndarray, dst: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Dịch/co giãn mean/std LAB của `src` trong vùng mask > 0.5 về mean/std của `dst` cùng vùng; uint8 BGR.
+    std_src bị chặn dưới 1e-6, tỉ lệ std_dst/std_src bị chặn trong [0.2, 5.0] theo từng kênh LAB.
+    Vùng rỗng -> trả bản sao src."""
+    region = np.asarray(mask) > 0.5
+    if not region.any():
+        return src.copy()
+    s = cv2.cvtColor(src.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
+    d = cv2.cvtColor(dst.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
+    out = np.empty_like(s)
+    for c in range(3):
+        ms, ss = float(s[..., c][region].mean()), max(float(s[..., c][region].std()), 1e-6)
+        md, sd = float(d[..., c][region].mean()), float(d[..., c][region].std())
+        out[..., c] = (s[..., c] - ms) * float(np.clip(sd / ss, 0.2, 5.0)) + md
+    bgr = cv2.cvtColor(out, cv2.COLOR_LAB2BGR)
+    return np.clip(np.round(bgr * 255.0), 0, 255).astype(np.uint8)
+
+
+def blend(real: np.ndarray, fake: np.ndarray, mask_bin: np.ndarray, rng: np.random.Generator, *,
+          use_clone: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Trả (ảnh, mask mềm). Mask mềm = Gauss(mask nhị phân, σ ~ U(3,9)) — σ là lần bốc ĐẦU TIÊN của rng — và là
+    GT của Arm 3 ở cả hai nhánh. Color matching chạy trước (một lần) cho cả hai nhánh. `use_clone`:
+    cv2.seamlessClone(NORMAL_CLONE) với mask NHỊ PHÂN 0/255 (không bao giờ mask mềm), tâm = tâm boundingRect;
+    mask rỗng -> trả real; lùi về alpha blend khi bbox cách biên < 2 px hoặc cv2.error."""
+    m = np.asarray(mask_bin) > 0
+    sigma = float(rng.uniform(*SIGMA))
+    soft = np.clip(cv2.GaussianBlur(m.astype(np.float32), (0, 0), sigma), 0.0, 1.0)
+    if not m.any():
+        return real.copy(), soft
+    if fake.shape != real.shape:
+        fake = cv2.resize(fake, (real.shape[1], real.shape[0]), interpolation=cv2.INTER_AREA)
+    fake = color_match(fake, real, m.astype(np.float32))
+    if use_clone:
+        mask_u8 = m.astype(np.uint8) * 255
+        x, y, w, h = cv2.boundingRect(mask_u8)
+        H, W = m.shape
+        if not (x < BORDER or y < BORDER or x + w > W - BORDER or y + h > H - BORDER):
+            try:
+                return cv2.seamlessClone(fake, real, mask_u8, (x + w // 2, y + h // 2), cv2.NORMAL_CLONE), soft
+            except cv2.error:
+                pass
+    return pp.paste(real, fake, soft), soft
+
+
+def _rep_rows(root: Path):
+    ff = Path(root) / "ffpp"
+    aug = pd.read_parquet(ff / "manifest_aug.parquet")
+    aug = aug[aug.kind == "rep"].reset_index(drop=True)
+    kept, fs = filter_aug(aug)
+    return ff, kept, fs
+
+
+def _raw_index(ff: Path) -> dict:
+    raw = pd.read_parquet(ff / "manifest_raw.parquet")
+    raw = raw[raw.split == "train"]
+    idx = {(str(r.method), str(r.tid), int(r.frame_idx)): r.path for r in raw.itertuples()}
+    return idx
+
+
+def _sources(idx: dict, row) -> tuple[str, str]:
+    kr, kf = ("real", str(row.tid), int(row.frame_idx)), (str(row.method), str(row.tid), int(row.frame_idx))
+    for k in (kr, kf):
+        if k not in idx:
+            raise ValueError(f"Thiếu frame raw nguồn {k} cho rep {row.path}")
+    return idx[kr], idx[kf]
+
+
+def _blend_path(p: str) -> str:
+    if not p.startswith("aug/"):
+        raise ValueError(f"Đường dẫn rep không bắt đầu bằng 'aug/': {p}")
+    return "aug_blend/" + p[len("aug/"):]
+
+
+def build(root, write: bool = False, seed: int = 0) -> dict:
+    """Dựng rep_blend. write=False: chỉ đếm (đọc mask để đếm `small_area`, không ghi gì). Trả báo cáo
+    {n_rep_before_filter, tau_m, n_rep, n_rep_before_blend_drop, n_rep_after_blend_drop, drops}."""
+    ff, kept, fs = _rep_rows(root)
+    idx = _raw_index(ff)
+    out, drops, soft_count = [], [], 0
+    for row in kept.itertuples():
+        real_p, fake_p = _sources(idx, row)  # thiếu nguồn -> lỗi rõ, không bỏ lặng lẽ
+        mask = _imread_gray(ff / row.mask_path) > 127
+        if mask.mean() < MIN_AREA:
+            drops.append({"path": row.path, "tid": row.tid, "video_id": row.video_id, "frame_idx": row.frame_idx,
+                          "method": row.method, "reason": "small_area"})
+            continue
+        rng = np.random.default_rng(pp.item_seed(seed, row.path))
+        use_clone, soft = bool(rng.random() < P_CLONE), bool(rng.random() < P_SOFT)
+        rec = {"row": row, "soft": soft}
+        if write:
+            img, sm = blend(_imread(ff / real_p), _imread(ff / fake_p), mask, rng, use_clone=use_clone)
+            q = int(getattr(row, "jpeg_q", 95)) or 95
+            pp.save_img(ff / _blend_path(row.path), img, q)
+            pp.save_mask(ff / _blend_path(row.mask_path), np.round(sm * 255).astype(np.uint8))
+        out.append(rec)
+    reasons: dict = {}
+    for d in drops:
+        reasons[d["reason"]] = reasons.get(d["reason"], 0) + 1
+    report = {"n_rep_before_filter": int(fs["n_rep_before"]), "tau_m": float(fs["tau_m"]),
+              "n_rep": int(fs["n_rep_kept"]), "n_rep_before_blend_drop": int(fs["n_rep_kept"]),
+              "n_rep_after_blend_drop": len(out), "drops": reasons}
+    if not write:
+        return report
+    keep_idx = {(r["row"].tid, r["row"].frame_idx, r["row"].method): r["soft"] for r in out}
+    man = kept[[(t, f, m) in keep_idx for t, f, m in zip(kept.tid, kept.frame_idx, kept.method)]].copy()
+    man["soft"] = [keep_idx[(t, f, m)] for t, f, m in zip(man.tid, man.frame_idx, man.method)]
+    man["weight"] = np.where(man.soft, 0.5, 1.0)
+    man["target"] = np.where(man.soft, 0.85, 0.9)
+    man["path"] = man.path.map(_blend_path)
+    man["mask_path"] = man.mask_path.map(_blend_path)
+    _write_parquet(pd.DataFrame(drops, columns=["path", "tid", "video_id", "frame_idx", "method", "reason"]),
+                   ff / "drops_blend.parquet")
+    _write_parquet(man.reset_index(drop=True), ff / "manifest_aug_blend.parquet")  # ghi sau cùng
+    tmp = ff / "rep_blend_report.json.tmp"
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, ff / "rep_blend_report.json")
+    return report
+
+
+def _write_parquet(df: pd.DataFrame, path: Path) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    df.to_parquet(tmp, index=False)
+    os.replace(tmp, path)
+
+
+def check_source(root, n: int = 32, thr: float = CHECK_MAX_DIFF) -> dict:
+    """Dán lại real+fake raw bằng mask CỨNG, so với ảnh rep hiện có (lệch tuyệt đối TB trên cả ảnh, mức xám).
+    Lệch TB > thr -> SystemExit (giả thiết nguồn fake sai, không nên blend)."""
+    ff, kept, _ = _rep_rows(root)
+    idx = _raw_index(ff)
+    pick = kept.iloc[np.unique(np.linspace(0, len(kept) - 1, min(n, len(kept))).astype(int))]
+    diffs = []
+    for row in pick.itertuples():
+        real_p, fake_p = _sources(idx, row)
+        real, fake = _imread(ff / real_p), _imread(ff / fake_p)
+        mask = (_imread_gray(ff / row.mask_path) > 127).astype(np.float32)
+        if fake.shape != real.shape:
+            fake = cv2.resize(fake, (real.shape[1], real.shape[0]), interpolation=cv2.INTER_AREA)
+        rep = _imread(ff / row.path)
+        diffs.append(float(np.abs(pp.paste(real, fake, mask).astype(np.float32) - rep.astype(np.float32)).mean()))
+    res = {"n_checked": len(diffs), "mean_abs_diff": float(np.mean(diffs)), "max_abs_diff": float(np.max(diffs))}
+    if res["mean_abs_diff"] >= thr:
+        raise SystemExit(f"--check: lệch TB {res['mean_abs_diff']:.2f} >= {thr} mức xám: crop fake raw KHÔNG khớp "
+                         f"nguồn của rep (giả thiết sai). Dừng, không blend. {res}")
+    return res
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("root", type=Path, help="out_root của preprocessing (chứa ffpp/)")
+    ap.add_argument("--write", action="store_true", help="ghi ảnh/manifest (mặc định: dry-run chỉ đếm)")
+    ap.add_argument("--check", action="store_true", help="kiểm giả thiết nguồn fake; không kèm --write thì dừng sau đó")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args(argv)
+    if a.check:
+        print(json.dumps(check_source(a.root), indent=2))
+        if not a.write:
+            return 0
+    print(json.dumps(build(a.root, write=a.write, seed=a.seed), ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
