@@ -31,7 +31,7 @@ def _box_mask(hw=HW, box=None):
     return m
 
 
-def make_root(tmp_path, n_rows=40, all_pass=False, tiny=(), border=(), pasted=True):
+def make_root(tmp_path, n_rows=40, all_pass=False, tiny=(), border=(), pasted=True, shift=0):
     """n_rows dòng rep (4 frame/tid, method xoay vòng). `tiny`: chỉ số dòng mask quá nhỏ; `border`: mask chạm biên.
     pasted=True: ảnh rep = paste(real, fake, mask cứng) -> giả thiết nguồn fake đúng (cho --check)."""
     ff = tmp_path / "ffpp"
@@ -55,7 +55,8 @@ def make_root(tmp_path, n_rows=40, all_pass=False, tiny=(), border=(), pasted=Tr
         if real is None:
             real = cv2.imdecode(np.fromfile(str(ff / f"raw/train/real/{tid}/{f:05d}.jpg"), np.uint8), 1)
         fake = cv2.imdecode(np.fromfile(str(ff / f"raw/train/{m}/{tid}/{f:05d}.jpg"), np.uint8), 1)
-        img = pp.paste(real, fake, (mask > 127).astype(np.float32)) if pasted else _tex(999 + i)
+        fake_used = np.roll(fake, shift, axis=1) if shift else fake  # nguồn thật của rep lệch `shift` px so với raw
+        img = pp.paste(real, fake_used, (mask > 127).astype(np.float32)) if pasted else _tex(999 + i)
         pp.save_img(ff / rel, img, 95)
         pp.save_mask(ff / mrel, mask)
         aug.append({"path": rel, "mask_path": mrel, "kind": "rep", "label": 1, "tid": tid, "video_id": tid,
@@ -240,3 +241,47 @@ def test_check_flag_detects_wrong_source(tmp_path):
     bad = make_root(tmp_path / "bad", n_rows=16, all_pass=True, pasted=False)
     with pytest.raises(SystemExit):
         rb.check_source(bad)
+
+
+# ---- sau review cuối ----
+def test_check_catches_shifted_source_that_whole_image_mean_misses(tmp_path):
+    root = make_root(tmp_path, n_rows=16, all_pass=True, shift=1)
+    ff = root / "ffpp"
+    kept = _kept(root)
+    whole = []
+    for r in kept.itertuples():  # chứng minh số đo cũ (TB cả ảnh) sẽ lọt
+        real = cv2.imdecode(np.fromfile(str(ff / f"raw/train/real/{r.tid}/{r.frame_idx:05d}.jpg"), np.uint8), 1)
+        fake = cv2.imdecode(np.fromfile(str(ff / f"raw/train/{r.method}/{r.tid}/{r.frame_idx:05d}.jpg"), np.uint8), 1)
+        m = (cv2.imdecode(np.fromfile(str(ff / r.mask_path), np.uint8), 0) > 127).astype(np.float32)
+        rep = cv2.imdecode(np.fromfile(str(ff / r.path), np.uint8), 1)
+        whole.append(np.abs(pp.paste(real, fake, m).astype(float) - rep).mean())
+    assert np.mean(whole) < 3.0
+    with pytest.raises(SystemExit):
+        rb.check_source(root)
+
+
+def test_check_rejects_shape_mismatch_instead_of_resizing(tmp_path):
+    root = make_root(tmp_path, n_rows=8, all_pass=True)
+    ff = root / "ffpp"
+    r = _kept(root).iloc[0]
+    pp.save_img(ff / f"raw/train/{r.method}/{r.tid}/{r.frame_idx:05d}.jpg", _tex(5, (80, 80)), 95)  # fake khác kích thước
+    with pytest.raises(SystemExit, match="kích thước"):
+        rb.check_source(root, n=100)
+
+
+def test_write_runs_check_first(tmp_path):
+    root = make_root(tmp_path, n_rows=16, all_pass=True, pasted=False)
+    with pytest.raises(SystemExit):
+        rb.main([str(root), "--write"])
+    assert not (root / "ffpp" / "manifest_aug_blend.parquet").exists()
+    assert rb.main([str(root), "--write", "--no-check"]) == 0  # lối thoát tường minh khi biết nguồn lệch
+
+
+def test_report_records_manifest_aug_sha256(tmp_path):
+    import hashlib
+
+    root = make_root(tmp_path, n_rows=16, all_pass=True)
+    rep = rb.build(root, write=True)
+    want = hashlib.sha256((root / "ffpp" / "manifest_aug.parquet").read_bytes()).hexdigest()
+    assert rep["manifest_aug_sha256"] == want
+    assert json.loads((root / "ffpp" / "rep_blend_report.json").read_text(encoding="utf-8"))["manifest_aug_sha256"] == want

@@ -19,6 +19,7 @@ Trạng thái: chưa chạy trên dữ liệu thật (chỉ test với dữ li�
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -152,7 +153,8 @@ def build(root, write: bool = False, seed: int = 0) -> dict:
     reasons: dict = {}
     for d in drops:
         reasons[d["reason"]] = reasons.get(d["reason"], 0) + 1
-    report = {"n_rep_before_filter": int(fs["n_rep_before"]), "tau_m": float(fs["tau_m"]),
+    report = {"manifest_aug_sha256": hashlib.sha256((ff / "manifest_aug.parquet").read_bytes()).hexdigest(),
+              "n_rep_before_filter": int(fs["n_rep_before"]), "tau_m": float(fs["tau_m"]),
               "n_rep": int(fs["n_rep_kept"]), "n_rep_before_blend_drop": int(fs["n_rep_kept"]),
               "n_rep_after_blend_drop": len(out), "drops": reasons}
     if not write:
@@ -179,25 +181,35 @@ def _write_parquet(df: pd.DataFrame, path: Path) -> None:
     os.replace(tmp, path)
 
 
-def check_source(root, n: int = 32, thr: float = CHECK_MAX_DIFF) -> dict:
-    """Dán lại real+fake raw bằng mask CỨNG, so với ảnh rep hiện có (lệch tuyệt đối TB trên cả ảnh, mức xám).
-    Lệch TB > thr -> SystemExit (giả thiết nguồn fake sai, không nên blend)."""
+def check_source(root, n: int = 32, thr: float = CHECK_MAX_DIFF, max_ratio: float = 0.5) -> dict:
+    """Dán lại real+fake raw bằng mask CỨNG, so với ảnh rep hiện có. Hai điều kiện, thất bại -> SystemExit:
+    (1) lệch tuyệt đối TB trên cả ảnh < thr mức xám (yêu cầu gốc); (2) trong vùng mask (giãn 5 px), lệch của bản dán lại
+    phải nhỏ hơn max_ratio lần lệch đối chứng |real - rep| cùng vùng, vì số đo (1) bị pha loãng bởi phần ngoài mask
+    (cùng frame real) nên không phát hiện crop fake lệch vài px. Kích thước raw fake khác raw real -> lỗi (không resize:
+    resize sẽ che dấu hiệu lệch)."""
     ff, kept, _ = _rep_rows(root)
     idx = _raw_index(ff)
     pick = kept.iloc[np.unique(np.linspace(0, len(kept) - 1, min(n, len(kept))).astype(int))]
-    diffs = []
+    whole, region, control = [], [], []
     for row in pick.itertuples():
         real_p, fake_p = _sources(idx, row)
-        real, fake = _imread(ff / real_p), _imread(ff / fake_p)
-        mask = (_imread_gray(ff / row.mask_path) > 127).astype(np.float32)
-        if fake.shape != real.shape:
-            fake = cv2.resize(fake, (real.shape[1], real.shape[0]), interpolation=cv2.INTER_AREA)
-        rep = _imread(ff / row.path)
-        diffs.append(float(np.abs(pp.paste(real, fake, mask).astype(np.float32) - rep.astype(np.float32)).mean()))
-    res = {"n_checked": len(diffs), "mean_abs_diff": float(np.mean(diffs)), "max_abs_diff": float(np.max(diffs))}
-    if res["mean_abs_diff"] >= thr:
-        raise SystemExit(f"--check: lệch TB {res['mean_abs_diff']:.2f} >= {thr} mức xám: crop fake raw KHÔNG khớp "
-                         f"nguồn của rep (giả thiết sai). Dừng, không blend. {res}")
+        real, fake, rep = _imread(ff / real_p), _imread(ff / fake_p), _imread(ff / row.path)
+        if not (fake.shape == real.shape == rep.shape):
+            raise SystemExit(f"--check: kích thước khác nhau real {real.shape}, fake {fake.shape}, rep {rep.shape} "
+                             f"({row.path}): crop fake raw không khớp nguồn của rep. Dừng.")
+        mask = _imread_gray(ff / row.mask_path) > 127
+        pasted = pp.paste(real, fake, mask.astype(np.float32)).astype(np.float32)
+        reg = cv2.dilate(mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        d_new, d_old = np.abs(pasted - rep.astype(np.float32)), np.abs(real.astype(np.float32) - rep.astype(np.float32))
+        whole.append(float(d_new.mean()))
+        region.append(float(d_new[reg].mean()))
+        control.append(float(d_old[reg].mean()))
+    res = {"n_checked": len(whole), "mean_abs_diff": float(np.mean(whole)), "max_abs_diff": float(np.max(whole)),
+           "region_diff": float(np.mean(region)), "region_control": float(np.mean(control))}
+    if res["mean_abs_diff"] >= thr or res["region_diff"] >= max_ratio * res["region_control"]:
+        raise SystemExit(f"--check: bản dán lại không giải thích được rep (cả ảnh {res['mean_abs_diff']:.2f} mức xám, "
+                         f"vùng mask {res['region_diff']:.2f} vs đối chứng {res['region_control']:.2f}): crop fake raw "
+                         f"KHÔNG khớp nguồn của rep (giả thiết sai). Dừng, không blend. {res}")
     return res
 
 
@@ -206,9 +218,10 @@ def main(argv=None) -> int:
     ap.add_argument("root", type=Path, help="out_root của preprocessing (chứa ffpp/)")
     ap.add_argument("--write", action="store_true", help="ghi ảnh/manifest (mặc định: dry-run chỉ đếm)")
     ap.add_argument("--check", action="store_true", help="kiểm giả thiết nguồn fake; không kèm --write thì dừng sau đó")
+    ap.add_argument("--no-check", action="store_true", help="--write bỏ qua check (chỉ khi đã biết nguồn lệch và chấp nhận)")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args(argv)
-    if a.check:
+    if a.check or (a.write and not a.no_check):  # --write luôn kiểm trước, trừ khi --no-check
         print(json.dumps(check_source(a.root), indent=2))
         if not a.write:
             return 0
