@@ -314,3 +314,51 @@ def test_blend_images_saved_lossless_png_not_recompressed(tmp_path):
     assert man.path.str.endswith(".png").all()
     head = (root / "ffpp" / man.path.iloc[0]).read_bytes()[:8]
     assert head == b"\x89PNG\r\n\x1a\n"  # PNG, không phải JPEG: ảnh nguồn đã nén một lần, không nén lần hai
+
+
+def _make_soft_root(tmp_path, shift=0):
+    """Dữ liệu tổng hợp sinh rep bằng `pp.soft_mask` (như `preprocess_ffpp.py` thật) với `m0e` lốm đốm và `r=0.75/1.0`."""
+    ff = tmp_path / "ffpp"
+    cfg = pp.Config(data_root=tmp_path, out_root=tmp_path, splits_dir=tmp_path)
+    raw, aug = [], []
+    eye_dist = 66.07
+    s = 1.0
+    for f in range(4):
+        for m in ("real", "DF"):
+            rel = f"raw/train/{m}/000/{f:05d}.jpg"
+            img = _tex(10 + f) if m == "real" else _tex(50 + f, checker=True)
+            pp.save_img(ff / rel, img, 95)
+            raw.append({"path": rel, "split": "train", "label": int(m != "real"), "method": m, "tid": "000",
+                        "video_id": "000" if m == "real" else "000_9", "frame_idx": f, "w": HW[1], "h": HW[0],
+                        "jpeg_q": 95, "eye_dist": eye_dist})
+    for f in range(4):
+        real = cv2.imdecode(np.fromfile(str(ff / f"raw/train/real/000/{f:05d}.jpg"), np.uint8), 1)
+        fake = cv2.imdecode(np.fromfile(str(ff / f"raw/train/DF/000/{f:05d}.jpg"), np.uint8), 1)
+        fake_used = np.roll(fake, shift, axis=1) if shift else fake
+        union = _box_mask(box=(20, 76, 18, 78)) > 127
+        rng_m = np.random.default_rng(100 + f)
+        m0e = union & (rng_m.random(HW) > 0.25)  # m0e lốm đốm như union & dm
+        M, p = pp.soft_mask(m0e, union, np.random.default_rng(200 + f), cfg, s)
+        # Ép r về {0.75, 1.0} để chắc chắn qua filter_aug
+        r = 0.75 if f % 2 == 0 else 1.0
+        M = M * (r / max(p["r"], 1e-6))
+        rel = f"aug/train/rep/DF/000/{f:05d}.jpg"
+        mrel = f"aug/train/masks/rep_DF/000/{f:05d}.png"
+        pp.save_img(ff / rel, pp.paste(real, fake_used, M), 95)
+        pp.save_mask(ff / mrel, m0e.astype(np.uint8) * 255)
+        aug.append({"path": rel, "mask_path": mrel, "kind": "rep", "label": 1, "tid": "000", "video_id": "000",
+                    "frame_idx": f, "method": "DF", "r": r, "blur1_k": p["blur1_k"], "blur2_k": p["blur2_k"],
+                    "blur2_sigma": p["blur2_sigma"], "mask_frac_final": float(np.mean(M > 0.5 * r)),
+                    "w": HW[1], "h": HW[0], "jpeg_q": 95})
+    pd.DataFrame(raw).to_parquet(ff / "manifest_raw.parquet", index=False)
+    pd.DataFrame(aug).to_parquet(ff / "manifest_aug.parquet", index=False)
+    return tmp_path
+
+
+def test_check_reconstructs_soft_mask_passes_exact_and_catches_shift(tmp_path):
+    ok = _make_soft_root(tmp_path / "ok", shift=0)
+    res = rb.check_source(ok)
+    assert res["mean_abs_diff"] < 1.5 and res["region_diff"] < 0.25 * res["region_control"]
+    shifted = _make_soft_root(tmp_path / "shifted", shift=2)
+    with pytest.raises(SystemExit):
+        rb.check_source(shifted)

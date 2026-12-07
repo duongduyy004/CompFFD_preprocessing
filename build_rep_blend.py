@@ -13,7 +13,8 @@ mask nhị phân từ `mask_path` (> 127).
 Đầu ra (--write): ffpp/aug_blend/train/{rep (PNG, không nén lại),masks}/...,
 ffpp/manifest_aug_blend.parquet (+ soft, weight, target), ffpp/drops_blend.parquet, ffpp/rep_blend_report.json.
 
-`--check` dán lại bằng mask cứng và so với ảnh rep hiện có; lệch TB >= 3 mức xám hoặc vùng mask không khớp thì dừng.
+`--check` tái dựng mask mềm từ `mask_path` + tham số trong `manifest_aug` (lùi về mask cứng nếu thiếu cột) rồi dán lại
+so với ảnh rep hiện có; lệch TB >= 3 mức xám hoặc vùng mask không khớp thì dừng.
 """
 from __future__ import annotations
 
@@ -295,14 +296,66 @@ def _write_parquet(df: pd.DataFrame, path: Path) -> None:
     os.replace(tmp, path)
 
 
+def _eye_dist_ref(ff: Path) -> float:
+    pp_json = ff / "params.json"
+    if pp_json.exists():
+        val = json.loads(pp_json.read_text(encoding="utf-8")).get("config", {}).get("eye_dist_ref")
+        if val is not None and float(val) > 0:
+            return float(val)
+    return 66.07
+
+
+def _reconstruct_soft_mask(mask_bin: np.ndarray, row, rr, eye_dist_ref: float = 66.07) -> np.ndarray:
+    """Tái dựng mask mềm M của `preprocess_ffpp.soft_mask` từ `m0e` (`mask_path`) và các tham số đã lưu trong
+    `manifest_aug` (`blur1_k`, `blur2_k`, `blur2_sigma`, `r`) + `eye_dist` của frame real.
+    Do `region_union` không lưu trên đĩa, bước kẹp dùng `_dil(m0e, kc // 2)` thay thế để tránh `_fill_holes`
+    lấp các bộ phận không được chọn. Thiếu cột `blur*` (dữ liệu test tổng hợp dán cứng) -> lùi về mask cứng × r."""
+    m = np.asarray(mask_bin, dtype=bool)
+    r = float(getattr(row, "r", 1.0))
+    vals = [getattr(row, c, None) for c in ("blur1_k", "blur2_k", "blur2_sigma")]
+    if any(v is None or pd.isna(v) for v in vals):
+        return m.astype(np.float32) * r
+    k1, k2, sig = int(vals[0]), int(vals[1]), float(vals[2])
+    if k1 < 1 or k2 < 1 or not np.isfinite(sig):
+        return m.astype(np.float32) * r
+    k1 = k1 if k1 % 2 == 1 else k1 + 1
+    k2 = k2 if k2 % 2 == 1 else k2 + 1
+    eye = getattr(rr, "eye_dist", None)
+    s = float(eye) / eye_dist_ref if eye is not None and pd.notna(eye) and float(eye) > 0 else 1.0
+    kc = pp.odd_scaled(13, s)
+    solid = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_CLOSE,
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
+    solid = pp._fill_holes(solid.astype(bool)) & pp._dil(m, kc // 2)
+    n, cc = cv2.connectedComponents(solid.astype(np.uint8), connectivity=8)
+    areas = np.bincount(cc.ravel(), minlength=n)[1:]
+    if areas.size == 0:
+        return np.zeros(solid.shape, np.float32)
+    floor = max(round(20 * s ** 2), 0.1 * areas.max())
+    solid = np.isin(cc, np.flatnonzero(areas >= floor) + 1)
+    ker1 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k1, k1))
+    n, cc = cv2.connectedComponents(solid.astype(np.uint8), connectivity=8)
+    M = np.zeros(solid.shape, np.float32)
+    for i in range(1, n):
+        sc = (cc == i).astype(np.uint8)
+        ec = cv2.erode(sc, ker1)
+        core_c = ec if ec.any() else sc
+        Mc = cv2.GaussianBlur(core_c.astype(np.float32), (k2, k2), sig)
+        mx = float(Mc.max())
+        if mx > 0:
+            M = np.maximum(M, Mc / mx)
+    return (M * r).astype(np.float32)
+
+
 def check_source(root, n: int = 32, thr: float = CHECK_MAX_DIFF, max_ratio: float = 0.5,
                  video_root: Path | None = None) -> dict:
-    """Dán lại real+fake bằng mask CỨNG, so với ảnh rep hiện có. Hai điều kiện, thất bại -> SystemExit:
+    """Dán lại real+fake bằng mask mềm tái dựng (từ `m0e` + `blur1_k`/`blur2_k`/`blur2_sigma`/`r`; lùi về mask cứng
+    nếu thiếu cột), so với ảnh rep hiện có. Hai điều kiện, thất bại -> SystemExit:
     (1) lệch tuyệt đối TB trên cả ảnh < thr mức xám; (2) trong vùng mask (giãn 5 px), lệch của bản dán lại
     phải nhỏ hơn max_ratio lần lệch đối chứng |real - rep| cùng vùng."""
     ff, kept, _ = _rep_rows(root)
     vroot = _resolve_video_root(ff, video_root)
     lookup = _RawLookup(ff, vroot)
+    eye_ref = _eye_dist_ref(ff)
     pick = kept.iloc[np.unique(np.linspace(0, len(kept) - 1, min(n, len(kept))).astype(int))]
     pick_rows = list(pick.itertuples())
     fake_crops = lookup.load_fake_crops(ff, pick_rows)
@@ -316,7 +369,8 @@ def check_source(root, n: int = 32, thr: float = CHECK_MAX_DIFF, max_ratio: floa
             raise SystemExit(f"--check: kích thước khác nhau real {real.shape}, fake {fake.shape}, rep {rep.shape} "
                              f"({row.path}): crop fake không khớp nguồn của rep. Dừng.")
         mask = _imread_gray(ff / row.mask_path) > 127
-        pasted = pp.paste(real, fake, mask.astype(np.float32)).astype(np.float32)
+        M = _reconstruct_soft_mask(mask, row, rr, eye_dist_ref=eye_ref)
+        pasted = pp.paste(real, fake, M).astype(np.float32)
         reg = cv2.dilate(mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
         d_new, d_old = np.abs(pasted - rep.astype(np.float32)), np.abs(real.astype(np.float32) - rep.astype(np.float32))
         whole.append(float(d_new.mean()))
