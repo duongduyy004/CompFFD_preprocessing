@@ -108,12 +108,59 @@ def _rep_rows(root: Path):
     kept, fs = filter_aug(aug)
     return ff, kept, fs
 
+def _resolve_video_root(ff: Path, video_root: Path | None) -> Path | None:
+    if video_root is not None:
+        if not Path(video_root).is_dir():
+            raise FileNotFoundError(f"Không thấy thư mục video gốc: {video_root}")
+        return Path(video_root)
+    pp_json = ff / "params.json"
+    if pp_json.exists():
+        dr = json.loads(pp_json.read_text(encoding="utf-8")).get("config", {}).get("data_root")
+        if dr and Path(dr).is_dir():
+            return Path(dr)
+    return None
+
+def _load_fake_crops(ff: Path, idx: dict, rows, video_root: Path | None) -> dict[tuple[str, str, int], np.ndarray]:
+    """Lấy crop fake đúng hộp của real (dịch dx) từ video gốc; fallback về ảnh raw nếu chạy test tổng hợp."""
+    if video_root is None:
+        out = {}
+        for row in rows:
+            kf = (str(row.method), str(row.tid), int(row.frame_idx))
+            if kf not in idx:
+                raise ValueError(f"Thiếu frame raw nguồn {kf} cho rep {row.path}")
+            out[kf] = _imread(ff / idx[kf].path)
+        return out
+
+    by_vid: dict[tuple[str, str], dict[int, tuple[int, int, int, int]]] = {}
+    key_map: dict[tuple[str, str, int], tuple[str, str, int]] = {}
+    for row in rows:
+        kr = ("real", str(row.tid), int(row.frame_idx))
+        kf = (str(row.method), str(row.tid), int(row.frame_idx))
+        for k in (kr, kf):
+            if k not in idx:
+                raise ValueError(f"Thiếu frame raw nguồn {k} cho rep {row.path}")
+        rr, rf = idx[kr], idx[kf]
+        dx = pp.align_dx((int(rr.src_w), int(rr.src_h)), (int(rf.src_w), int(rf.src_h)))
+        if dx is None:
+            raise ValueError(f"Khác chiều cao src_h giữa real và {row.method} tại {row.path}")
+        rbox = (int(rr.crop_x0), int(rr.crop_y0), int(rr.crop_x1), int(rr.crop_y1))
+        fbox = pp._fake_box(rbox, (0, rbox[2] - rbox[0]), dx)
+        vid_key = (str(row.method), str(rf.video_id))
+        by_vid.setdefault(vid_key, {})[int(row.frame_idx)] = fbox
+        key_map[(str(row.method), str(rf.video_id), int(row.frame_idx))] = kf
+
+    out = {}
+    for (method, vid), crop_map in by_vid.items():
+        mp4 = Path(video_root) / pp.METHOD_DIRS[method] / f"{vid}.mp4"
+        frames = pp.read_frames(mp4, sorted(crop_map), crop=crop_map)
+        for f_idx, fr in frames.items():
+            out[key_map[(method, vid, f_idx)]] = fr
+    return out
 
 def _raw_index(ff: Path) -> dict:
     raw = pd.read_parquet(ff / "manifest_raw.parquet")
     raw = raw[raw.split == "train"]
-    idx = {(str(r.method), str(r.tid), int(r.frame_idx)): r.path for r in raw.itertuples()}
-    return idx
+    return {(str(r.method), str(r.tid), int(r.frame_idx)): r for r in raw.itertuples()}
 
 
 def _sources(idx: dict, row) -> tuple[str, str]:
