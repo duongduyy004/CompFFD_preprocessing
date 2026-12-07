@@ -2,19 +2,18 @@
 color matching + ghép mềm/Poisson thay vì paste cứng, kèm mask mềm (GT cho Arm 3) và nhãn/trọng số mềm.
 
 Tiến trình (chạy từ preprocessing/, trong venv preprocessing):
-    python build_rep_blend.py <out_root> --check          # kiểm giả thiết nguồn fake, rồi dừng
+    python build_rep_blend.py <out_root> --check [--video-root <ffpp_raw_dir>]
     python build_rep_blend.py <out_root>                  # dry-run: chỉ đếm, không ghi gì
-    python build_rep_blend.py <out_root> --write [--seed 0]
+    python build_rep_blend.py <out_root> --write [--seed 0] [--video-root <ffpp_raw_dir>]
 
 Đầu vào: dòng rep của `ffpp/manifest_aug.parquet` SAU `ffd.data.augfilter.filter_aug` (cùng tập với Arm 0; import từ
-detector, không viết lại). Với mỗi dòng: real = frame raw `method == "real"` cùng (tid, frame_idx); fake = frame raw
-`method == row.method` cùng (tid, frame_idx); mask nhị phân từ `mask_path` (> 127).
-Đầu ra (--write): ffpp/aug_blend/train/{rep (PNG, không nén lại),masks}/..., ffpp/manifest_aug_blend.parquet (+ soft, weight, target),
-ffpp/drops_blend.parquet, ffpp/rep_blend_report.json.
+detector, không viết lại). Với mỗi dòng: real = frame raw `method == "real"` cùng (tid, frame_idx); fake = crop từ
+video `.mp4` gốc của method (căn theo hộp của real + dịch ngang `align_dx`, giống `preprocess_ffpp.build_aug_target`);
+mask nhị phân từ `mask_path` (> 127).
+Đầu ra (--write): ffpp/aug_blend/train/{rep (PNG, không nén lại),masks}/...,
+ffpp/manifest_aug_blend.parquet (+ soft, weight, target), ffpp/drops_blend.parquet, ffpp/rep_blend_report.json.
 
-Giả thiết CHƯA kiểm trên dữ liệu thật: crop fake dùng để dán rep (có dịch `dxs` theo lag) ≈ frame raw cùng
-(method, tid, frame_idx). `--check` dán lại bằng mask cứng và so với ảnh rep hiện có; lệch TB >= 3 mức xám thì dừng.
-Trạng thái: chưa chạy trên dữ liệu thật (chỉ test với dữ liệu tổng hợp MINH HỌA).
+`--check` dán lại bằng mask cứng và so với ảnh rep hiện có; lệch TB >= 3 mức xám hoặc vùng mask không khớp thì dừng.
 """
 from __future__ import annotations
 
@@ -108,38 +107,57 @@ def _rep_rows(root: Path):
     kept, fs = filter_aug(aug)
     return ff, kept, fs
 
+
 def _resolve_video_root(ff: Path, video_root: Path | None) -> Path | None:
     if video_root is not None:
-        if not Path(video_root).is_dir():
-            raise FileNotFoundError(f"Không thấy thư mục video gốc: {video_root}")
-        return Path(video_root)
+        vr = Path(video_root)
+        if not vr.is_dir():
+            raise FileNotFoundError(f"Không thấy thư mục video gốc: {vr}")
+        return vr
     pp_json = ff / "params.json"
     if pp_json.exists():
         dr = json.loads(pp_json.read_text(encoding="utf-8")).get("config", {}).get("data_root")
-        if dr and Path(dr).is_dir():
-            return Path(dr)
+        if dr:
+            vr = Path(dr)
+            if not vr.is_dir():
+                raise FileNotFoundError(f"Không thấy thư mục video gốc ghi trong params.json ({vr}); "
+                                        "truyền --video-root <đường_dẫn_FF++_gốc>")
+            return vr
     return None
 
+
+def _raw_index(ff: Path) -> dict:
+    raw = pd.read_parquet(ff / "manifest_raw.parquet")
+    raw = raw[raw.split == "train"]
+    return {(str(r.method), str(r.tid), int(r.frame_idx)): r for r in raw.itertuples()}
+
+
+def _has_sources(idx: dict, row) -> bool:
+    return ("real", str(row.tid), int(row.frame_idx)) in idx and (str(row.method), str(row.tid), int(row.frame_idx)) in idx
+
+
+def _require_sources(idx: dict, row):
+    kr, kf = ("real", str(row.tid), int(row.frame_idx)), (str(row.method), str(row.tid), int(row.frame_idx))
+    for k in (kr, kf):
+        if k not in idx:
+            raise ValueError(f"Thiếu frame raw nguồn {k} cho rep {row.path}")
+    return idx[kr], idx[kf]
+
+
 def _load_fake_crops(ff: Path, idx: dict, rows, video_root: Path | None) -> dict[tuple[str, str, int], np.ndarray]:
-    """Lấy crop fake đúng hộp của real (dịch dx) từ video gốc; fallback về ảnh raw nếu chạy test tổng hợp."""
+    """Lấy crop fake đúng hộp của real (dịch ngang `align_dx`) từ video gốc; fallback về ảnh raw khi chạy test."""
     if video_root is None:
         out = {}
         for row in rows:
-            kf = (str(row.method), str(row.tid), int(row.frame_idx))
-            if kf not in idx:
-                raise ValueError(f"Thiếu frame raw nguồn {kf} cho rep {row.path}")
-            out[kf] = _imread(ff / idx[kf].path)
+            _, rf = _require_sources(idx, row)
+            out[(str(row.method), str(row.tid), int(row.frame_idx))] = _imread(ff / rf.path)
         return out
 
     by_vid: dict[tuple[str, str], dict[int, tuple[int, int, int, int]]] = {}
     key_map: dict[tuple[str, str, int], tuple[str, str, int]] = {}
     for row in rows:
-        kr = ("real", str(row.tid), int(row.frame_idx))
+        rr, rf = _require_sources(idx, row)
         kf = (str(row.method), str(row.tid), int(row.frame_idx))
-        for k in (kr, kf):
-            if k not in idx:
-                raise ValueError(f"Thiếu frame raw nguồn {k} cho rep {row.path}")
-        rr, rf = idx[kr], idx[kf]
         dx = pp.align_dx((int(rr.src_w), int(rr.src_h)), (int(rf.src_w), int(rf.src_h)))
         if dx is None:
             raise ValueError(f"Khác chiều cao src_h giữa real và {row.method} tại {row.path}")
@@ -157,23 +175,6 @@ def _load_fake_crops(ff: Path, idx: dict, rows, video_root: Path | None) -> dict
             out[key_map[(method, vid, f_idx)]] = fr
     return out
 
-def _raw_index(ff: Path) -> dict:
-    raw = pd.read_parquet(ff / "manifest_raw.parquet")
-    raw = raw[raw.split == "train"]
-    return {(str(r.method), str(r.tid), int(r.frame_idx)): r for r in raw.itertuples()}
-
-
-def _sources(idx: dict, row) -> tuple[str, str]:
-    kr, kf = ("real", str(row.tid), int(row.frame_idx)), (str(row.method), str(row.tid), int(row.frame_idx))
-    for k in (kr, kf):
-        if k not in idx:
-            raise ValueError(f"Thiếu frame raw nguồn {k} cho rep {row.path}")
-    return idx[kr], idx[kf]
-
-
-def _has_sources(idx: dict, row) -> bool:
-    return ("real", str(row.tid), int(row.frame_idx)) in idx and (str(row.method), str(row.tid), int(row.frame_idx)) in idx
-
 
 def _blend_path(p: str, png: bool = False) -> str:
     if not p.startswith("aug/"):
@@ -182,7 +183,7 @@ def _blend_path(p: str, png: bool = False) -> str:
     return str(Path(q).with_suffix(".png").as_posix()) if png else q
 
 
-def build(root, write: bool = False, seed: int = 0) -> dict:
+def build(root, write: bool = False, seed: int = 0, video_root: Path | None = None) -> dict:
     """Dựng rep_blend. write=False: chỉ đếm (đọc mask để đếm `small_area`, không ghi gì). Trả báo cáo
     {n_rep_before_filter, tau_m, n_rep, n_rep_before_blend_drop, n_rep_after_blend_drop, drops}."""
     ff, kept, fs = _rep_rows(root)
@@ -192,11 +193,11 @@ def build(root, write: bool = False, seed: int = 0) -> dict:
         raise ValueError(f"Thiếu frame raw nguồn cho {len(missing)} rep (ví dụ {[m.path for m in missing[:5]]}); "
                          "chạy dry-run để xem báo cáo, sửa manifest_raw rồi chạy lại")
     miss_paths = {m.path for m in missing}
-    out, drops, soft_count = [], [], 0
+    out, drops = [], []
     for row in kept.itertuples():
         if row.path in miss_paths:
             continue  # chỉ xảy ra ở dry-run (write=True đã raise ở trên)
-        real_p, fake_p = _sources(idx, row)
+        _require_sources(idx, row)
         mask = _imread_gray(ff / row.mask_path) > 127
         if mask.mean() < MIN_AREA:
             drops.append({"path": row.path, "tid": row.tid, "video_id": row.video_id, "frame_idx": row.frame_idx,
@@ -204,13 +205,21 @@ def build(root, write: bool = False, seed: int = 0) -> dict:
             continue
         rng = np.random.default_rng(pp.item_seed(seed, row.path))
         use_clone, soft = bool(rng.random() < P_CLONE), bool(rng.random() < P_SOFT)
-        rec = {"row": row, "soft": soft}
-        if write:
-            img, sm = blend(_imread(ff / real_p), _imread(ff / fake_p), mask, rng, use_clone=use_clone)
+        out.append({"row": row, "soft": soft, "use_clone": use_clone, "rng": rng})
+
+    if write:
+        vroot = _resolve_video_root(ff, video_root)
+        fake_crops = _load_fake_crops(ff, idx, [r["row"] for r in out], vroot)
+        for rec in out:
+            row = rec["row"]
+            rr = idx[("real", str(row.tid), int(row.frame_idx))]
+            fake_img = fake_crops[(str(row.method), str(row.tid), int(row.frame_idx))]
+            mask = _imread_gray(ff / row.mask_path) > 127
+            img, sm = blend(_imread(ff / rr.path), fake_img, mask, rec["rng"], use_clone=rec["use_clone"])
             # PNG lossless: crop raw đã nén JPEG một lần; lưu JPEG nữa là nén lần hai (rep Arm 0 chỉ nén một lần)
             pp._atomic_imwrite(ff / _blend_path(row.path, png=True), img, [cv2.IMWRITE_PNG_COMPRESSION, 3])
             pp.save_mask(ff / _blend_path(row.mask_path), np.round(sm * 255).astype(np.uint8))
-        out.append(rec)
+
     reasons: dict = {}
     for d in drops:
         reasons[d["reason"]] = reasons.get(d["reason"], 0) + 1
@@ -221,8 +230,8 @@ def build(root, write: bool = False, seed: int = 0) -> dict:
     if not write:  # chỉ dry-run mới có thể có nguồn thiếu (write=True đã raise)
         report["missing_sources"] = len(missing)
         report["missing_examples"] = [m.path for m in missing[:5]]
-    if not write:
         return report
+
     keep_idx = {(r["row"].tid, r["row"].frame_idx, r["row"].method): r["soft"] for r in out}
     man = kept[[(t, f, m) in keep_idx for t, f, m in zip(kept.tid, kept.frame_idx, kept.method)]].copy()
     man["soft"] = [keep_idx[(t, f, m)] for t, f, m in zip(man.tid, man.frame_idx, man.method)]
@@ -230,6 +239,7 @@ def build(root, write: bool = False, seed: int = 0) -> dict:
     man["target"] = np.where(man.soft, 0.85, 0.9)
     man["path"] = man.path.map(lambda p: _blend_path(p, png=True))
     man["mask_path"] = man.mask_path.map(_blend_path)
+    man["jpeg_q"] = 0
     _write_parquet(pd.DataFrame(drops, columns=["path", "tid", "video_id", "frame_idx", "method", "reason"]),
                    ff / "drops_blend.parquet")
     _write_parquet(man.reset_index(drop=True), ff / "manifest_aug_blend.parquet")  # ghi sau cùng
@@ -245,22 +255,26 @@ def _write_parquet(df: pd.DataFrame, path: Path) -> None:
     os.replace(tmp, path)
 
 
-def check_source(root, n: int = 32, thr: float = CHECK_MAX_DIFF, max_ratio: float = 0.5) -> dict:
-    """Dán lại real+fake raw bằng mask CỨNG, so với ảnh rep hiện có. Hai điều kiện, thất bại -> SystemExit:
-    (1) lệch tuyệt đối TB trên cả ảnh < thr mức xám (yêu cầu gốc); (2) trong vùng mask (giãn 5 px), lệch của bản dán lại
-    phải nhỏ hơn max_ratio lần lệch đối chứng |real - rep| cùng vùng, vì số đo (1) bị pha loãng bởi phần ngoài mask
-    (cùng frame real) nên không phát hiện crop fake lệch vài px. Kích thước raw fake khác raw real -> lỗi (không resize:
-    resize sẽ che dấu hiệu lệch)."""
+def check_source(root, n: int = 32, thr: float = CHECK_MAX_DIFF, max_ratio: float = 0.5,
+                 video_root: Path | None = None) -> dict:
+    """Dán lại real+fake bằng mask CỨNG, so với ảnh rep hiện có. Hai điều kiện, thất bại -> SystemExit:
+    (1) lệch tuyệt đối TB trên cả ảnh < thr mức xám; (2) trong vùng mask (giãn 5 px), lệch của bản dán lại
+    phải nhỏ hơn max_ratio lần lệch đối chứng |real - rep| cùng vùng."""
     ff, kept, _ = _rep_rows(root)
     idx = _raw_index(ff)
+    vroot = _resolve_video_root(ff, video_root)
     pick = kept.iloc[np.unique(np.linspace(0, len(kept) - 1, min(n, len(kept))).astype(int))]
+    pick_rows = list(pick.itertuples())
+    fake_crops = _load_fake_crops(ff, idx, pick_rows, vroot)
     whole, region, control = [], [], []
-    for row in pick.itertuples():
-        real_p, fake_p = _sources(idx, row)
-        real, fake, rep = _imread(ff / real_p), _imread(ff / fake_p), _imread(ff / row.path)
+    for row in pick_rows:
+        rr, _ = _require_sources(idx, row)
+        real = _imread(ff / rr.path)
+        fake = fake_crops[(str(row.method), str(row.tid), int(row.frame_idx))]
+        rep = _imread(ff / row.path)
         if not (fake.shape == real.shape == rep.shape):
             raise SystemExit(f"--check: kích thước khác nhau real {real.shape}, fake {fake.shape}, rep {rep.shape} "
-                             f"({row.path}): crop fake raw không khớp nguồn của rep. Dừng.")
+                             f"({row.path}): crop fake không khớp nguồn của rep. Dừng.")
         mask = _imread_gray(ff / row.mask_path) > 127
         pasted = pp.paste(real, fake, mask.astype(np.float32)).astype(np.float32)
         reg = cv2.dilate(mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
@@ -272,7 +286,7 @@ def check_source(root, n: int = 32, thr: float = CHECK_MAX_DIFF, max_ratio: floa
            "region_diff": float(np.mean(region)), "region_control": float(np.mean(control))}
     if res["mean_abs_diff"] >= thr or res["region_diff"] >= max_ratio * res["region_control"]:
         raise SystemExit(f"--check: bản dán lại không giải thích được rep (cả ảnh {res['mean_abs_diff']:.2f} mức xám, "
-                         f"vùng mask {res['region_diff']:.2f} vs đối chứng {res['region_control']:.2f}): crop fake raw "
+                         f"vùng mask {res['region_diff']:.2f} vs đối chứng {res['region_control']:.2f}): crop fake "
                          f"KHÔNG khớp nguồn của rep (giả thiết sai). Dừng, không blend. {res}")
     return res
 
@@ -284,12 +298,14 @@ def main(argv=None) -> int:
     ap.add_argument("--check", action="store_true", help="kiểm giả thiết nguồn fake; không kèm --write thì dừng sau đó")
     ap.add_argument("--no-check", action="store_true", help="--write bỏ qua check (chỉ khi đã biết nguồn lệch và chấp nhận)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--video-root", type=Path, default=None,
+                    help="thư mục video FF++ gốc (mặc định đọc từ ffpp/params.json -> config.data_root)")
     a = ap.parse_args(argv)
     if a.check or (a.write and not a.no_check):  # --write luôn kiểm trước, trừ khi --no-check
-        print(json.dumps(check_source(a.root), indent=2))
+        print(json.dumps(check_source(a.root, video_root=a.video_root), indent=2))
         if not a.write:
             return 0
-    print(json.dumps(build(a.root, write=a.write, seed=a.seed), ensure_ascii=False, indent=2))
+    print(json.dumps(build(a.root, write=a.write, seed=a.seed, video_root=a.video_root), ensure_ascii=False, indent=2))
     return 0
 
 
