@@ -126,54 +126,94 @@ def _resolve_video_root(ff: Path, video_root: Path | None) -> Path | None:
     return None
 
 
-def _raw_index(ff: Path) -> dict:
-    raw = pd.read_parquet(ff / "manifest_raw.parquet")
-    raw = raw[raw.split == "train"]
-    return {(str(r.method), str(r.tid), int(r.frame_idx)): r for r in raw.itertuples()}
+class _RawLookup:
+    """Tra cứu nguồn real (theo frame) và video fake (theo cặp (method, tid)) từ manifest_raw + video_root."""
 
+    def __init__(self, ff: Path, video_root: Path | None):
+        raw = pd.read_parquet(ff / "manifest_raw.parquet")
+        raw = raw[raw.split == "train"]
+        self.video_root = video_root
+        self.by_frame = {(str(r.method), str(r.tid), int(r.frame_idx)): r for r in raw.itertuples()}
+        self.fake_vid: dict[tuple[str, str], tuple[str, tuple[int, int] | None]] = {}
+        for r in raw[raw.method != "real"].itertuples():
+            k = (str(r.method), str(r.tid))
+            if k not in self.fake_vid:
+                sz = (int(r.src_w), int(r.src_h)) if hasattr(r, "src_w") and pd.notna(r.src_w) else None
+                self.fake_vid[k] = (str(r.video_id), sz)
+        self._resolved: dict[tuple[str, str], tuple[Path, tuple[int, int]] | None] = {}
 
-def _has_sources(idx: dict, row) -> bool:
-    return ("real", str(row.tid), int(row.frame_idx)) in idx and (str(row.method), str(row.tid), int(row.frame_idx)) in idx
+    def _resolve_fake(self, method: str, tid: str) -> tuple[Path, tuple[int, int]] | None:
+        assert self.video_root is not None
+        k = (method, tid)
+        if k in self._resolved:
+            return self._resolved[k]
+        if k in self.fake_vid:
+            vid, sz = self.fake_vid[k]
+            mp4 = self.video_root / pp.METHOD_DIRS[method] / f"{vid}.mp4"
+            if not mp4.is_file():
+                self._resolved[k] = None
+                return None
+            if sz is None:
+                sz = pp.frame_size(mp4)
+            self._resolved[k] = (mp4, sz)
+            return self._resolved[k]
+        # Trường hợp video fake bị loại khỏi manifest_raw (< min_keep frame) nhưng build_aug_target vẫn dùng
+        mdir = self.video_root / pp.METHOD_DIRS[method]
+        matches = [p for p in sorted(mdir.glob(f"{tid}_*.mp4")) if p.stem.partition("_")[0] == tid]
+        if len(matches) != 1:
+            self._resolved[k] = None
+            return None
+        mp4 = matches[0]
+        self._resolved[k] = (mp4, pp.frame_size(mp4))
+        return self._resolved[k]
 
+    def has_sources(self, row) -> bool:
+        if ("real", str(row.tid), int(row.frame_idx)) not in self.by_frame:
+            return False
+        if self.video_root is None:
+            return (str(row.method), str(row.tid), int(row.frame_idx)) in self.by_frame
+        return self._resolve_fake(str(row.method), str(row.tid)) is not None
 
-def _require_sources(idx: dict, row):
-    kr, kf = ("real", str(row.tid), int(row.frame_idx)), (str(row.method), str(row.tid), int(row.frame_idx))
-    for k in (kr, kf):
-        if k not in idx:
-            raise ValueError(f"Thiếu frame raw nguồn {k} cho rep {row.path}")
-    return idx[kr], idx[kf]
+    def require_real(self, row):
+        kr = ("real", str(row.tid), int(row.frame_idx))
+        if kr not in self.by_frame:
+            raise ValueError(f"Thiếu frame raw nguồn {kr} cho rep {row.path}")
+        return self.by_frame[kr]
 
+    def load_fake_crops(self, ff: Path, rows) -> dict[tuple[str, str, int], np.ndarray]:
+        """Lấy crop fake đúng hộp của real (dịch ngang `align_dx`) từ video gốc; fallback về ảnh raw khi test."""
+        if self.video_root is None:
+            out = {}
+            for row in rows:
+                kf = (str(row.method), str(row.tid), int(row.frame_idx))
+                if kf not in self.by_frame:
+                    raise ValueError(f"Thiếu frame raw nguồn {kf} cho rep {row.path}")
+                out[kf] = _imread(ff / self.by_frame[kf].path)
+            return out
 
-def _load_fake_crops(ff: Path, idx: dict, rows, video_root: Path | None) -> dict[tuple[str, str, int], np.ndarray]:
-    """Lấy crop fake đúng hộp của real (dịch ngang `align_dx`) từ video gốc; fallback về ảnh raw khi chạy test."""
-    if video_root is None:
-        out = {}
+        by_mp4: dict[Path, dict[int, tuple[int, int, int, int]]] = {}
+        key_map: dict[tuple[Path, int], tuple[str, str, int]] = {}
         for row in rows:
-            _, rf = _require_sources(idx, row)
-            out[(str(row.method), str(row.tid), int(row.frame_idx))] = _imread(ff / rf.path)
+            rr = self.require_real(row)
+            method, tid, f_idx = str(row.method), str(row.tid), int(row.frame_idx)
+            resolved = self._resolve_fake(method, tid)
+            if resolved is None:
+                raise ValueError(f"Thiếu video fake nguồn cho ({method!r}, {tid!r}) tại rep {row.path}")
+            mp4, fake_sz = resolved
+            dx = pp.align_dx((int(rr.src_w), int(rr.src_h)), fake_sz)
+            if dx is None:
+                raise ValueError(f"Khác chiều cao src_h giữa real và {method} tại {row.path}")
+            rbox = (int(rr.crop_x0), int(rr.crop_y0), int(rr.crop_x1), int(rr.crop_y1))
+            fbox = pp._fake_box(rbox, (0, rbox[2] - rbox[0]), dx)
+            by_mp4.setdefault(mp4, {})[f_idx] = fbox
+            key_map[(mp4, f_idx)] = (method, tid, f_idx)
+
+        out = {}
+        for mp4, crop_map in by_mp4.items():
+            frames = pp.read_frames(mp4, sorted(crop_map), crop=crop_map)
+            for f_idx, fr in frames.items():
+                out[key_map[(mp4, f_idx)]] = fr
         return out
-
-    by_vid: dict[tuple[str, str], dict[int, tuple[int, int, int, int]]] = {}
-    key_map: dict[tuple[str, str, int], tuple[str, str, int]] = {}
-    for row in rows:
-        rr, rf = _require_sources(idx, row)
-        kf = (str(row.method), str(row.tid), int(row.frame_idx))
-        dx = pp.align_dx((int(rr.src_w), int(rr.src_h)), (int(rf.src_w), int(rf.src_h)))
-        if dx is None:
-            raise ValueError(f"Khác chiều cao src_h giữa real và {row.method} tại {row.path}")
-        rbox = (int(rr.crop_x0), int(rr.crop_y0), int(rr.crop_x1), int(rr.crop_y1))
-        fbox = pp._fake_box(rbox, (0, rbox[2] - rbox[0]), dx)
-        vid_key = (str(row.method), str(rf.video_id))
-        by_vid.setdefault(vid_key, {})[int(row.frame_idx)] = fbox
-        key_map[(str(row.method), str(rf.video_id), int(row.frame_idx))] = kf
-
-    out = {}
-    for (method, vid), crop_map in by_vid.items():
-        mp4 = Path(video_root) / pp.METHOD_DIRS[method] / f"{vid}.mp4"
-        frames = pp.read_frames(mp4, sorted(crop_map), crop=crop_map)
-        for f_idx, fr in frames.items():
-            out[key_map[(method, vid, f_idx)]] = fr
-    return out
 
 
 def _blend_path(p: str, png: bool = False) -> str:
@@ -187,17 +227,18 @@ def build(root, write: bool = False, seed: int = 0, video_root: Path | None = No
     """Dựng rep_blend. write=False: chỉ đếm (đọc mask để đếm `small_area`, không ghi gì). Trả báo cáo
     {n_rep_before_filter, tau_m, n_rep, n_rep_before_blend_drop, n_rep_after_blend_drop, drops}."""
     ff, kept, fs = _rep_rows(root)
-    idx = _raw_index(ff)
-    missing = [r for r in kept.itertuples() if not _has_sources(idx, r)]  # đếm HẾT trước, kể cả dry-run
+    vroot = _resolve_video_root(ff, video_root)
+    lookup = _RawLookup(ff, vroot)
+    missing = [r for r in kept.itertuples() if not lookup.has_sources(r)]  # đếm HẾT trước, kể cả dry-run
     if missing and write:  # thiếu nguồn -> lỗi rõ kèm tổng số, không bỏ lặng lẽ
-        raise ValueError(f"Thiếu frame raw nguồn cho {len(missing)} rep (ví dụ {[m.path for m in missing[:5]]}); "
-                         "chạy dry-run để xem báo cáo, sửa manifest_raw rồi chạy lại")
+        raise ValueError(f"Thiếu nguồn cho {len(missing)} rep (ví dụ {[m.path for m in missing[:5]]}); "
+                         "chạy dry-run để xem báo cáo, kiểm tra manifest_raw / --video-root rồi chạy lại")
     miss_paths = {m.path for m in missing}
     out, drops = [], []
     for row in kept.itertuples():
         if row.path in miss_paths:
             continue  # chỉ xảy ra ở dry-run (write=True đã raise ở trên)
-        _require_sources(idx, row)
+        lookup.require_real(row)
         mask = _imread_gray(ff / row.mask_path) > 127
         if mask.mean() < MIN_AREA:
             drops.append({"path": row.path, "tid": row.tid, "video_id": row.video_id, "frame_idx": row.frame_idx,
@@ -208,11 +249,10 @@ def build(root, write: bool = False, seed: int = 0, video_root: Path | None = No
         out.append({"row": row, "soft": soft, "use_clone": use_clone, "rng": rng})
 
     if write:
-        vroot = _resolve_video_root(ff, video_root)
-        fake_crops = _load_fake_crops(ff, idx, [r["row"] for r in out], vroot)
+        fake_crops = lookup.load_fake_crops(ff, [r["row"] for r in out])
         for rec in out:
             row = rec["row"]
-            rr = idx[("real", str(row.tid), int(row.frame_idx))]
+            rr = lookup.require_real(row)
             fake_img = fake_crops[(str(row.method), str(row.tid), int(row.frame_idx))]
             mask = _imread_gray(ff / row.mask_path) > 127
             img, sm = blend(_imread(ff / rr.path), fake_img, mask, rec["rng"], use_clone=rec["use_clone"])
@@ -261,14 +301,14 @@ def check_source(root, n: int = 32, thr: float = CHECK_MAX_DIFF, max_ratio: floa
     (1) lệch tuyệt đối TB trên cả ảnh < thr mức xám; (2) trong vùng mask (giãn 5 px), lệch của bản dán lại
     phải nhỏ hơn max_ratio lần lệch đối chứng |real - rep| cùng vùng."""
     ff, kept, _ = _rep_rows(root)
-    idx = _raw_index(ff)
     vroot = _resolve_video_root(ff, video_root)
+    lookup = _RawLookup(ff, vroot)
     pick = kept.iloc[np.unique(np.linspace(0, len(kept) - 1, min(n, len(kept))).astype(int))]
     pick_rows = list(pick.itertuples())
-    fake_crops = _load_fake_crops(ff, idx, pick_rows, vroot)
+    fake_crops = lookup.load_fake_crops(ff, pick_rows)
     whole, region, control = [], [], []
     for row in pick_rows:
-        rr, _ = _require_sources(idx, row)
+        rr = lookup.require_real(row)
         real = _imread(ff / rr.path)
         fake = fake_crops[(str(row.method), str(row.tid), int(row.frame_idx))]
         rep = _imread(ff / row.path)
