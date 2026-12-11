@@ -1156,8 +1156,9 @@ def _aug_row(path, mask_path, tid, real, f, method, res, seed, jpeg_q) -> dict:
             "de_vis": float(res.get("de_vis", float("nan"))), "w": w, "h": h, "jpeg_q": jpeg_q}
 
 
-def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict, cfg: Config,
-                     parser: FaceParser, params: dict, out_dir: Path) -> tuple[list, list]:
+def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict | None, cfg: Config,
+                     parser: FaceParser, params: dict, out_dir: Path, *, eval_split: bool = False,
+                     crop_geo: dict | None = None, emit_frames=None) -> tuple[list, list]:
     """Nhánh tăng cường cho một target train (file chốt, bước 3-5). Trả (rows manifest_aug, drops).
 
     `keep`/`dets` của video real; `out_dir` là gốc dataset (out_root/ffpp). Mỗi video chỉ đọc một lượt tuần tự.
@@ -1165,9 +1166,18 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
 
     Ghi chú cột: `m0_frac` tính SAU erode. Frame có nền rỗng bị bỏ qua khi kiểm lag/misaligned.
     Lý do "no_usable_method" (U_f rỗng) là phần mở rộng được chấp nhận (R13).
+
+    Dùng cho bộ đánh giá rep_val/rep_test (`build_rep_eval.py`): `eval_split=True` cho phép split val/test (ghi vào
+    `aug/{split}/`, seed tag `rep_{split}`); `crop_geo` = {frame: ((x0, y0, x1, y1), eye_dist)} lấy từ manifest_raw
+    thay cho `dets`; `emit_frames` giới hạn các frame được ghi rep (kiểm lag/misaligned vẫn dùng toàn bộ `keep`).
     """
-    if real.split != "train":
-        raise GateError(f"build_aug_target chỉ chạy cho target thuộc train, nhận split={real.split!r} (tid={tid})")
+    allowed = ("val", "test") if eval_split else ("train",)
+    if real.split not in allowed:
+        raise GateError(f"build_aug_target chỉ chạy cho target thuộc {'/'.join(allowed)}, "
+                        f"nhận split={real.split!r} (tid={tid})")
+    if crop_geo is None and dets is None:
+        raise ValueError("build_aug_target cần `dets` hoặc `crop_geo`")
+    seed_tag = "rep" if real.split == "train" else f"rep_{real.split}"
     out_dir = Path(out_dir)
     keep = [int(f) for f in keep]
     methods = sorted(fakes)
@@ -1201,9 +1211,14 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
     W, H = frame_size(real.path)
     geo = {}
     for f in keep:
-        box = crop_box(dets[f].box, W, H, cfg)
+        if crop_geo is not None:
+            b, eye = crop_geo[f]
+            box = tuple(int(v) for v in b)
+            eye = float(eye)
+        else:
+            box = crop_box(dets[f].box, W, H, cfg)
+            eye = float(np.linalg.norm(np.asarray(dets[f].kps[1], float) - np.asarray(dets[f].kps[0], float)))
         cbox = ctx_box(box, W, H, cfg.ctx_scale)
-        eye = float(np.linalg.norm(np.asarray(dets[f].kps[1], float) - np.asarray(dets[f].kps[0], float)))
         geo[f] = (box, cbox, eye, scale_px(eye, cfg))
 
     # một lượt đọc mỗi video; real chỉ cần crop ngữ cảnh của chính các frame keep
@@ -1258,8 +1273,11 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
             drops.append(_adrop(real, -1, "video", "rep", "misaligned", m))
 
     # từng frame: rep cho mọi method dùng được
-    base = Path("aug") / "train"
+    base = Path("aug") / real.split
+    emit = set(int(x) for x in emit_frames) if emit_frames is not None else None
     for f in keep:
+        if emit is not None and f not in emit:
+            continue
         box, cbox, eye, s = geo[f]
         rc = _view(real_st, f, box)
         U = []
@@ -1280,7 +1298,7 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
         parse_real, pf, fc = parsed[0], dict(zip(U, parsed[1:])), dict(zip(U, fcrops))
 
         for m in U:
-            rr = np.random.default_rng(item_seed(tid, f, m, "rep"))
+            rr = np.random.default_rng(item_seed(tid, f, m, seed_tag))
             res = _build_mask(parse_real, pf[m], rc, fc[m], eye, s, rr, cfg, params, src_vis=True)
             if isinstance(res, str):
                 drops.append(_adrop(real, f, "frame", "rep", res, m))
@@ -1290,7 +1308,7 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, dets: dict,
             save_img(out_dir / rel, paste(rc, fc[m], res["M"]), cfg.jpeg_quality)
             save_mask(out_dir / mrel, res["m0e"].astype(np.uint8) * 255)
             rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), tid, real, f, m, res,
-                                 item_seed(tid, f, m, "rep"), cfg.jpeg_quality))
+                                 item_seed(tid, f, m, seed_tag), cfg.jpeg_quality))
     return rows, drops
 
 
