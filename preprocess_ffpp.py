@@ -54,6 +54,7 @@ class Config:
     out_root: Path
     splits_dir: Path
     celebdf_root: Path | None = None
+    celebdf_dirname: str = "celebdf"  # thư mục đầu ra Celeb-DF dưới out_root (--celebdf-keep-all dùng celebdf_full)
     methods: tuple = ("DF", "F2F", "FS", "NT", "FSh")
     device: str = "cuda"
     # extract
@@ -1358,7 +1359,7 @@ def _ffpp_dir(cfg: Config) -> Path:
 
 
 def _celeb_dir(cfg: Config) -> Path:
-    return Path(cfg.out_root) / "celebdf"
+    return Path(cfg.out_root) / cfg.celebdf_dirname
 
 
 def _target_files(cfg: Config, t: Target) -> dict:
@@ -1388,6 +1389,7 @@ def config_sha256(cfg: Config) -> str:
 STAMP_EXCLUDE = frozenset({
     "device",               # chỉ chọn thiết bị chạy model, không đổi luật xử lý
     "celebdf_root",         # chỉ bật/tắt Bước 7; không ảnh hưởng đơn vị FF++
+    "celebdf_dirname",      # chỉ đổi nơi ghi Celeb-DF
     "data_root",            # vị trí dữ liệu nguồn (chuyển ổ đĩa không đổi nội dung; trùng nội dung kiểm bằng SHA-256)
     "out_root",             # vị trí đầu ra (đường dẫn trong manifest là tương đối)
     "splits_dir",           # vị trí file split; nội dung split được kiểm lại mỗi lần chạy (ffpp_videos, final_checks)
@@ -2155,9 +2157,22 @@ def parse_celebdf_list(path: Path, root: Path) -> list[Video]:
     return vids
 
 
+CELEB_EXPECTED_VIDEOS = 518  # List_of_testing_videos.txt của Celeb-DF v2
+
+# Ghi đè Config cho --celebdf-keep-all: chỉ còn điều kiện "detect được ít nhất một mặt" (không có thì không crop được).
+# Bỏ second_face, small_face, yaw và min_keep; n_keep/n_candidates/crop giữ nguyên.
+CELEB_KEEP_ALL_OVERRIDES = {"second_face_ratio": 1e9, "min_face_px": 0, "max_yaw_deg": 1e9, "min_keep": 1}
+
+
 def run_celebdf(cfg: Config, det=None, *, limit: int | None, workers: int, retry_failed: bool,
-                models: _Models | None = None, progress: bool = True) -> list:
-    """Celeb-DF (chỉ đánh giá): raw cho từng video, không đọc/ghi params. Trả list video_id lỗi."""
+                models: _Models | None = None, progress: bool = True, keep_all: bool = False) -> list:
+    """Celeb-DF (chỉ đánh giá): raw cho từng video, không đọc/ghi params. Trả list video_id lỗi.
+
+    keep_all: nới điều kiện lọc frame (xem CELEB_KEEP_ALL_OVERRIDES) để lấy đủ 518 video. Chỉ áp cho Celeb-DF
+    (cfg FF++ không đổi). Ghi sang `{out_root}/celebdf_full/`, không đụng `celebdf/` cũ.
+    Trạng thái: chưa chạy thử."""
+    if keep_all:
+        cfg = dataclasses.replace(cfg, **CELEB_KEEP_ALL_OVERRIDES, celebdf_dirname="celebdf_full")
     pp = _ffpp_dir(cfg) / "params.json"
     if not pp.exists():
         raise GateError(f"Celeb-DF chỉ chạy sau FF++: chưa có {pp} (params.json)")
@@ -2180,7 +2195,11 @@ def run_celebdf(cfg: Config, det=None, *, limit: int | None, workers: int, retry
     _write_parquet(cd / "drops.parquet", drops, DROP_COLS)
     L = ["# Tóm tắt preprocessing Celeb-DF (chỉ đánh giá)", "",
          f"SHA-256 của ffpp/params.json lúc chạy: `{params_sha}`", "",
-         f"Video trong danh sách (sau --limit): {len(vids)}; xong: {len(done)}; lỗi: {len(errors)}", ""]
+         f"Video trong danh sách (sau --limit): {len(vids)}; xong: {len(done)}; lỗi: {len(errors)}",
+         f"Chế độ keep-all (bỏ second_face/small_face/yaw/min_keep): {'bật' if keep_all else 'tắt'}", ""]
+    if limit is None and len(man) and man["video_id"].nunique() != CELEB_EXPECTED_VIDEOS:
+        L += [f"**CẢNH BÁO: chỉ có {man['video_id'].nunique()}/{CELEB_EXPECTED_VIDEOS} video có frame giữ lại.**", ""]
+        print(f"[cảnh báo] Celeb-DF: {man['video_id'].nunique()}/{CELEB_EXPECTED_VIDEOS} video có frame", file=sys.stderr)
     L += ["## Frame giữ theo source_dir × label", ""]
     L.append(_md_table(man.groupby(["source_dir", "label"]).agg(videos=("video_id", "nunique"),
                                                                 frames=("path", "size")) if len(man) else None))
@@ -2201,6 +2220,9 @@ def main(argv=None, *, det=None, parser=None) -> int:
     ap.add_argument("--workers", type=int, default=1, help="số process (mỗi process tự nạp detector/parser)")
     ap.add_argument("--retry-failed", action="store_true", help="chạy lại target đã lỗi ở lần trước")
     ap.add_argument("--no-progress", action="store_true", help="tắt thanh tiến trình")
+    ap.add_argument("--celebdf-keep-all", action="store_true",
+                    help="Celeb-DF: bỏ lọc second_face/small_face/yaw và min_keep (còn lại: phải detect được mặt) "
+                         "để lấy đủ 518 video test. Không ảnh hưởng FF++")
     ap.add_argument("--show-warnings", action="store_true", help="hiện cảnh báo của thư viện (mặc định tắt)")
     a = ap.parse_args(argv)
     if not a.show_warnings:
@@ -2219,7 +2241,7 @@ def main(argv=None, *, det=None, parser=None) -> int:
                           not a.no_progress)
         if cfg.celebdf_root is not None:
             errors += run_celebdf(cfg, limit=a.limit, workers=a.workers, retry_failed=a.retry_failed, models=models,
-                                  progress=not a.no_progress)
+                                  progress=not a.no_progress, keep_all=a.celebdf_keep_all)
     except GateError as e:
         print(f"[GATE] {e}", file=sys.stderr)
         return 2
