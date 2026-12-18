@@ -2223,6 +2223,8 @@ def main(argv=None, *, det=None, parser=None) -> int:
     ap.add_argument("--celebdf-keep-all", action="store_true",
                     help="Celeb-DF: bỏ lọc second_face/small_face/yaw và min_keep (còn lại: phải detect được mặt) "
                          "để lấy đủ 518 video test. Không ảnh hưởng FF++")
+    ap.add_argument("--celebdf-only", action="store_true",
+                    help="bỏ qua FF++ (không chạy lại val/test/train), chỉ chạy Celeb-DF; cần ffpp/params.json đã có")
     ap.add_argument("--show-warnings", action="store_true", help="hiện cảnh báo của thư viện (mặc định tắt)")
     a = ap.parse_args(argv)
     if not a.show_warnings:
@@ -2237,8 +2239,13 @@ def main(argv=None, *, det=None, parser=None) -> int:
     cfg = load_config(a.config)
     models = _Models(cfg, det, parser)
     try:
-        errors = run_ffpp(cfg, models, a.limit, a.workers, a.retry_failed,
-                          not a.no_progress)
+        if a.celebdf_only:
+            if cfg.celebdf_root is None:
+                raise ValueError("--celebdf-only cần celebdf_root trong config")
+            errors = []
+        else:
+            errors = run_ffpp(cfg, models, a.limit, a.workers, a.retry_failed,
+                              not a.no_progress)
         if cfg.celebdf_root is not None:
             errors += run_celebdf(cfg, limit=a.limit, workers=a.workers, retry_failed=a.retry_failed, models=models,
                                   progress=not a.no_progress, keep_all=a.celebdf_keep_all)
