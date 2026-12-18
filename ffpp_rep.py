@@ -260,9 +260,14 @@ def write_summary(ff: Path, man_raw, man_aug, evals: dict, drops, params: dict, 
     L += ["## Cân bằng vùng (rep train)", "",
           f"Tiêu chí: tỉ lệ rep chứa mỗi vùng ∈ [{lo:.2f}, {hi:.2f}] → **{'ĐẠT' if ok else 'TRƯỢT'}**", "",
           C._md_table(R.region_rates(man_aug)), "Theo method:", "", C._md_table(R.region_rates(man_aug, "method")),
-          "Theo số vùng k_reg:", "", C._md_table(C._counts(man_aug, ["k_reg"]))]
+          "Theo số vùng k_reg:", "", C._md_table(C._counts(man_aug, ["k_reg"])),
+          "CI 95% bootstrap theo cụm tid (2000 lần; rep cùng target tương quan nên cỡ mẫu hiệu dụng ≈ n_tid). "
+          "Tiêu chí ĐẠT/TRƯỢT ở trên vẫn tính trên tỉ lệ điểm; CI chỉ cho biết độ chắc chắn:", "",
+          C._md_table(R.region_rates_ci(man_aug)), "CI theo method:", "",
+          C._md_table(R.region_rates_ci(man_aug, "method"))]
     for sp, df in evals.items():
-        L += [f"Cân bằng vùng rep_{sp}:", "", C._md_table(R.region_rates(df))]
+        L += [f"Cân bằng vùng rep_{sp}:", "", C._md_table(R.region_rates(df)), "CI bootstrap theo tid:", "",
+              C._md_table(R.region_rates_ci(df))]
     L += ["## Tương thích với bộ lọc phía sau (mô phỏng trên rep train)", "",
           "filter_aug = arm raw_rep_filt và MLLM; MIN_AREA = build_rep_blend.py. k1 = tỉ lệ rep chỉ một vùng.", "",
           C._md_table(R.downstream_report(man_aug))]

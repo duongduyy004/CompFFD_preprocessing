@@ -868,6 +868,39 @@ def region_rates(man_aug: pd.DataFrame, by: str | None = None) -> pd.DataFrame:
     return out
 
 
+def region_rates_ci(man_aug: pd.DataFrame, by: str | None = None, n_boot: int = 2000, seed: int = 0,
+                    alpha: float = 0.05) -> pd.DataFrame:
+    """Tỉ lệ rep chứa từng vùng kèm CI bootstrap percentile theo CỤM `tid` (các rep cùng target tương quan nên
+    cỡ mẫu hiệu dụng ≈ số target, không phải số ảnh). Mỗi nhóm (theo `by`) resample các tid của chính nó.
+    Cột: [by], n, n_tid, rồi mỗi vùng một chuỗi "rate [lo, hi]". Dưới 2 tid: CI là "n/a"."""
+    if not len(man_aug):
+        return pd.DataFrame()
+    regs = man_aug["regions"].astype(str).str.split("+")
+    ind = np.stack([regs.map(lambda s, r=r: r in s).to_numpy() for r in SAMPLE_REGIONS], axis=1).astype(float)
+    tids = man_aug["tid"].astype(str).to_numpy()
+    keys = np.zeros(len(man_aug), dtype=object) if by is None else man_aug[by].to_numpy()
+    rng = np.random.default_rng(seed)
+    out = []
+    for g in (sorted(set(keys), key=str) if by is not None else [0]):
+        m = keys == g
+        uniq, inv = np.unique(tids[m], return_inverse=True)
+        k = len(uniq)
+        s = np.zeros((k, ind.shape[1]))
+        np.add.at(s, inv, ind[m])
+        c = np.bincount(inv, minlength=k).astype(float)
+        point = s.sum(0) / c.sum()
+        if k >= 2:
+            idx = rng.integers(0, k, size=(n_boot, k))
+            boot = s[idx].sum(1) / c[idx].sum(1)[:, None]
+            lo, hi = np.quantile(boot, [alpha / 2, 1 - alpha / 2], axis=0)
+            cells = [f"{p:.3f} [{a:.3f}, {b:.3f}]" for p, a, b in zip(point, lo, hi)]
+        else:
+            cells = [f"{p:.3f} [n/a]" for p in point]
+        row = {"n": int(m.sum()), "n_tid": k, **dict(zip(SAMPLE_REGIONS, cells))}
+        out.append({by: g, **row} if by is not None else row)
+    return pd.DataFrame(out)
+
+
 def balance_ok(man_aug: pd.DataFrame) -> tuple[bool, dict]:
     """(đạt?, tỉ lệ từng vùng) theo BALANCE_RANGE trên toàn bộ rep."""
     rr = region_rates(man_aug)

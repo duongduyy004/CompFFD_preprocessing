@@ -668,6 +668,26 @@ def test_rep_visibility_independent_of_r(tmp_path, cfg):
     assert "invisible" not in {d["reason"] for d in drops}
 
 
+def test_region_rates_ci_cluster_bootstrap():
+    rng = np.random.default_rng(1)
+    tids = [f"t{i}" for i in range(30) for _ in range(10)]
+    # tid chẵn: luôn có skin; tid lẻ: không. Trong cụm không đổi → CI phải rộng (cỡ hiệu dụng = 30 target)
+    man = pd.DataFrame({"tid": tids, "method": "DF",
+                        "regions": ["skin" if int(t[1:]) % 2 == 0 else "eyes" for t in tids]})
+    out = R.region_rates_ci(man, n_boot=500, seed=0)
+    assert out["n"].iloc[0] == 300 and out["n_tid"].iloc[0] == 30
+    cell = out["skin"].iloc[0]
+    p, rest = cell.split(" [")
+    lo, hi = (float(x) for x in rest.rstrip("]").split(", "))
+    assert float(p) == 0.5 and lo < 0.4 and hi > 0.6  # nếu coi 300 ảnh độc lập thì CI chỉ ±0.06
+    assert R.region_rates_ci(man, n_boot=500, seed=0).equals(out)  # cùng seed → cùng kết quả
+    by = R.region_rates_ci(man.assign(method=["A", "B"] * 150), "method", n_boot=200)
+    assert list(by["method"]) == ["A", "B"] and list(by["n"]) == [150, 150]
+    one = R.region_rates_ci(man[man.tid == "t0"], n_boot=50)
+    assert one["n_tid"].iloc[0] == 1 and "n/a" in one["skin"].iloc[0]
+    assert R.region_rates_ci(man.iloc[0:0]).empty
+
+
 def test_region_rates_and_balance():
     man = pd.DataFrame({"regions": ["eyes", "skin", "eyes+nose+mouth+skin", "mouth+nose"],
                         "method": ["DF", "DF", "NT", "NT"]})
