@@ -502,8 +502,13 @@ def _quiet_model_load():
 
 def retinaface_variant(model) -> str:
     """"v007": retinaface-pytorch ≤ 0.0.7 (pad ảnh thành max_size × max_size, prior_box cố định, box số nguyên).
-    "v008": 0.0.8 (không pad). 0.0.8 ghim torch==1.9.0 nên với torch 2.x pip cài 0.0.7."""
+    "v008": 0.0.8 (không pad), bản đang dùng; cài bằng `pip install --no-deps` vì 0.0.8 ghim torch==1.9.0."""
     return "v007" if hasattr(model, "prior_box") else "v008"
+
+
+def _retina_forward(model, x, dev):
+    """Forward RetinaFace ở FP32, giống `predict_jsons` của thư viện (không dùng FP16 để batch khớp từng ảnh)."""
+    return model.model(x)
 
 
 def predict_jsons_batch(model, images_rgb: list, confidence_threshold: float = 0.7,
@@ -531,7 +536,7 @@ def _predict_batch_v007(model, images_rgb: list, confidence_threshold: float, nm
         scale_bboxes = torch.from_numpy(np.tile([ms, ms], 2)).to(dev)
         padded = [pad_to_size(target_size=(ms, ms), image=model.transform(image=im)["image"]) for im in images_rgb]
         x = torch.stack([tensor_from_rgb_image(pd_["image"]) for pd_ in padded]).to(dev)
-        loc, conf, land = model.model(x)
+        loc, conf, land = _retina_forward(model, x, dev)
         conf = F.softmax(conf, dim=-1)
         res = []
         for b, (im, pd_) in enumerate(zip(images_rgb, padded)):
@@ -592,7 +597,7 @@ def _predict_batch_v008(model, images_rgb: list, confidence_threshold: float, nm
                          image_size=(th, tw)).to(dev)
     x = torch.from_numpy(np.ascontiguousarray(np.stack(tr).transpose(0, 3, 1, 2))).to(dev)
     with torch.no_grad():
-        loc, conf, land = model.model(x)
+        loc, conf, land = _retina_forward(model, x, dev)
         conf = F.softmax(conf, dim=-1)
         res = []
         for b, im in enumerate(images_rgb):

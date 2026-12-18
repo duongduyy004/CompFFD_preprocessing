@@ -20,7 +20,8 @@ cd <đường_dẫn>\CompFFD\preprocessing
 py -3.14 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements-gpu.txt
-python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+python -m pip install --no-deps retinaface-pytorch==0.0.8   # 0.0.8 ghim torch==1.9.0, phải cài riêng
+python -c "import torch, importlib.metadata as m; print(torch.__version__, torch.cuda.is_available(), m.version('retinaface-pytorch'))"
 ```
 
 Máy local không có GPU chỉ chạy được test: `python -m pip install -r requirements.txt`.
@@ -51,7 +52,7 @@ python celebdf.py  --config config.yaml --workers 4 --fresh
 | `--workers N` | số process; mỗi process tự nạp model lên GPU |
 | `--limit K` | K target đầu mỗi split (Celeb-DF: K video) |
 | `--retry-failed` | chạy lại đơn vị đã lỗi |
-| `--det-batch B` | (raw, celebdf) số frame mỗi lần forward RetinaFace, mặc định 4 (bản 0.0.7 xử lý ảnh 2048×2048); hết VRAM tự giảm |
+| `--det-batch B` | (raw, celebdf) số frame mỗi lần forward RetinaFace, mặc định 4, chạy FP32; hết VRAM tự giảm |
 | `--parse-batch B` | (rep) số ảnh mỗi lần forward BiSeNet, mặc định 16 |
 | `--no-progress`, `--show-warnings` | tắt thanh tiến trình; hiện cảnh báo thư viện |
 

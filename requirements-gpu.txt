@@ -9,4 +9,8 @@ torchvision==0.29.1+cu130
 -r requirements.txt
 # Chỉ cần cho extract (RetinaFace, BiSeNet). Chưa ghim: chưa cài ở máy local.
 facexlib
-retinaface-pytorch==0.0.7  # 0.0.8 ghim torch==1.9.0 nên không cài được với torch 2.x; common.py có batch cho cả 2 bản
+albumentations  # retinaface-pytorch dùng để chuẩn hóa ảnh; phải liệt kê riêng vì retinaface cài --no-deps
+# retinaface-pytorch==0.0.8 (bản máy GPU đang dùng, 18/12/2026). KHÔNG để trong file này: 0.0.8 ghim torch==1.9.0
+# nên pip sẽ báo xung đột với torch 2.x. Sau khi cài file này, chạy riêng:
+#   python -m pip install --no-deps retinaface-pytorch==0.0.8
+# Đừng cài 0.0.7: bản này pad ảnh về 2048×2048 và trả box số nguyên, crop sẽ khác crop đã sinh bằng 0.0.8.
