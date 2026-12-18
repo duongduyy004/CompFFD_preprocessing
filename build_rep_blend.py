@@ -8,7 +8,7 @@ Tiến trình (chạy từ preprocessing/, trong venv preprocessing):
 
 Đầu vào: dòng rep của `ffpp/manifest_aug.parquet` SAU `ffd.data.augfilter.filter_aug` (cùng tập với Arm 0; import từ
 detector, không viết lại). Với mỗi dòng: real = frame raw `method == "real"` cùng (tid, frame_idx); fake = crop từ
-video `.mp4` gốc của method (căn theo hộp của real + dịch ngang `align_dx`, giống `preprocess_ffpp.build_aug_target`);
+video `.mp4` gốc của method (căn theo hộp của real + dịch ngang `align_dx`, giống `rep_core.build_aug_target`);
 mask nhị phân từ `mask_path` (> 127).
 Đầu ra (--write): ffpp/aug_blend/train/{rep (PNG, không nén lại),masks}/...,
 ffpp/manifest_aug_blend.parquet (+ soft, weight, target), ffpp/drops_blend.parquet, ffpp/rep_blend_report.json.
@@ -29,7 +29,8 @@ import cv2
 import numpy as np
 import pandas as pd
 
-import preprocess_ffpp as pp
+import common as C
+import rep_core as R
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "detector"))  # ffd.data.augfilter (không có torch)
 from ffd.data.augfilter import filter_aug  # noqa: E402
@@ -98,7 +99,7 @@ def blend(real: np.ndarray, fake: np.ndarray, mask_bin: np.ndarray, rng: np.rand
                 return cv2.seamlessClone(fake, real, mask_u8, (x + w // 2, y + h // 2), cv2.NORMAL_CLONE), soft
             except cv2.error:
                 pass
-    return pp.paste(real, fake, soft), soft
+    return R.paste(real, fake, soft), soft
 
 
 def _rep_rows(root: Path):
@@ -150,22 +151,22 @@ class _RawLookup:
             return self._resolved[k]
         if k in self.fake_vid:
             vid, sz = self.fake_vid[k]
-            mp4 = self.video_root / pp.METHOD_DIRS[method] / f"{vid}.mp4"
+            mp4 = self.video_root / C.METHOD_DIRS[method] / f"{vid}.mp4"
             if not mp4.is_file():
                 self._resolved[k] = None
                 return None
             if sz is None:
-                sz = pp.frame_size(mp4)
+                sz = C.frame_size(mp4)
             self._resolved[k] = (mp4, sz)
             return self._resolved[k]
         # Trường hợp video fake bị loại khỏi manifest_raw (< min_keep frame) nhưng build_aug_target vẫn dùng
-        mdir = self.video_root / pp.METHOD_DIRS[method]
+        mdir = self.video_root / C.METHOD_DIRS[method]
         matches = [p for p in sorted(mdir.glob(f"{tid}_*.mp4")) if p.stem.partition("_")[0] == tid]
         if len(matches) != 1:
             self._resolved[k] = None
             return None
         mp4 = matches[0]
-        self._resolved[k] = (mp4, pp.frame_size(mp4))
+        self._resolved[k] = (mp4, C.frame_size(mp4))
         return self._resolved[k]
 
     def has_sources(self, row) -> bool:
@@ -201,17 +202,17 @@ class _RawLookup:
             if resolved is None:
                 raise ValueError(f"Thiếu video fake nguồn cho ({method!r}, {tid!r}) tại rep {row.path}")
             mp4, fake_sz = resolved
-            dx = pp.align_dx((int(rr.src_w), int(rr.src_h)), fake_sz)
+            dx = R.align_dx((int(rr.src_w), int(rr.src_h)), fake_sz)
             if dx is None:
                 raise ValueError(f"Khác chiều cao src_h giữa real và {method} tại {row.path}")
             rbox = (int(rr.crop_x0), int(rr.crop_y0), int(rr.crop_x1), int(rr.crop_y1))
-            fbox = pp._fake_box(rbox, (0, rbox[2] - rbox[0]), dx)
+            fbox = R._fake_box(rbox, (0, rbox[2] - rbox[0]), dx)
             by_mp4.setdefault(mp4, {})[f_idx] = fbox
             key_map[(mp4, f_idx)] = (method, tid, f_idx)
 
         out = {}
         for mp4, crop_map in by_mp4.items():
-            frames = pp.read_frames(mp4, sorted(crop_map), crop=crop_map)
+            frames = C.read_frames(mp4, sorted(crop_map), crop=crop_map)
             for f_idx, fr in frames.items():
                 out[key_map[(mp4, f_idx)]] = fr
         return out
@@ -245,7 +246,7 @@ def build(root, write: bool = False, seed: int = 0, video_root: Path | None = No
             drops.append({"path": row.path, "tid": row.tid, "video_id": row.video_id, "frame_idx": row.frame_idx,
                           "method": row.method, "reason": "small_area"})
             continue
-        rng = np.random.default_rng(pp.item_seed(seed, row.path))
+        rng = np.random.default_rng(C.item_seed(seed, row.path))
         use_clone, soft = bool(rng.random() < P_CLONE), bool(rng.random() < P_SOFT)
         out.append({"row": row, "soft": soft, "use_clone": use_clone, "rng": rng})
 
@@ -258,8 +259,8 @@ def build(root, write: bool = False, seed: int = 0, video_root: Path | None = No
             mask = _imread_gray(ff / row.mask_path) > 127
             img, sm = blend(_imread(ff / rr.path), fake_img, mask, rec["rng"], use_clone=rec["use_clone"])
             # PNG lossless: crop raw đã nén JPEG một lần; lưu JPEG nữa là nén lần hai (rep Arm 0 chỉ nén một lần)
-            pp._atomic_imwrite(ff / _blend_path(row.path, png=True), img, [cv2.IMWRITE_PNG_COMPRESSION, 3])
-            pp.save_mask(ff / _blend_path(row.mask_path), np.round(sm * 255).astype(np.uint8))
+            C._atomic_imwrite(ff / _blend_path(row.path, png=True), img, [cv2.IMWRITE_PNG_COMPRESSION, 3])
+            C.save_mask(ff / _blend_path(row.mask_path), np.round(sm * 255).astype(np.uint8))
 
     reasons: dict = {}
     for d in drops:
@@ -306,7 +307,7 @@ def _eye_dist_ref(ff: Path) -> float:
 
 
 def _reconstruct_soft_mask(mask_bin: np.ndarray, row, rr, eye_dist_ref: float = 66.07) -> np.ndarray:
-    """Tái dựng mask mềm M của `preprocess_ffpp.soft_mask` từ `m0e` (`mask_path`) và các tham số đã lưu trong
+    """Tái dựng mask mềm M của `rep_core.soft_mask` từ `m0e` (`mask_path`) và các tham số đã lưu trong
     `manifest_aug` (`blur1_k`, `blur2_k`, `blur2_sigma`, `r`) + `eye_dist` của frame real.
     Do `region_union` không lưu trên đĩa, bước kẹp dùng `_dil(m0e, kc // 2)` thay thế để tránh `_fill_holes`
     lấp các bộ phận không được chọn. Thiếu cột `blur*` (dữ liệu test tổng hợp dán cứng) -> lùi về mask cứng × r."""
@@ -322,10 +323,10 @@ def _reconstruct_soft_mask(mask_bin: np.ndarray, row, rr, eye_dist_ref: float = 
     k2 = k2 if k2 % 2 == 1 else k2 + 1
     eye = getattr(rr, "eye_dist", None)
     s = float(eye) / eye_dist_ref if eye is not None and pd.notna(eye) and float(eye) > 0 else 1.0
-    kc = pp.odd_scaled(13, s)
+    kc = R.odd_scaled(13, s)
     solid = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_CLOSE,
                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
-    solid = pp._fill_holes(solid.astype(bool)) & pp._dil(m, kc // 2)
+    solid = R._fill_holes(solid.astype(bool)) & R._dil(m, kc // 2)
     n, cc = cv2.connectedComponents(solid.astype(np.uint8), connectivity=8)
     areas = np.bincount(cc.ravel(), minlength=n)[1:]
     if areas.size == 0:
@@ -370,7 +371,7 @@ def check_source(root, n: int = 32, thr: float = CHECK_MAX_DIFF, max_ratio: floa
                              f"({row.path}): crop fake không khớp nguồn của rep. Dừng.")
         mask = _imread_gray(ff / row.mask_path) > 127
         M = _reconstruct_soft_mask(mask, row, rr, eye_dist_ref=eye_ref)
-        pasted = pp.paste(real, fake, M).astype(np.float32)
+        pasted = R.paste(real, fake, M).astype(np.float32)
         reg = cv2.dilate(mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
         d_new, d_old = np.abs(pasted - rep.astype(np.float32)), np.abs(real.astype(np.float32) - rep.astype(np.float32))
         whole.append(float(d_new.mean()))

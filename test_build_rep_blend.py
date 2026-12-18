@@ -8,7 +8,8 @@ import pandas as pd
 import pytest
 
 import build_rep_blend as rb
-import preprocess_ffpp as pp
+import common as C
+import rep_core as R
 
 METHODS = ("DF", "F2F", "NT")
 HW = (96, 96)
@@ -42,7 +43,7 @@ def make_root(tmp_path, n_rows=40, all_pass=False, tiny=(), border=(), pasted=Tr
             for f in range(4):
                 rel = f"raw/train/{m}/{tid}/{f:05d}.jpg"
                 img = _tex(t * 100 + f) if m == "real" else _tex(t * 100 + f + 50 + len(m), checker=True)
-                pp.save_img(ff / rel, img, 95)
+                C.save_img(ff / rel, img, 95)
                 raw.append({"path": rel, "split": "train", "label": int(m != "real"), "method": m, "tid": tid,
                             "video_id": tid if m == "real" else f"{tid}_9", "frame_idx": f, "w": HW[1], "h": HW[0],
                             "jpeg_q": 95})
@@ -51,14 +52,14 @@ def make_root(tmp_path, n_rows=40, all_pass=False, tiny=(), border=(), pasted=Tr
         mask = _box_mask(box=(10, 20, 10, 20) if i in tiny else (30, 60, 0, 30) if i in border else None)
         rel = f"aug/train/rep/{m}/{tid}/{f:05d}.jpg"
         mrel = f"aug/train/masks/rep_{m}/{tid}/{f:05d}.png"
-        real = pp.read_image(ff / f"raw/train/real/{tid}/{f:05d}.jpg") if hasattr(pp, "read_image") else None
+        real = C.read_image(ff / f"raw/train/real/{tid}/{f:05d}.jpg") if hasattr(C, "read_image") else None
         if real is None:
             real = cv2.imdecode(np.fromfile(str(ff / f"raw/train/real/{tid}/{f:05d}.jpg"), np.uint8), 1)
         fake = cv2.imdecode(np.fromfile(str(ff / f"raw/train/{m}/{tid}/{f:05d}.jpg"), np.uint8), 1)
         fake_used = np.roll(fake, shift, axis=1) if shift else fake  # nguồn thật của rep lệch `shift` px so với raw
-        img = pp.paste(real, fake_used, (mask > 127).astype(np.float32)) if pasted else _tex(999 + i)
-        pp.save_img(ff / rel, img, 95)
-        pp.save_mask(ff / mrel, mask)
+        img = R.paste(real, fake_used, (mask > 127).astype(np.float32)) if pasted else _tex(999 + i)
+        C.save_img(ff / rel, img, 95)
+        C.save_mask(ff / mrel, mask)
         aug.append({"path": rel, "mask_path": mrel, "kind": "rep", "label": 1, "tid": tid, "video_id": tid,
                     "frame_idx": f, "method": m, "r": 1.0 if all_pass else R_CYCLE[i % 4],
                     "mask_frac_final": 0.1 if all_pass else 0.02 * (1 + i % 5), "w": HW[1], "h": HW[0], "jpeg_q": 95})
@@ -254,7 +255,7 @@ def test_check_catches_shifted_source_that_whole_image_mean_misses(tmp_path):
         fake = cv2.imdecode(np.fromfile(str(ff / f"raw/train/{r.method}/{r.tid}/{r.frame_idx:05d}.jpg"), np.uint8), 1)
         m = (cv2.imdecode(np.fromfile(str(ff / r.mask_path), np.uint8), 0) > 127).astype(np.float32)
         rep = cv2.imdecode(np.fromfile(str(ff / r.path), np.uint8), 1)
-        whole.append(np.abs(pp.paste(real, fake, m).astype(float) - rep).mean())
+        whole.append(np.abs(R.paste(real, fake, m).astype(float) - rep).mean())
     assert np.mean(whole) < 3.0
     with pytest.raises(SystemExit):
         rb.check_source(root)
@@ -264,7 +265,7 @@ def test_check_rejects_shape_mismatch_instead_of_resizing(tmp_path):
     root = make_root(tmp_path, n_rows=8, all_pass=True)
     ff = root / "ffpp"
     r = _kept(root).iloc[0]
-    pp.save_img(ff / f"raw/train/{r.method}/{r.tid}/{r.frame_idx:05d}.jpg", _tex(5, (80, 80)), 95)  # fake khác kích thước
+    C.save_img(ff / f"raw/train/{r.method}/{r.tid}/{r.frame_idx:05d}.jpg", _tex(5, (80, 80)), 95)  # fake khác kích thước
     with pytest.raises(SystemExit, match="kích thước"):
         rb.check_source(root, n=100)
 
@@ -317,9 +318,9 @@ def test_blend_images_saved_lossless_png_not_recompressed(tmp_path):
 
 
 def _make_soft_root(tmp_path, shift=0):
-    """Dữ liệu tổng hợp sinh rep bằng `pp.soft_mask` (như `preprocess_ffpp.py` thật) với `m0e` lốm đốm và `r=0.75/1.0`."""
+    """Dữ liệu tổng hợp sinh rep bằng `R.soft_mask` (như `ffpp_rep.py` thật) với `m0e` lốm đốm và `r=0.75/1.0`."""
     ff = tmp_path / "ffpp"
-    cfg = pp.Config(data_root=tmp_path, out_root=tmp_path, splits_dir=tmp_path)
+    cfg = C.Config(data_root=tmp_path, out_root=tmp_path, splits_dir=tmp_path)
     raw, aug = [], []
     eye_dist = 66.07
     s = 1.0
@@ -327,7 +328,7 @@ def _make_soft_root(tmp_path, shift=0):
         for m in ("real", "DF"):
             rel = f"raw/train/{m}/000/{f:05d}.jpg"
             img = _tex(10 + f) if m == "real" else _tex(50 + f, checker=True)
-            pp.save_img(ff / rel, img, 95)
+            C.save_img(ff / rel, img, 95)
             raw.append({"path": rel, "split": "train", "label": int(m != "real"), "method": m, "tid": "000",
                         "video_id": "000" if m == "real" else "000_9", "frame_idx": f, "w": HW[1], "h": HW[0],
                         "jpeg_q": 95, "eye_dist": eye_dist})
@@ -338,14 +339,14 @@ def _make_soft_root(tmp_path, shift=0):
         union = _box_mask(box=(20, 76, 18, 78)) > 127
         rng_m = np.random.default_rng(100 + f)
         m0e = union & (rng_m.random(HW) > 0.25)  # m0e lốm đốm như union & dm
-        M, p = pp.soft_mask(m0e, union, np.random.default_rng(200 + f), cfg, s)
+        M, p = R.soft_mask(m0e, union, np.random.default_rng(200 + f), cfg, s)
         # Ép r về {0.75, 1.0} để chắc chắn qua filter_aug
         r = 0.75 if f % 2 == 0 else 1.0
         M = M * (r / max(p["r"], 1e-6))
         rel = f"aug/train/rep/DF/000/{f:05d}.jpg"
         mrel = f"aug/train/masks/rep_DF/000/{f:05d}.png"
-        pp.save_img(ff / rel, pp.paste(real, fake_used, M), 95)
-        pp.save_mask(ff / mrel, m0e.astype(np.uint8) * 255)
+        C.save_img(ff / rel, R.paste(real, fake_used, M), 95)
+        C.save_mask(ff / mrel, m0e.astype(np.uint8) * 255)
         aug.append({"path": rel, "mask_path": mrel, "kind": "rep", "label": 1, "tid": "000", "video_id": "000",
                     "frame_idx": f, "method": "DF", "r": r, "blur1_k": p["blur1_k"], "blur2_k": p["blur2_k"],
                     "blur2_sigma": p["blur2_sigma"], "mask_frac_final": float(np.mean(M > 0.5 * r)),
