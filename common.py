@@ -679,13 +679,26 @@ class RetinaFaceSBI:
         except torch.cuda.OutOfMemoryError:
             if len(rgbs) == 1:
                 raise
-            torch.cuda.empty_cache()
-            h = len(rgbs) // 2
-            self.batch = max(1, min(self.batch, h))  # giữ cỡ batch nhỏ hơn cho các lần sau
-            print(f"[cảnh báo] RetinaFace hết VRAM, giảm batch còn {self.batch}", file=sys.stderr)
-            return self._chunk(rgbs[:h]) + self._chunk(rgbs[h:])
+        # Thử lại NGOÀI khối except: trong khối, traceback còn giữ tensor của lần thất bại nên empty_cache không thu hồi được.
+        torch.cuda.empty_cache()
+        h = len(rgbs) // 2
+        self.batch = max(1, min(self.batch, h))  # giữ cỡ batch nhỏ hơn cho các lần sau
+        print(f"[cảnh báo] RetinaFace hết VRAM, giảm batch còn {self.batch}", file=sys.stderr)
+        return self._chunk(rgbs[:h]) + self._chunk(rgbs[h:])
 
     def detect_batch(self, imgs_bgr: list) -> list[list[FaceDet]]:
+        """Detect cho các frame của MỘT video. Cuối mỗi lần gọi trả bộ nhớ cache của allocator: 0.0.8 không pad nên
+        mỗi shape đầu vào mới xin khối riêng; không trả thì `reserved` ≈ 3.5 × peak (đo 18/12/2026: 10.3 GB so với
+        3.0 GB ở batch 4), 2 worker vượt 16 GB và Windows tràn sang Shared GPU memory mà không báo OOM."""
+        try:
+            return self._detect_batch(imgs_bgr)
+        finally:
+            if str(self.device).startswith("cuda"):
+                import torch
+
+                torch.cuda.empty_cache()
+
+    def _detect_batch(self, imgs_bgr: list) -> list[list[FaceDet]]:
         import torch
 
         rgbs = [np.ascontiguousarray(im[:, :, ::-1]) for im in imgs_bgr]
