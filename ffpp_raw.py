@@ -10,7 +10,7 @@ crop SBI → JPEG kích thước gốc. Chỉ cần RetinaFace (không cần BiS
 Không tái sử dụng: lần chạy mới trên out_root đã có raw của config/code khác bị từ chối; dùng --fresh để xóa và
 chạy lại từ đầu. Cùng config/code: chạy tiếp lần bị ngắt. Chạy xong mới chạy `ffpp_rep.py`.
 
-Chạy:  python ffpp_raw.py --config config.yaml --workers 4 [--fresh] [--det-batch 8]
+Chạy:  python ffpp_raw.py --config config.yaml --workers 4 [--fresh] [--det-batch 4]
 Mã thoát: 0 ổn; 1 có video lỗi / worker crash; 2 chốt kiểm hỏng.
 Trạng thái: chưa chạy thử trên FF++/GPU.
 """
@@ -163,7 +163,7 @@ def run(cfg: C.Config, models: C.Models, *, limit=None, workers=1, fresh=False, 
 
 def main(argv=None, *, det=None) -> int:
     ap = C.common_args("FF++ raw: crop mặt JPEG kích thước gốc cho mọi video FF++ (script 1/3).")
-    ap.add_argument("--det-batch", type=int, default=8, help="số frame mỗi lần forward RetinaFace (OOM thì giảm)")
+    ap.add_argument("--det-batch", type=int, default=4, help="số frame mỗi lần forward RetinaFace (OOM thì giảm)")
     a = ap.parse_args(argv)
     cfg = C.cli_setup(a)
     C.check_workers_injected(a.workers, det)

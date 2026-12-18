@@ -9,4 +9,4 @@ torchvision==0.29.1+cu130
 -r requirements.txt
 # Chỉ cần cho extract (RetinaFace, BiSeNet). Chưa ghim: chưa cài ở máy local.
 facexlib
-retinaface-pytorch
+retinaface-pytorch==0.0.7  # 0.0.8 ghim torch==1.9.0 nên không cài được với torch 2.x; common.py có batch cho cả 2 bản

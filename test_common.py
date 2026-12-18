@@ -455,3 +455,9 @@ def test_cli_setup_silences_warnings_unless_flag(monkeypatch, tmp_path):
     with pytest.raises(Exception):
         C.cli_setup(ap.parse_args(["--config", str(tmp_path / "missing.yaml"), "--show-warnings"]))
     assert calls == [] and "PYTHONWARNINGS" not in os.environ
+
+
+def test_retinaface_variant():
+    from types import SimpleNamespace
+    assert C.retinaface_variant(SimpleNamespace(prior_box=1)) == "v007"
+    assert C.retinaface_variant(SimpleNamespace()) == "v008"

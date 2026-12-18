@@ -51,7 +51,7 @@ python celebdf.py  --config config.yaml --workers 4 --fresh
 | `--workers N` | số process; mỗi process tự nạp model lên GPU |
 | `--limit K` | K target đầu mỗi split (Celeb-DF: K video) |
 | `--retry-failed` | chạy lại đơn vị đã lỗi |
-| `--det-batch B` | (raw, celebdf) số frame mỗi lần forward RetinaFace, mặc định 8; hết VRAM thì giảm |
+| `--det-batch B` | (raw, celebdf) số frame mỗi lần forward RetinaFace, mặc định 4 (bản 0.0.7 xử lý ảnh 2048×2048); hết VRAM tự giảm |
 | `--parse-batch B` | (rep) số ảnh mỗi lần forward BiSeNet, mặc định 16 |
 | `--no-progress`, `--show-warnings` | tắt thanh tiến trình; hiện cảnh báo thư viện |
 

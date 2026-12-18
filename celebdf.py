@@ -146,7 +146,7 @@ def run(cfg: C.Config, models: C.Models, *, limit=None, workers=1, fresh=False, 
 
 def main(argv=None, *, det=None) -> int:
     ap = C.common_args("Celeb-DF v2: crop mặt cho 518 video test (script 3/3).")
-    ap.add_argument("--det-batch", type=int, default=8, help="số frame mỗi lần forward RetinaFace (OOM thì giảm)")
+    ap.add_argument("--det-batch", type=int, default=4, help="số frame mỗi lần forward RetinaFace (OOM thì giảm)")
     a = ap.parse_args(argv)
     cfg = C.cli_setup(a)
     C.check_workers_injected(a.workers, det)

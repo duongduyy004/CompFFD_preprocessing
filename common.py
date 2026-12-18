@@ -500,11 +500,83 @@ def _quiet_model_load():
         yield
 
 
+def retinaface_variant(model) -> str:
+    """"v007": retinaface-pytorch ≤ 0.0.7 (pad ảnh thành max_size × max_size, prior_box cố định, box số nguyên).
+    "v008": 0.0.8 (không pad). 0.0.8 ghim torch==1.9.0 nên với torch 2.x pip cài 0.0.7."""
+    return "v007" if hasattr(model, "prior_box") else "v008"
+
+
 def predict_jsons_batch(model, images_rgb: list, confidence_threshold: float = 0.7,
                         nms_threshold: float = 0.4) -> list[list[dict]]:
-    """Như `retinaface.predict_single.Model.predict_jsons` (retinaface-pytorch 0.0.8) nhưng chạy mạng một lần
-    cho cả batch. Mọi ảnh trong batch phải cùng kích thước (cùng video). Tiền xử lý, giải mã box/landmark,
-    NMS và làm tròn chép đúng từng dòng của thư viện; chỉ khác là forward theo batch."""
+    """Như `Model.predict_jsons` của retinaface-pytorch nhưng chạy mạng một lần cho cả batch. Tiền xử lý, giải mã
+    box/landmark, NMS, làm tròn chép đúng từng dòng của thư viện (bản 0.0.7 hoặc 0.0.8, tự nhận diện)."""
+    if retinaface_variant(model) == "v007":
+        return _predict_batch_v007(model, images_rgb, confidence_threshold, nms_threshold)
+    return _predict_batch_v008(model, images_rgb, confidence_threshold, nms_threshold)
+
+
+def _predict_batch_v007(model, images_rgb: list, confidence_threshold: float, nms_threshold: float) -> list:
+    """Chép retinaface-pytorch 0.0.7 `predict_jsons`. Mọi ảnh được pad về max_size × max_size nên batch được
+    với kích thước bất kỳ."""
+    import torch
+    from iglovikov_helper_functions.utils.image_utils import pad_to_size, unpad_from_size
+    from torch.nn import functional as F
+    from torchvision.ops import nms
+    from retinaface.box_utils import decode, decode_landm
+    from retinaface.utils import tensor_from_rgb_image
+
+    ms, dev = model.max_size, model.device
+    with torch.no_grad():
+        scale_landmarks = torch.from_numpy(np.tile([ms, ms], 5)).to(dev)
+        scale_bboxes = torch.from_numpy(np.tile([ms, ms], 2)).to(dev)
+        padded = [pad_to_size(target_size=(ms, ms), image=model.transform(image=im)["image"]) for im in images_rgb]
+        x = torch.stack([tensor_from_rgb_image(pd_["image"]) for pd_ in padded]).to(dev)
+        loc, conf, land = model.model(x)
+        conf = F.softmax(conf, dim=-1)
+        res = []
+        for b, (im, pd_) in enumerate(zip(images_rgb, padded)):
+            original_height, original_width = im.shape[:2]
+            boxes = decode(loc.data[b], model.prior_box, model.variance)
+            boxes *= scale_bboxes
+            scores = conf[b][:, 1]
+            landmarks = decode_landm(land.data[b], model.prior_box, model.variance)
+            landmarks *= scale_landmarks
+            valid_index = torch.where(scores > confidence_threshold)[0]
+            boxes, landmarks, scores = boxes[valid_index], landmarks[valid_index], scores[valid_index]
+            order = scores.argsort(descending=True)
+            boxes, landmarks, scores = boxes[order], landmarks[order], scores[order]
+            keep = nms(boxes, scores, nms_threshold)
+            boxes = boxes[keep, :].int()
+            if boxes.shape[0] == 0:
+                res.append([{"bbox": [], "score": -1, "landmarks": []}])
+                continue
+            landmarks = landmarks[keep]
+            scores = scores[keep].cpu().numpy().astype(np.float64)
+            boxes = boxes.cpu().numpy()
+            landmarks = landmarks.cpu().numpy().reshape([-1, 2])
+            unpadded = unpad_from_size(pd_["pads"], bboxes=boxes, keypoints=landmarks)
+            resize_coeff = max(original_height, original_width) / ms
+            boxes = (unpadded["bboxes"] * resize_coeff).astype(int)
+            landmarks = (unpadded["keypoints"].reshape(-1, 10) * resize_coeff).astype(int)
+            ann = []
+            for box_id, bbox in enumerate(boxes):
+                x_min, y_min, x_max, y_max = bbox
+                x_min = np.clip(x_min, 0, original_width - 1)
+                x_max = np.clip(x_max, x_min + 1, original_width - 1)
+                if x_min >= x_max:
+                    continue
+                y_min = np.clip(y_min, 0, original_height - 1)
+                y_max = np.clip(y_max, y_min + 1, original_height - 1)
+                if y_min >= y_max:
+                    continue
+                ann.append({"bbox": bbox.tolist(), "score": scores[box_id],
+                            "landmarks": landmarks[box_id].reshape(-1, 2).tolist()})
+            res.append(ann)
+    return res
+
+
+def _predict_batch_v008(model, images_rgb: list, confidence_threshold: float, nms_threshold: float) -> list:
+    """Chép retinaface-pytorch 0.0.8 `predict_jsons`. Mọi ảnh trong batch phải cùng kích thước."""
     import torch
     from torch.nn import functional as F
     from torchvision.ops import nms
@@ -574,11 +646,12 @@ class RetinaFaceSBI:
     """RetinaFace đúng như SelfBlendedImages (package `retinaface-pytorch`), KHÔNG dùng facexlib.
 
     `get_model("resnet50_2020-07-20", max_size=2048, device=device)`.
-    Tăng tốc (18/12/2026): detect theo batch các frame cùng kích thước (`batch` ảnh/lần forward) thay cho
-    từng ảnh. Lần gọi đầu tiên của mỗi process tự đối chiếu batch với `predict_jsons` từng ảnh; lệch thì cảnh
-    báo và quay về từng ảnh. Hết VRAM thì chia đôi batch. Chưa chạy thử trên GPU."""
+    Tăng tốc (18/12/2026): detect theo batch (`batch` ảnh/lần forward) thay cho từng ảnh, đúng logic của bản
+    thư viện đang cài (0.0.7: pad 2048×2048; 0.0.8: không pad). Lần gọi đầu tiên của mỗi process tự đối chiếu
+    batch với `predict_jsons` từng ảnh trên 2 frame; lệch thì in chi tiết và quay về từng ảnh. Hết VRAM thì giảm
+    batch (giữ cho các lần sau). Chưa chạy thử trên GPU."""
 
-    def __init__(self, device: str = "cuda", batch: int = 8):
+    def __init__(self, device: str = "cuda", batch: int = 4):
         self.device = device
         self.batch = max(1, int(batch))
         self._checked = False
@@ -603,6 +676,8 @@ class RetinaFaceSBI:
                 raise
             torch.cuda.empty_cache()
             h = len(rgbs) // 2
+            self.batch = max(1, min(self.batch, h))  # giữ cỡ batch nhỏ hơn cho các lần sau
+            print(f"[cảnh báo] RetinaFace hết VRAM, giảm batch còn {self.batch}", file=sys.stderr)
             return self._chunk(rgbs[:h]) + self._chunk(rgbs[h:])
 
     def detect_batch(self, imgs_bgr: list) -> list[list[FaceDet]]:
@@ -613,16 +688,25 @@ class RetinaFaceSBI:
             if self.batch > 1 and not self._checked and rgbs:
                 self._checked = True
                 pair = rgbs[:2] if len(rgbs) > 1 and rgbs[1].shape == rgbs[0].shape else rgbs[:1]
-                got, want = self._chunk(pair)[0], self._single(rgbs[0])
-                if not _same_faces(got, want):
-                    print("[cảnh báo] RetinaFace batch lệch predict_jsons; quay về detect từng ảnh", file=sys.stderr)
+                got = self._chunk(pair)
+                want = [self._single(x) for x in pair]
+                if not all(_same_faces(g, w) for g, w in zip(got, want)):
+                    try:
+                        ver = importlib.metadata.version("retinaface-pytorch")
+                    except importlib.metadata.PackageNotFoundError:
+                        ver = "?"
+                    print(f"[cảnh báo] RetinaFace batch lệch predict_jsons (retinaface-pytorch {ver}, "
+                          f"{retinaface_variant(self.model)}); quay về detect từng ảnh. "
+                          f"batch={[(d.box.tolist(), round(d.score, 3)) for d in got[0]]} "
+                          f"single={[(d.box.tolist(), round(d.score, 3)) for d in want[0]]}", file=sys.stderr)
                     self.batch = 1
             if self.batch <= 1:
                 return [self._single(x) for x in rgbs]
             out, i = [], 0
+            padded = retinaface_variant(self.model) == "v007"  # 0.0.7 pad mọi ảnh về cùng cỡ
             while i < len(rgbs):
                 j = i + 1
-                while j < len(rgbs) and j - i < self.batch and rgbs[j].shape == rgbs[i].shape:
+                while j < len(rgbs) and j - i < self.batch and (padded or rgbs[j].shape == rgbs[i].shape):
                     j += 1
                 out += self._chunk(rgbs[i:j])
                 i = j
@@ -971,7 +1055,7 @@ class Models:
     """Detector/parser: dùng bản được tiêm (test), nếu không thì tạo muộn khi cần."""
 
     def __init__(self, device: str = "cuda", *, need_det: bool = False, need_parser: bool = False,
-                 det=None, parser=None, det_batch: int = 8, parse_batch: int = 16):
+                 det=None, parser=None, det_batch: int = 4, parse_batch: int = 16):
         self.device, self.need_det, self.need_parser = device, need_det, need_parser
         self.det_batch, self.parse_batch = det_batch, parse_batch
         self._det, self._parser = det, parser
