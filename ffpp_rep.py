@@ -269,7 +269,7 @@ def write_summary(ff: Path, man_raw, man_aug, evals: dict, drops, params: dict, 
         L += [f"Cân bằng vùng rep_{sp}:", "", C._md_table(R.region_rates(df)), "CI bootstrap theo tid:", "",
               C._md_table(R.region_rates_ci(df))]
     L += ["## Tương thích với bộ lọc phía sau (mô phỏng trên rep train)", "",
-          "filter_aug = arm raw_rep_filt và MLLM; MIN_AREA = build_rep_blend.py. k1 = tỉ lệ rep chỉ một vùng.", "",
+          "filter_aug = arm raw_rep_filt và MLLM. k1 = tỉ lệ rep chỉ một vùng.", "",
           C._md_table(R.downstream_report(man_aug))]
 
     L += ["## Số ảnh rep", "", C._md_table(C._counts(man_aug, ["method"]))]

@@ -1,6 +1,6 @@
 """Thuật toán rep (dán bộ phận mặt của fake lên real, nhãn FAKE) và thống kê val để tính ngưỡng.
 
-Dùng bởi `ffpp_rep.py` (và `build_rep_blend.py`). Trạng thái: chưa chạy thử trên FF++/GPU.
+Dùng bởi `ffpp_rep.py`. Trạng thái: chưa chạy thử trên FF++/GPU.
 
 Thay đổi 18/12/2026 so với `preprocess_ffpp.py` (commit 104430c):
 - Bốc vùng CÂN BẰNG (`sample_regions`): bản cũ bốc ngẫu nhiên rồi bốc lại khi tổng diện tích không đủ, nên
@@ -351,15 +351,13 @@ def mask_frac_final(M: np.ndarray, r: float) -> float:
 
 
 def visible_de_map(de: np.ndarray, M: np.ndarray, r: float) -> float:
-    """median ΔE(real, nguồn) trên {M > 0.5·r} với ΔE đã tính sẵn. Rỗng → 0.0."""
+    """median ΔE trên {M > 0.5·r} với bản đồ ΔE đã tính sẵn (thường là ΔE sau paste giữa real và rep). Rỗng → 0.0."""
     region = M > 0.5 * r
     return float(np.median(de[region])) if region.any() else 0.0
 
 
 def visible_de(base: np.ndarray, src: np.ndarray, M: np.ndarray, r: float, blur_sigma: float) -> float:
-    """Khác biệt NỘI DUNG giữa ảnh nền và ảnh nguồn sắp dán: median ΔE(base, src) trên {M > 0.5·r}.
-
-    Đo trước paste nên r không tham gia chọn lọc. Rep phải có giá trị ≥ tau."""
+    """Khác biệt giữa `base` và `src` trên {M > 0.5·r}: median ΔE(base, src)."""
     return visible_de_map(delta_e(base, src, blur_sigma), M, r)
 
 
@@ -663,14 +661,16 @@ def _median_bg(de: np.ndarray, bg: np.ndarray) -> float:
 
 
 def _build_mask(labels: np.ndarray, de: np.ndarray, s: float, rng: np.random.Generator, cfg: Config, params: dict,
-                counts: dict | None = None, src_vis: bool = False):
+                counts: dict | None = None, src_vis: bool = False, *, base: np.ndarray | None = None,
+                src: np.ndarray | None = None, lab_base: np.ndarray | None = None):
     """Mask cho một (frame, method) từ nhãn vùng và ΔE real↔nguồn đã tính. Trả str (lý do bỏ) hoặc dict.
 
     Vùng đủ điều kiện: eligible_regions với rho = params["region_frac"]. Sau erode và mask mềm, phần {M > 0.5·r}
     phải vẫn phủ ≥ rho diện tích các vùng đã chọn và ≥ sàn px; không thì small_mask.
-    Bốc lại tối đa mask_tries lần. Tổ hợp trượt invisible (do nội dung) bị loại khỏi các lượt sau; trượt small_mask
-    (do tham số erode/blur ngẫu nhiên) thì được bốc lại, vì loại ngay sẽ thiên vị chống bộ phận nhỏ (chỉ có một tổ hợp).
-    src_vis=True (rep): median ΔE nội dung trên {M > 0.5·r} phải ≥ tau. Hết lượt/hết tổ hợp → lý do lượt cuối."""
+    Bốc lại tối đa mask_tries lần. Tổ hợp trượt invisible bị loại khỏi các lượt sau; trượt small_mask (do tham số
+    erode/blur ngẫu nhiên) thì được bốc lại, vì loại ngay sẽ thiên vị chống bộ phận nhỏ (chỉ có một tổ hợp).
+    src_vis=True (rep): đo ΔE SAU khi trộn (`paste(base, src, M)` so với `base`; nếu không truyền `base/src` thì
+    xấp xỉ bằng `de * M`) trên {M > 0.5·r} phải ≥ tau, đảm bảo không sinh rep tàng hình dưới nhiễu nền."""
     rho = params["region_frac"]
     dm = dm_mask(de, params["tau"], s)
     fl = floor_px(cfg, labels.size)
@@ -694,14 +694,24 @@ def _build_mask(labels: np.ndarray, de: np.ndarray, s: float, rng: np.random.Gen
             last = "small_mask"
             continue
         dv = float("nan")
+        pasted = None
         if src_vis:
-            dv = visible_de_map(de, M, p["r"])
+            if base is not None and src is not None:
+                pasted = paste(base, src, M)
+                lb = lab_base if lab_base is not None else lab_of(base, cfg.de_blur_sigma)
+                de_eff = de_lab(lb, lab_of(pasted, cfg.de_blur_sigma))
+            else:
+                de_eff = de * M
+            dv = visible_de_map(de_eff, M, p["r"])
             if dv < params["tau"]:
                 last = "invisible"
                 exclude.add(regs)
                 continue
-        return {"M": M, "m0e": m0e, "regs": regs, "erode_k": ek, "p": p, "mask_frac_final": mf,
-                "mask_tries": n_try, "de_vis": dv, "region_px": n_union, "mask_frac_region": cov}
+        out = {"M": M, "m0e": m0e, "regs": regs, "erode_k": ek, "p": p, "mask_frac_final": mf,
+               "mask_tries": n_try, "de_vis": dv, "region_px": n_union, "mask_frac_region": cov}
+        if pasted is not None:
+            out["pasted"] = pasted
+        return out
     return last
 
 
@@ -833,7 +843,8 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, crop_geo: d
             labels = region_labels(parsed[0], pf, eye, cfg, hull_real)
             de = de_lab(lab_real, lab_of(fc, sig))
             seed = item_seed(tid, f, m, seed_tag)
-            res = _build_mask(labels, de, s, np.random.default_rng(seed), cfg, params, counts[m], src_vis=True)
+            res = _build_mask(labels, de, s, np.random.default_rng(seed), cfg, params, counts[m], src_vis=True,
+                              base=rc, src=fc, lab_base=lab_real)
             if isinstance(res, str):
                 drops.append(_adrop(real, f, "frame", "rep", res, m))
                 continue
@@ -841,7 +852,7 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, crop_geo: d
                 counts[m][r] += 1
             rel = base / "rep" / m / tid / f"{f:05d}.jpg"
             mrel = base / "masks" / f"rep_{m}" / tid / f"{f:05d}.png"
-            save_img(out_dir / rel, paste(rc, fc, res["M"]), cfg.jpeg_quality)
+            save_img(out_dir / rel, res.get("pasted", paste(rc, fc, res["M"])), cfg.jpeg_quality)
             save_mask(out_dir / mrel, res["m0e"].astype(np.uint8) * 255)
             rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), tid, real, f, m, res, seed, cfg.jpeg_quality))
     return rows, drops
@@ -912,9 +923,8 @@ def balance_ok(man_aug: pd.DataFrame) -> tuple[bool, dict]:
 
 
 # ---------------- Tương thích với bộ lọc phía sau ----------------
-# Bộ lọc dùng ở bước sau, chép hằng số để mô phỏng (nguồn: detector/ffd/data/augfilter.py, build_rep_blend.py).
+# Bộ lọc dùng ở bước sau, chép hằng số để mô phỏng (nguồn: detector/ffd/data/augfilter.py).
 FILTER_MIN_R = 0.75  # augfilter.FILTER_MIN_R
-BLEND_MIN_AREA = 0.05  # build_rep_blend.MIN_AREA, so với m0e.mean() = cột m0_frac
 
 
 def filter_rep_global(man: pd.DataFrame) -> pd.DataFrame:
@@ -945,9 +955,7 @@ def downstream_report(man: pd.DataFrame) -> pd.DataFrame:
     b = filter_rep_by_regions(man)
     steps = [("không lọc", man),
              ("filter_aug hiện tại (median toàn cục)", g),
-             ("  + blend MIN_AREA (m0_frac ≥ 0.05)", g[g.m0_frac >= BLEND_MIN_AREA]),
-             ("lọc theo median từng tổ hợp vùng (đề xuất)", b),
-             ("  + blend MIN_AREA (m0_frac ≥ 0.05)", b[b.m0_frac >= BLEND_MIN_AREA])]
+             ("lọc theo median từng tổ hợp vùng (đề xuất)", b)]
     rows = []
     for name, df in steps:
         rr = region_rates(df)

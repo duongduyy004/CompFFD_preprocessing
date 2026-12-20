@@ -104,7 +104,7 @@ def test_item_seed_stable():
 def test_load_config_example():
     cfg = C.load_config(HERE / "config.example.yaml")
     assert isinstance(cfg.data_root, Path) and cfg.celebdf_root is None
-    assert cfg.blend_r == (0.25, 0.5, 0.75, 1, 1, 1) and cfg.methods == ("DF", "F2F", "FS", "NT", "FSh")
+    assert cfg.blend_r == (0.75, 1, 1) and cfg.region_frac_grid == (0.1, 0.15, 0.25, 0.35) and cfg.methods == ("DF", "F2F", "FS", "NT", "FSh")
     assert cfg.n_keep == 32 and cfg.eye_dist_ref == 66.07 and cfg.eval_frames_per_tid == 8
 
 

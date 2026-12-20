@@ -24,7 +24,7 @@ boundary_c: 0.20
 geo_iou_min: 0.5
 tau_percentile: 99
 bg_factor: 3.0
-region_frac_grid: [0.1, 0.15, 0.25, 0.35, 0.5]  # tỉ lệ |vùng ∩ D_m| / |vùng| để vùng được dán; chọn trên val
+region_frac_grid: [0.1, 0.15, 0.25, 0.35]  # tỉ lệ |vùng ∩ D_m| / |vùng| để vùng được dán; chọn trên val (bỏ 0.5 làm skin tụt mạnh)
 min_region_px_frac: 0.001  # sàn: |vùng ∩ D_m| ≥ 0.1% diện tích crop (chống nhiễu parsing; cố định, không chỉnh)
 fallback_max: 0.20
 
@@ -35,7 +35,7 @@ erode_k: [3, 19]
 blur1_k: [5, 25]
 blur2_k: [5, 25]
 blur2_sigma: [5, 45]
-blend_r: [0.25, 0.5, 0.75, 1, 1, 1]
+blend_r: [0.75, 1, 1]  # bỏ 0.25/0.5 gây rep tàng hình dưới ngưỡng tau
 mask_tries: 5  # số lượt bốc lại khi small_mask/invisible (tổ hợp đã trượt không bốc lại)
 
 lag_shifts: 3

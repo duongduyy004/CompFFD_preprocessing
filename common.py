@@ -74,7 +74,7 @@ class Config:
     bg_factor: float = 3.0
     # vùng đủ điều kiện để dán: |vùng ∩ D_m| ≥ region_frac × |vùng| và ≥ min_region_px_frac × diện tích crop.
     # region_frac chọn trên val trong lưới (lớn nhất mà tỉ lệ frame không có vùng nào đủ ≤ fallback_max mọi method).
-    region_frac_grid: tuple = (0.1, 0.15, 0.25, 0.35, 0.5)
+    region_frac_grid: tuple = (0.1, 0.15, 0.25, 0.35)
     min_region_px_frac: float = 0.001
     fallback_max: float = 0.20
     # bốc vùng (cân bằng theo vùng, xem rep_core.sample_regions)
@@ -85,7 +85,7 @@ class Config:
     blur1_k: tuple = (5, 25)
     blur2_k: tuple = (5, 25)
     blur2_sigma: tuple = (5, 45)
-    blend_r: tuple = (0.25, 0.5, 0.75, 1, 1, 1)
+    blend_r: tuple = (0.75, 1, 1)
     mask_tries: int = 5
     # lag / context
     lag_shifts: int = 3

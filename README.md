@@ -80,11 +80,16 @@ Bản mới:
 
 `summary_rep.md` có:
 - bảng tỉ lệ vùng, ĐẠT/TRƯỢT theo tiêu chí mỗi vùng ∈ [0.40, 0.65];
-- bảng **tương thích với bộ lọc phía sau**, mô phỏng trên rep train: `filter_aug` (arm `raw_rep_filt`, MLLM) và `MIN_AREA` (`build_rep_blend.py`).
+- bảng **tương thích với bộ lọc phía sau**, mô phỏng trên rep train: `filter_aug` (arm `raw_rep_filt`, MLLM).
 
 rep_val/rep_test lọc theo median `mask_frac_final` **trong cùng tổ hợp vùng**. Median toàn cục làm rớt hàng loạt rep chỉ có một bộ phận.
 
-**Chưa sửa (phía detector):** `augfilter.filter_aug` vẫn lọc theo median toàn cục; `build_rep_blend.MIN_AREA = 0.05` vẫn tính trên crop. Cả hai sẽ kéo tỉ lệ skin lên lại (xem bảng tương thích).
+**Cập nhật 20/12/2026 (sạch rep ngay từ đầu cho `raw_rep`):**
+- Bỏ `0.5` khỏi `region_frac_grid` (chặn ở `0.35` để không làm `skin` tụt mạnh trên val).
+- Đổi `blend_r` thành `[0.75, 1, 1]` (bỏ `0.25, 0.5`) và đo `invisible` **sau khi trộn** (`paste`), triệt tiêu nhóm rep dưới ngưỡng nhiễu nền `tau`.
+- Đã gỡ `build_rep_blend.py` (không dùng `manifest_aug_blend`).
+
+**Chưa sửa (phía detector):** `augfilter.filter_aug` vẫn lọc theo median toàn cục (chỉ ảnh hưởng arm `raw_rep_filt`, không ảnh hưởng `raw_rep`).
 
 ## Tăng tốc (18/12/2026)
 
@@ -121,10 +126,6 @@ Sau khi chạy, xem:
 - `summary_raw.md`, `summary_rep.md`: không có `GATE FAILED`, xem bảng cân bằng vùng;
 - `summary_grid.png`: rep dán đúng bộ phận;
 - `celebdf/summary.md`: đủ 518 video.
-
-## Công cụ khác
-
-`build_rep_blend.py`: dựng `manifest_aug_blend.parquet` từ `manifest_aug`, cho các arm detector `raw_rep_filt_blend`, `raw_rep_filt_mask`, `raw_rep_filt_stress`. Chạy sau `ffpp_rep.py`; chạy lại rep thì phải dựng lại blend.
 
 ## Test (máy local, không cần GPU)
 

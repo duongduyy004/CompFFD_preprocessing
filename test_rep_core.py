@@ -372,7 +372,7 @@ def test_thresholds_rule(cfg, stats_synth):
     rates = R.fallback_rates(stats_synth, 5.0, cfg)
     assert rates[0.1]["DF"] == 0 and rates[0.15]["DF"] == pytest.approx(0.10)
     assert rates[0.25]["DF"] == pytest.approx(0.15) and rates[0.35]["DF"] == pytest.approx(0.30)
-    assert rates[0.5]["FSh"] == 0
+    assert rates[0.35]["FSh"] == 0
     t = R.thresholds(stats_synth, cfg)
     assert t["region_frac"] == 0.25 and t["region_frac_rule_met"]
     assert t["eligibility"]["0.25"]["skin"] == pytest.approx(185 / 200) and t["eligibility"]["0.25"]["eyes"] == 0
@@ -652,8 +652,9 @@ def test_rep_visible_and_invisible(tmp_path, synth_target, cfg, monkeypatch):
     assert {d["reason"] for d in fd_} <= {"invisible", "no_mask", "small_mask"}
 
 
-def test_rep_visibility_independent_of_r(tmp_path, cfg):
-    """ΔE nội dung > tau nhưng sau paste với r = 0.25 thì < tau: đo trên nội dung nên rep r = 0.25 vẫn giữ."""
+def test_rep_visibility_after_paste(tmp_path, cfg):
+    """ΔE nội dung > tau nhưng sau paste với r = 0.25 thì < tau: đo sau paste nên rep r = 0.25 bị loại là invisible,
+    còn r = 1.0 vẫn giữ và de_vis phản ánh ΔE sau paste."""
     real = C.Video("071", "071", "train", "real",
                    write_wh(tmp_path / "real_m.avi", 60, lambda i: np.full((128, 128, 3), 100, np.uint8)))
 
@@ -663,9 +664,12 @@ def test_rep_visibility_independent_of_r(tmp_path, cfg):
         return fr
     fakes = {m: C.Video(f"071_{m}", "071", "train", m, write_wh(tmp_path / f"{m}_m.avi", 60, fk))
              for m in FAKE_METHODS}
-    rows, drops = _aug(target_from(tmp_path, cfg, real, fakes), cfg, tmp_path / "o")
-    assert rows and any(r["r"] == 0.25 for r in rows)
-    assert "invisible" not in {d["reason"] for d in drops}
+    tgt = target_from(tmp_path, cfg, real, fakes)
+    rows_low, drops_low = _aug(tgt, dataclasses.replace(cfg, blend_r=(0.25,)), tmp_path / "o_low")
+    assert not rows_low and "invisible" in {d["reason"] for d in drops_low}
+    rows_hi, drops_hi = _aug(tgt, dataclasses.replace(cfg, blend_r=(1.0,)), tmp_path / "o_hi")
+    assert rows_hi and all(r["de_vis"] >= PARAMS_SYNTH["tau"] for r in rows_hi)
+    assert "invisible" not in {d["reason"] for d in drops_hi}
 
 
 def test_region_rates_ci_cluster_bootstrap():
@@ -712,5 +716,7 @@ def test_downstream_report_and_stratified_filter():
     assert g["skin"] > 0.45 and g["eyes"] < 0.2  # rep skin giữ hết, rep một bộ phận rớt phần lớn
     b = rep.loc["lọc theo median từng tổ hợp vùng (đề xuất)"]
     assert all(b[r] == pytest.approx(0.25, abs=0.03) for r in R.SAMPLE_REGIONS)
+    assert list(rep.index) == ["không lọc", "filter_aug hiện tại (median toàn cục)",
+                               "lọc theo median từng tổ hợp vùng (đề xuất)"]
     med = R.median_by_regions(man)
     assert set(med) == {"eyes", "nose", "mouth", "skin", "*"}
