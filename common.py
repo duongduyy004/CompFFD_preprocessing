@@ -15,6 +15,7 @@ import dataclasses
 import hashlib
 import importlib.metadata
 import json
+import multiprocessing
 import os
 import platform
 import shutil
@@ -1197,7 +1198,8 @@ def run_units(units: list, workers: int, models: Models, retry_failed: bool, lab
                 raise ValueError("--workers > 1 chỉ dùng với detector/parser mặc định (mỗi worker tự nạp model)")
             _prefetch_weights(models)
             threads = max(1, (os.cpu_count() or 1) // workers)
-            with ProcessPoolExecutor(workers, initializer=_worker_init,
+            with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"),
+                                     initializer=_worker_init,
                                      initargs=(models.spec(), threads, show_warnings)) as ex:
                 futs = {ex.submit(_worker_exec, u.func, u.args, u.clean): u for u in todo}
                 try:
