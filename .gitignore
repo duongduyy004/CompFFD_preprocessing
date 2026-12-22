@@ -18,6 +18,7 @@ htmlcov/
 
 # Config riêng của từng máy (bản mẫu: config.example.yaml)
 config.yaml
+config_v3.yaml
 
 # Dữ liệu và output pipeline (không commit; ffpp_splits/ vẫn được theo dõi)
 out/

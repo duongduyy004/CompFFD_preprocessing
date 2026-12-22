@@ -1,4 +1,4 @@
-# Cấu hình chung cho ffpp_raw.py, ffpp_rep.py, celebdf.py (giá trị theo file chốt). Mỗi script chỉ dùng phần của nó.
+# Cấu hình mẫu cho preprocess_ffpp.py (giá trị theo file chốt).
 data_root: "F:/DeepFakeData/FaceForensics++_C23"
 out_root: "out"
 splits_dir: "ffpp_splits"
@@ -24,28 +24,25 @@ boundary_c: 0.20
 geo_iou_min: 0.5
 tau_percentile: 99
 bg_factor: 3.0
-region_frac_grid: [0.1, 0.15, 0.25, 0.35]  # tỉ lệ |vùng ∩ D_m| / |vùng| để vùng được dán; chọn trên val (bỏ 0.5 làm skin tụt mạnh)
-min_region_px_frac: 0.001  # sàn: |vùng ∩ D_m| ≥ 0.1% diện tích crop (chống nhiễu parsing; cố định, không chỉnh)
+min_mask_frac_grid: [0.005, 0.0075, 0.01]
 fallback_max: 0.20
 
-k_choices: [1, 2, 3]  # số vùng k mỗi rep (k = 4 với xác suất p_full_face); vùng cụ thể bốc cân bằng
+k_choices: [1, 2, 3]
 p_full_face: 0.2
+max_tries: 30
 erode_p: 0.3
 erode_k: [3, 19]
 blur1_k: [5, 25]
 blur2_k: [5, 25]
 blur2_sigma: [5, 45]
-blend_r: [0.75, 1, 1]  # bỏ 0.25/0.5 gây rep tàng hình dưới ngưỡng tau
-mask_tries: 5  # số lượt bốc lại khi small_mask/invisible (tổ hợp đã trượt không bốc lại)
+blend_r: [0.25, 0.5, 0.75, 1, 1, 1]
+mask_tries: 5  # bốc lại vùng/mask khi small_mask (1 = hành vi cũ)
 
 lag_shifts: 3
 lag_margin: 0.5
 lag_frac: 0.5
 ctx_scale: 2.0
 eye_dist_ref: 66.07
-
-eval_frames_per_tid: 8  # rep_val/rep_test: số frame mỗi target
-eval_min_r: 0.75        # rep_val/rep_test: lọc như rep_filt (r ≥ 0.75, mask_frac_final ≥ median train)
 
 phash_max_hamming: 8
 mask_keep_ratio_min: 0.5
