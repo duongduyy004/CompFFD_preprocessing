@@ -10,7 +10,7 @@ summary.md, _state/.
 Không tái sử dụng: như ffpp_raw.py (config/code đổi → từ chối, dùng --fresh).
 Chạy:  python celebdf.py --config config.yaml --workers 4 [--fresh]
 Mã thoát: 0 ổn; 1 có video lỗi / worker crash; 2 chốt kiểm hỏng.
-Trạng thái: chưa chạy thử trên GPU (test: trùng từng byte với `--celebdf-keep-all` của bản v2 trên video tổng hợp).
+Trạng thái: đã chạy đủ 518 video trên GPU.
 """
 from __future__ import annotations
 

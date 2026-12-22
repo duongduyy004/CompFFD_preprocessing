@@ -1,6 +1,6 @@
-"""Đầu ra của 3 script phải trùng từng byte với code v2 cũ (`golden_v2.json`) trên cây tổng hợp có các ca khó.
+"""Đầu ra của 3 script phải trùng từng byte với bản đã sinh dữ liệu chính (`golden.json`) trên cây tổng hợp có các ca khó.
 
-Test này hỏng nghĩa là thuật toán đã đổi: dữ liệu sinh ra sẽ KHÔNG còn là v2. Không sinh lại golden để cho qua."""
+Test này hỏng nghĩa là thuật toán đã đổi: dữ liệu sinh ra sẽ KHÔNG còn khớp dữ liệu chính. Không sinh lại golden để cho qua."""
 import json
 
 import pandas as pd

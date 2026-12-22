@@ -1,7 +1,7 @@
 """Cây FF++/Celeb-DF tổng hợp có kết cấu và các ca khó, cùng detector/parser giả phụ thuộc nội dung ảnh.
 
-Dùng cho `test_golden.py`: đầu ra của pipeline trên cây này phải trùng từng byte với code v2
-(tag `preprocessing_v2_monolith`). `golden_v2.json` = SHA-256 đầu ra của code trong tag đó. Đổi cây test, OpenCV hoặc
+Dùng cho `test_golden.py`: đầu ra của pipeline trên cây này phải trùng từng byte với code tham chiếu
+(tag `preprocessing_v2_monolith`). `golden.json` = SHA-256 đầu ra của code trong tag đó. Đổi cây test, OpenCV hoặc
 hệ điều hành thì sinh lại (lấy code cũ từ git, không dùng code hiện tại):
 
   python _golden_tree.py --write"""
@@ -157,7 +157,7 @@ def params_core(ff: Path) -> dict:
                               "fallback")}
 
 
-GOLDEN = Path(__file__).with_name("golden_v2.json")
+GOLDEN = Path(__file__).with_name("golden.json")
 
 
 def env() -> dict:
@@ -184,7 +184,7 @@ def digests(ff: Path, celeb: Path, drops: pd.DataFrame) -> dict:
     """`drops` = drops raw và rep gộp lại (bản cũ một file, bản mới hai file)."""
     raw = pd.read_parquet(ff / "manifest_raw.parquet")
     return {"raw": tree_digest(ff / "raw"), "aug": tree_digest(ff / "aug"), "celebdf": tree_digest(celeb / "test"),
-            "manifest_raw": table_digest(raw.assign(eye_dist=raw.eye_dist.round(3))),  # v2: float32, nay: float64
+            "manifest_raw": table_digest(raw.assign(eye_dist=raw.eye_dist.round(3))),  # bản tham chiếu ghi float32
             "manifest_aug": table_digest(pd.read_parquet(ff / "manifest_aug.parquet")),
             "drops_raw": table_digest(drops[drops.kind == ""]), "drops_rep": table_digest(drops[drops.kind == "rep"]),
             "celebdf_manifest": table_digest(pd.read_parquet(celeb / "manifest.parquet")),
@@ -192,14 +192,14 @@ def digests(ff: Path, celeb: Path, drops: pd.DataFrame) -> dict:
 
 
 def write_golden() -> None:
-    from check_against_v2 import TAG, load_old
+    from check_reference import TAG, load_old
     with tempfile.TemporaryDirectory(prefix="golden_") as w:
         t = build_tree(Path(w))
         old = load_old(Path(w))
         rc = old.main(["--config", str(t.cfg), "--no-progress", "--celebdf-keep-all"], det=GoldenDet(old.FaceDet),
                       parser=GoldenParser())
         if rc != 0:
-            raise RuntimeError(f"code v2 trả mã {rc}")
+            raise RuntimeError(f"code tham chiếu trả mã {rc}")
         ff = t.out / "ffpp"
         d = digests(ff, t.out / "celebdf_full", pd.read_parquet(ff / "drops.parquet"))
     GOLDEN.write_text(json.dumps({"source": TAG, "env": env(), "digests": d}, indent=1), encoding="utf-8")

@@ -376,9 +376,9 @@ def test_cli_setup_silences_warnings_unless_flag(monkeypatch, tmp_path):
     assert calls == [] and "PYTHONWARNINGS" not in os.environ
 
 
-# ---------------- khớp bản v2, chốt an toàn ----------------
+# ---------------- khớp dữ liệu chính, chốt an toàn ----------------
 
-V2_ONLY_DEFAULTS = dict(max_tries=30, mask_tries=5, blend_r=(0.25, 0.5, 0.75, 1, 1, 1),
+PINNED_DEFAULTS = dict(max_tries=30, mask_tries=5, blend_r=(0.25, 0.5, 0.75, 1, 1, 1),
                         min_mask_frac_grid=(0.005, 0.0075, 0.01), n_candidates=48, n_keep=32, min_keep=16)
 
 
@@ -390,13 +390,13 @@ def test_load_config_example(cfg):
             assert getattr(ex, f.name) == getattr(cfg, f.name), f.name
 
 
-def test_defaults_are_v2(cfg):
-    for k, v in V2_ONLY_DEFAULTS.items():
+def test_defaults_pinned(cfg):
+    for k, v in PINNED_DEFAULTS.items():
         assert getattr(cfg, k) == v, k
 
 
-def test_all_output_defaults_pinned_to_v2(cfg):
-    """SHA-256 mọi giá trị mặc định ảnh hưởng đầu ra, tính từ `preprocess_ffpp.Config` (tag preprocessing_v2_monolith)."""
+def test_all_output_defaults_pinned_by_hash(cfg):
+    """SHA-256 mọi giá trị mặc định ảnh hưởng đầu ra."""
     assert C.fields_sha256(cfg, (*C.RAW_FIELDS, *C.REP_FIELDS)) == (
         "bba0212ec077297da5641fac431182e9c97b36687c3ee0761b89a9e035e7115d")
 
@@ -452,7 +452,7 @@ def test_stage_begin_rules(tmp_path):
 @pytest.mark.parametrize("fresh", [False, True])
 @pytest.mark.parametrize("run_json", [None, {"stage": "ffpp_raw"}])
 def test_stage_begin_never_touches_foreign_outputs(tmp_path, fresh, run_json):
-    """Dữ liệu không có dấu của pipeline (v2 cũ: không run.json; v3: run.json khác) → từ chối, không xóa."""
+    """Dữ liệu không có dấu của pipeline (không có run.json, hoặc run.json khác) → từ chối, không xóa."""
     out, sd = tmp_path / "manifest.parquet", tmp_path / "_state"
     out.write_bytes(b"x")
     if run_json is not None:

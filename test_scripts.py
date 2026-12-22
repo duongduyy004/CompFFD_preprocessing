@@ -256,7 +256,7 @@ def _snapshot(root):
 
 @pytest.mark.parametrize("extra", [(), ("--fresh",)])
 @pytest.mark.parametrize("name", ["raw", "celeb", "rep"])
-def test_refuses_v2_out_root(synth, name, extra):
+def test_refuses_main_data_root(synth, name, extra):
     """out_root của preprocess_ffpp.py cũ: cả 3 script dừng, không tạo/sửa/xóa gì, kể cả --fresh."""
     ff = synth.out / "ffpp"
     for p in ("_state/train/000.done", "manifest_raw.parquet", "raw/train/real/000/00000.jpg", "params.json"):
@@ -373,8 +373,8 @@ def test_model_load_failure_deletes_nothing(synth, monkeypatch, name, cls):
         assert _snapshot(synth.out) == before
 
 
-def test_v3_root_refused_by_all(synth):
-    """run.json của v3 không có khóa pipeline: không script nào ghi thêm vào out_root đó."""
+def test_unknown_root_refused_by_all(synth):
+    """run.json không có khóa pipeline: không script nào ghi thêm vào out_root đó."""
     assert raw(synth, "--limit", "1") == 0
     p = synth.out / "ffpp/_state_raw/run.json"
     rec = json.loads(p.read_text(encoding="utf-8"))

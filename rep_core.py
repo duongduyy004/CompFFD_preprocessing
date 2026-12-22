@@ -1,8 +1,8 @@
-"""Thuật toán rep v2 (dán bộ phận mặt của fake lên real, nhãn FAKE) và thống kê val để tính ngưỡng.
+"""Thuật toán rep (dán bộ phận mặt của fake lên real, nhãn FAKE) và thống kê val để tính ngưỡng.
 
-Dùng bởi `ffpp_rep.py`; không có CLI. Chép nguyên văn từ `preprocess_ffpp.py` (tag `preprocessing_v2_monolith`);
-chỉ đổi nguồn hộp crop và eye_dist từ kết quả detect sang manifest_raw. Không sửa thuật toán ở đây nếu không sinh lại
-dữ liệu và train lại: `test_golden.py` giữ đầu ra trùng từng byte với v2.
+Dùng bởi `ffpp_rep.py`; không có CLI. Hộp crop và eye_dist lấy từ manifest_raw.
+Không sửa thuật toán ở đây nếu không sinh lại
+dữ liệu và train lại: `test_golden.py` giữ đầu ra trùng từng byte với bản đã sinh dữ liệu chính.
 """
 from __future__ import annotations
 
@@ -309,7 +309,7 @@ def visible_de(base: np.ndarray, src: np.ndarray, M: np.ndarray, r: float, blur_
     """Khác biệt NỘI DUNG giữa ảnh nền và ảnh nguồn sắp dán: median ΔE(base, src) trên {M > 0.5·r}. Rỗng → 0.0.
 
     Đo trước paste nên r (độ đậm khi dán) không tham gia chọn lọc: phân bố r của rep giữ như lúc bốc
-    (smoke v2: đo sau paste làm rep mất gần hết r = 0.25). Rep phải có giá trị ≥ tau."""
+    (đo sau paste làm rep mất gần hết r = 0.25). Rep phải có giá trị ≥ tau."""
     region = M > 0.5 * r
     if not region.any():
         return 0.0
@@ -358,7 +358,7 @@ def _crop(img: np.ndarray, box) -> np.ndarray:
     return img[y0:y1, x0:x1]
 
 
-# ---- v2: căn fake bị cắt giữa theo chiều rộng (F2F/NT: W làm tròn xuống bội 16, vd 720 -> 704) ----
+# ---- Căn fake bị cắt giữa theo chiều rộng (F2F/NT: W làm tròn xuống bội 16, vd 720 -> 704) ----
 def align_dx(real_size: tuple[int, int], fake_size: tuple[int, int]) -> int | None:
     """Độ lệch cột real -> fake (x_fake = x_real − dx) khi fake là real cắt giữa theo W. Khác H → None."""
     (wr, hr), (wf, hf) = real_size, fake_size

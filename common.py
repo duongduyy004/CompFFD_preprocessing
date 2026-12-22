@@ -4,8 +4,7 @@ Gồm: cấu hình, danh sách video và split, đọc video, detect và chọn 
 (RetinaFace, BiSeNet), nhánh raw cho một video, bộ chạy đơn vị song song (chạy tiếp khi bị ngắt), chốt
 "không tái sử dụng" cho từng stage, tiện ích manifest/summary.
 
-Mọi hàm quyết định nội dung đầu ra chép nguyên văn từ `preprocess_ffpp.py` (tag `preprocessing_v2_monolith`);
-khung stage/worker lấy từ tag `preprocessing_v3`. Trạng thái: chưa chạy thử trên GPU.
+Sửa hàm quyết định nội dung đầu ra thì phải sinh lại dữ liệu và train lại (`test_golden.py` khóa đầu ra).
 """
 from __future__ import annotations
 
@@ -40,7 +39,7 @@ METHOD_DIRS = {"DF": "Deepfakes", "F2F": "Face2Face", "FS": "FaceSwap", "NT": "N
 REAL_DIR = "original"
 SPLITS = ("train", "val", "test")
 HERE = Path(__file__).resolve().parent
-PIPELINE = "v2-split"  # đánh dấu đầu ra do 3 script này sinh (xem stage_begin)
+PIPELINE = "v2-split"  # dấu nhận dạng đã ghi trong dữ liệu trên đĩa, không đổi (xem stage_begin)
 
 
 class GateError(RuntimeError):
@@ -113,8 +112,8 @@ REP_FIELDS = ("methods", "jpeg_quality", "de_blur_sigma", "bg_dilate_frac", "reg
 
 REMOVED_KEYS = {
     "celebdf_dirname": "celebdf.py luôn ghi đủ 518 video vào <out_root>/celebdf/",
-    "region_frac_grid": "chỉ có ở tag preprocessing_v3",
-    "min_region_px_frac": "chỉ có ở tag preprocessing_v3",
+    "region_frac_grid": "không còn dùng",
+    "min_region_px_frac": "không còn dùng",
     "eval_frames_per_tid": "không còn sinh rep val/test",
     "eval_min_r": "không còn sinh rep val/test",
 }
@@ -487,9 +486,9 @@ RETINAFACE_VERSION = "0.0.7"
 
 
 def check_retinaface_version(ver: str | None) -> None:
-    """v2 sinh bằng retinaface-pytorch 0.0.7 (hộp và landmark số nguyên). 0.0.8 trả số thực, làm lệch 98.7% crop."""
+    """Dữ liệu chính sinh bằng retinaface-pytorch 0.0.7 (hộp và landmark số nguyên). 0.0.8 trả số thực, làm lệch 98.7% crop."""
     if ver != RETINAFACE_VERSION:
-        raise GateError(f"cần retinaface-pytorch=={RETINAFACE_VERSION} (bản đã sinh dữ liệu v2), đang cài: {ver}. "
+        raise GateError(f"cần retinaface-pytorch=={RETINAFACE_VERSION} (bản đã sinh dữ liệu chính), đang cài: {ver}. "
                         f"Chạy: python -m pip install --no-deps retinaface-pytorch=={RETINAFACE_VERSION}")
 
 
@@ -631,7 +630,7 @@ def process_raw_video(v: Video, cfg: Config, det: FaceDetector, out_dir: Path, d
                    src_w=W, src_h=H, det_score=float(main.score), face_px=min(bx1 - bx0, by1 - by0),
                    yaw=_yaw_deg(main.kps), w=x1 - x0, h=y1 - y0, jpeg_q=cfg.jpeg_quality)
         if not celeb:
-            # float64 như lúc v2 sinh rep: ffpp_rep.py đọc lại số này, float32 sẽ làm lệch mask ở chữ số cuối
+            # float64: ffpp_rep.py đọc lại số này, float32 sẽ làm lệch mask ở chữ số cuối
             row["eye_dist"] = float(np.linalg.norm(np.asarray(main.kps[1], float) - np.asarray(main.kps[0], float)))
         rows.append(row)
         kept[f] = main
@@ -797,7 +796,7 @@ def _counts(df: pd.DataFrame, by: list) -> pd.DataFrame:
 
 
 def refuse_foreign_root(cfg: Config) -> None:
-    """Không bao giờ chạm vào out_root do script cũ `preprocess_ffpp.py` sinh ra (dữ liệu v2 chính)."""
+    """Không bao giờ chạm vào out_root do script cũ `preprocess_ffpp.py` sinh ra (dữ liệu chính)."""
     root = Path(cfg.out_root)
     for d in (root / "ffpp/_state_raw", root / "ffpp/_state_rep", root / "celebdf/_state"):
         rec = _read_json(d / "run.json")
@@ -805,7 +804,7 @@ def refuse_foreign_root(cfg: Config) -> None:
             raise GateError(f"{d} không phải của pipeline này: không ghi, không xóa (kể cả --fresh). Đổi out_root.")
     old = root / "ffpp" / "_state"
     if old.exists():
-        raise GateError(f"{cfg.out_root} là dữ liệu do preprocess_ffpp.py (v2) sinh ra ({old}): không ghi, không xóa "
+        raise GateError(f"{cfg.out_root} là dữ liệu do preprocess_ffpp.py sinh ra (dữ liệu chính) ({old}): không ghi, không xóa "
                         "(kể cả --fresh). Đổi out_root sang thư mục mới.")
 
 
@@ -813,7 +812,7 @@ def stage_begin(state_dir: Path, stamp: dict, outputs: Sequence[Path], fresh: bo
     """Mở một stage. Quy tắc "không tái sử dụng":
 
     - Có đầu ra hoặc state mà không có run.json của chính pipeline này → GateError, KỂ CẢ `fresh`: dữ liệu không rõ
-      nguồn gốc (v2 cũ, v3) không bao giờ bị script xóa.
+      nguồn gốc không bao giờ bị script xóa.
     - `fresh`: xóa mọi đầu ra của stage (`outputs` và `state_dir`) rồi chạy từ đầu.
     - run.json có stamp KHÁC (config, code hoặc đầu vào đã đổi) → GateError: không trộn kết quả cũ.
     - Cùng stamp → chạy tiếp lần chạy bị ngắt (đơn vị đã `.done` được giữ, đơn vị dở bị dọn và chạy lại).

@@ -1,4 +1,4 @@
-# Tiền xử lý FF++ và Celeb-DF v2 (thuật toán v2)
+# Tiền xử lý FF++ và Celeb-DF v2
 
 Ba script độc lập, sinh crop mặt ở **độ phân giải gốc** (JPEG q95, 4:4:4; mask PNG; không resize):
 
@@ -10,15 +10,8 @@ Ba script độc lập, sinh crop mặt ở **độ phân giải gốc** (JPEG q
 
 `common.py` là phần dùng chung, `rep_core.py` là thuật toán rep.
 
-- **Thuật toán là v2** (dữ liệu của kết quả chính, xem `CompFFD/ket_qua_chinh_v2_2026-12-22.md`). Code tách từ `preprocess_ffpp.py`; `test_golden.py` giữ đầu ra trùng từng byte với bản đó.
-- **Dữ liệu v2 cũ được bảo vệ:** cả ba script từ chối `out_root` do script cũ sinh ra (có `ffpp/_state/`), kể cả khi có `--fresh`. Sinh lại thì dùng thư mục mới.
-- Thiết kế v2: `CompFFD/thiet_ke_preprocessing_v2_2026-11-26.md`. Kế hoạch tách: `CompFFD/ke_hoach_refactor_preprocessing_2026-12-22.md`.
-
-| Tag | Nội dung |
-|---|---|
-| `preprocessing_v1` | ảnh PNG 224 |
-| `preprocessing_v2_monolith` | một script `preprocess_ffpp.py`, cùng `build_rep_blend.py`, `build_rep_eval.py`, `rebuild_aug_v2.py` (đã bỏ) |
-| `preprocessing_v3` | bản 18–21/12, rep cân bằng vùng (không dùng) |
+- `test_golden.py` khóa đầu ra trùng từng byte với bản đã sinh dữ liệu chính.
+- **Dữ liệu chính được bảo vệ:** cả ba script từ chối ghi vào `out_root` có `ffpp/_state/`, kể cả khi có `--fresh`. Sinh lại thì đặt `out_root` là thư mục mới.
 
 ## Cài môi trường (máy GPU, Windows, PowerShell)
 
@@ -41,7 +34,7 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available(), tor
 python -c "import retinaface, facexlib, cv2, tqdm; print('ok')"
 ```
 
-- **`retinaface-pytorch` phải là 0.0.7** (bản đã sinh v2). Bản 0.0.8 làm lệch 98.7% crop; `ffpp_raw.py` và `celebdf.py` từ chối chạy nếu sai bản.
+- **`retinaface-pytorch` phải là 0.0.7** (bản đã sinh dữ liệu chính). Bản 0.0.8 làm lệch 98.7% crop; `ffpp_raw.py` và `celebdf.py` từ chối chạy nếu sai bản.
 - `Activate.ps1` bị chặn: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` (một lần).
 - Không có Python 3.14 (`py -0` để xem): đổi `torch`/`torchvision` trong `requirements-gpu.txt` sang bản có wheel cho Python đang có.
 - Máy local không GPU chỉ để chạy test: `python -m pip install -r requirements.txt`.
@@ -98,12 +91,12 @@ python celebdf.py  --config config.yaml --workers 4 --fresh
     └─ test/{real,fake}/<video_id>/<frame>.jpg, manifest.parquet, drops.parquet, summary.md
 ```
 
-Ảnh và mask có cùng kích thước crop. Khác bản v2 ở ba điểm, không đổi ảnh, mask hay ngưỡng: `drops.parquet` tách thành raw và rep; `eye_dist` ghi float64 (v2 ghi float32); `params.json` có thêm thông tin phiên bản. Vì vậy SHA-256 của các file này khác v2: kiểm dữ liệu sinh lại bằng `python -m ffd.check_v2 --data-root <out_root> --content` (trong `detector/`; chỉ so tập frame và số rep, không so hộp crop hay pixel: phần đó dùng `check_against_v2.py`), và checkpoint v2 vẫn phải chấm trên dữ liệu v2 gốc.
+Ảnh và mask có cùng kích thước crop. Kiểm dữ liệu sinh lại bằng `compare_data.py` (mục cuối).
 
 - Không có `manifest_aug_val/test.parquet` (đã bỏ rep val/test): phần đánh giá theo vùng của MLLM tự bỏ qua.
 - Celeb-DF chỉ yêu cầu detect được mặt (không lọc mặt phụ, mặt nhỏ, góc xoay, số frame tối thiểu) để giữ đủ 518 video.
 
-### Quy tắc aug v2 và các lý do loại mới
+### Quy tắc aug và các lý do loại
 
 - **F2F/NT bị cắt giữa theo chiều rộng** (ví dụ 720 → 704): fake được căn bằng `dx = (W_real − W_fake)//2`.
   - Khác chiều cao: `size_mismatch` (cả video).
@@ -135,19 +128,19 @@ python scan_dataset.py --root <out_root> --out <thư_mục_kết_quả> [--v1 <o
 python -m pytest -q
 ```
 
-Test dùng detector/parser giả và video tổng hợp. `golden_v2.json` là SHA-256 đầu ra của code v2 cũ; chỉ dùng được với đúng phiên bản OpenCV ghi trong đó (khác bản thì test tự bỏ qua).
+Test dùng detector/parser giả và video tổng hợp. `golden.json` là SHA-256 đầu ra chuẩn; chỉ dùng được với đúng phiên bản OpenCV ghi trong đó (khác bản thì test tự bỏ qua).
 
-Đối chiếu với dữ liệu v2 thật (cần torch, facexlib, retinaface-pytorch 0.0.7; chạy được trên CPU):
-
-```powershell
-python check_against_v2.py rep    --v2 <preprocessing_v2> --data <FaceForensics++_C23> --tids 000 003
-python check_against_v2.py detect --v2 <preprocessing_v2> --data <FaceForensics++_C23> --tids 000
-```
-
-So **toàn bộ** dữ liệu sinh lại với v2 gốc (manifest, ngưỡng, từng byte ảnh và mask; chỉ đọc, không cần GPU):
+Đối chiếu với dữ liệu chính (cần torch, facexlib, retinaface-pytorch 0.0.7; chạy được trên CPU):
 
 ```powershell
-python compare_v2.py --v2 <preprocessing_v2> --new <out_root> --parts raw rep celebdf
+python check_reference.py rep    --ref <dữ_liệu_chính> --data <FaceForensics++_C23> --tids 000 003
+python check_reference.py detect --ref <dữ_liệu_chính> --data <FaceForensics++_C23> --tids 000
 ```
 
-Mã thoát `0`: trùng hết. `1`: có lệch, danh sách file ở `outputs/compare_v2/lech_*.csv`.
+So **toàn bộ** dữ liệu sinh lại với dữ liệu chính (manifest, ngưỡng, từng byte ảnh và mask; chỉ đọc, không cần GPU):
+
+```powershell
+python compare_data.py --ref <dữ_liệu_chính> --new <out_root> --parts raw rep celebdf
+```
+
+Mã thoát `0`: trùng hết. `1`: có lệch, danh sách file ở `outputs/compare_data/lech_*.csv`.

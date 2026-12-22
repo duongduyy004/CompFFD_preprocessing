@@ -18,7 +18,6 @@ htmlcov/
 
 # Config riêng của từng máy (bản mẫu: config.example.yaml)
 config.yaml
-config_v3.yaml
 
 # Dữ liệu và output pipeline (không commit; ffpp_splits/ vẫn được theo dõi)
 out/
@@ -40,5 +39,5 @@ Thumbs.db
 # Đầu ra chạy thử (smoke) để trong repo
 preprocessing_v2_smoke/
 
-# Đối chiếu với v2 (check_against_v2.py)
+# Môi trường đối chiếu (check_reference.py)
 .venv_check/

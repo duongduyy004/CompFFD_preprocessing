@@ -1,4 +1,4 @@
-"""Test cho rep_core.py (chuyển từ test_preprocess_ffpp.py của bản v2). Không cần torch/facexlib."""
+"""Test cho rep_core.py. Không cần torch/facexlib."""
 import dataclasses
 import json
 from pathlib import Path

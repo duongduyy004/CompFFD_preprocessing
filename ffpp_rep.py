@@ -1,4 +1,4 @@
-"""Script 2/3 — FF++ rep: ngưỡng từ val → rep cho train (thuật toán v2).
+"""Script 2/3 — FF++ rep: ngưỡng từ val → rep cho train.
 
 Đọc `manifest_raw.parquet` của `ffpp_raw.py` (khung giữ, hộp crop, eye_dist; không detect lại) và video FF++
 gốc. Chỉ cần BiSeNet (không cần RetinaFace).
@@ -15,7 +15,7 @@ xóa rep cũ và chạy lại). Raw chạy lại mà manifest_raw đổi thì re
 
 Chạy:  python ffpp_rep.py --config config.yaml --workers 4 [--fresh]
 Mã thoát: 0 ổn; 1 có target lỗi / worker crash; 2 chốt kiểm hỏng.
-Trạng thái: chưa chạy thử trên GPU (test: trùng từng byte với bản v2 trên video tổng hợp).
+Trạng thái: phần sinh rep đã đối chiếu mẫu với dữ liệu chính trên GPU; chưa chạy đủ, chưa kiểm bước tính ngưỡng trên dữ liệu thật.
 """
 from __future__ import annotations
 

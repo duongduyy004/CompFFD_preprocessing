@@ -8,11 +8,11 @@ crop SBI → JPEG kích thước gốc. Chỉ cần RetinaFace (không cần BiS
   manifest_raw.parquet, drops.parquet (kind ""), summary_raw.md, _state_raw/
 
 Không tái sử dụng: lần chạy mới trên out_root đã có raw của config/code khác bị từ chối; dùng --fresh để xóa và
-chạy lại từ đầu (chỉ xóa đầu ra do chính script này sinh; dữ liệu v2 cũ luôn bị từ chối). Cùng config/code: chạy tiếp lần bị ngắt. Chạy xong mới chạy `ffpp_rep.py`.
+chạy lại từ đầu (chỉ xóa đầu ra do chính script này sinh; dữ liệu chính luôn bị từ chối). Cùng config/code: chạy tiếp lần bị ngắt. Chạy xong mới chạy `ffpp_rep.py`.
 
 Chạy:  python ffpp_raw.py --config config.yaml --workers 4 [--fresh]
 Mã thoát: 0 ổn; 1 có video lỗi / worker crash; 2 chốt kiểm hỏng.
-Trạng thái: chưa chạy thử trên GPU (test: trùng từng byte với bản v2 trên video tổng hợp).
+Trạng thái: đã đối chiếu mẫu với dữ liệu chính trên GPU; chưa chạy đủ toàn bộ video.
 """
 from __future__ import annotations
 
@@ -139,7 +139,7 @@ def run(cfg: C.Config, models: C.Models, *, limit=None, workers=1, fresh=False, 
     errors = C.run_units(units, workers, models, retry_failed, STAGE, progress, show_warnings)
     hashes = C.join_bg(*bg)
 
-    # thứ tự dòng như v2: split → tid → real rồi từng method → frame
+    # thứ tự dòng: split → tid → real rồi từng method → frame
     done = [v for v in sel if C.unit_done(_files(cfg, v)["done"], st)]
     man_raw = C._concat_parquets([_files(cfg, v)["raw"] for v in done], C.RAW_COLS)
     drops = C._concat_parquets([_files(cfg, v)["drops"] for v in done], C.DROP_COLS)

@@ -1,4 +1,4 @@
-"""Quét dataset preprocessing v2 và chấm các chốt C1, C3–C6 (thiet_ke_preprocessing_v2_2026-11-26.md, mục 5).
+"""Quét dataset preprocessing và chấm các chốt C1, C3–C6.
 
 C2 (seam sạch) đã bỏ cùng seam ngày 02/12/2026. Manifest cũ còn dòng seam thì các dòng đó bị bỏ qua khi quét.
 
@@ -7,7 +7,7 @@ trên mask > 127; `d_far` là trung bình đó trên vùng ngoài mask nới `fa
 co giãn theo bề rộng crop vì M lan ra ngoài m0e tỉ lệ với cỡ mặt).
 
 Cách chạy:
-    python scan_dataset.py --root <processed/preprocessing_v2> --out <results/scan_v2> [--v1 <processed/preprocessing_v1>]
+    python scan_dataset.py --root <out_root> --out <thư_mục_kết_quả> [--v1 <processed/preprocessing_v1>]
 Mã thoát: 0 nếu mọi chốt đạt, 1 nếu có chốt trượt.
 """
 from __future__ import annotations
@@ -100,7 +100,7 @@ def scan_aug(ff: Path, man_raw: pd.DataFrame, man_aug: pd.DataFrame, workers: in
 
 
 def _c6_one(a: tuple) -> float:
-    """Mean |v2 resize về cỡ v1 − v1| cho một cặp đường dẫn (inf nếu đọc lỗi)."""
+    """Mean |ảnh resize về cỡ v1 − v1| cho một cặp đường dẫn (inf nếu đọc lỗi)."""
     p2, p1 = a
     x, y = cv2.imread(p2), cv2.imread(p1)
     if x is None or y is None:
@@ -110,8 +110,8 @@ def _c6_one(a: tuple) -> float:
 
 
 def _c6(ff: Path, v1: Path, man_raw: pd.DataFrame, workers: int = 1) -> dict:
-    """Raw v2 khớp v1: cùng tập frame (khóa theo đường dẫn tương đối, vì video_id fake trùng giữa các method),
-    và ảnh v2 resize về kích thước v1 (INTER_LINEAR) gần ảnh v1."""
+    """Raw khớp v1: cùng tập frame (khóa theo đường dẫn tương đối, vì video_id fake trùng giữa các method),
+    và ảnh resize về kích thước v1 (INTER_LINEAR) gần ảnh v1."""
     v1raw = pd.read_parquet(v1 / "ffpp" / "manifest_raw.parquet")
     k2 = {p[:-4] + ".png": p for p in man_raw.path}
     k1 = set(v1raw.path)
@@ -165,14 +165,14 @@ def gates(basic: pd.DataFrame, aug: pd.DataFrame, man_aug: pd.DataFrame, drops: 
 
 
 def _gates_md(g: dict) -> str:
-    L = ["# Chốt kiểm preprocessing v2", "", "| chốt | đạt | giá trị |", "|---|---|---|"]
+    L = ["# Chốt kiểm preprocessing", "", "| chốt | đạt | giá trị |", "|---|---|---|"]
     for k, v in g.items():
         L.append(f"| {k} | {'✔' if v['pass'] else '✘'} | `{json.dumps(v['value'], ensure_ascii=False)}` |")
     return "\n".join(L) + "\n"
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Quét dataset preprocessing v2 và chấm chốt C1, C3–C6")
+    ap = argparse.ArgumentParser(description="Quét dataset preprocessing và chấm chốt C1, C3–C6")
     ap.add_argument("--root", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--v1", type=Path, default=None)
@@ -182,7 +182,7 @@ def main(argv=None) -> int:
     man_raw = pd.read_parquet(ff / "manifest_raw.parquet")
     man_aug = pd.read_parquet(ff / "manifest_aug.parquet")
     man_aug = man_aug[man_aug.kind == "rep"].reset_index(drop=True)  # manifest cũ có thể còn dòng seam
-    # v2 cũ: một drops.parquet; bản 3 script: raw ở drops.parquet, rep ở drops_rep.parquet
+    # Dữ liệu chính: một drops.parquet; dữ liệu sinh bằng 3 script: raw ở drops.parquet, rep ở drops_rep.parquet
     parts = [pd.read_parquet(p) for p in (ff / "drops.parquet", ff / "drops_rep.parquet") if p.exists()]
     parts = [d for d in parts if len(d)]
     drops = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["level", "reason"])

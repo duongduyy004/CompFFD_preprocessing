@@ -7,7 +7,7 @@
 torch==2.14.1+cu130
 torchvision==0.29.1+cu130
 -r requirements.txt
-# BiSeNet. Chưa ghim (bản dùng cho v2 không được ghi lại; 0.3.0 là bản mới nhất lúc đó).
+# BiSeNet. Chưa ghim (bản dùng cho dữ liệu chính không được ghi lại; 0.3.0 là bản mới nhất lúc đó).
 facexlib
-# RetinaFace: BẮT BUỘC 0.0.7, bản đã sinh dữ liệu v2 (0.0.8 trả hộp số thực, lệch 98.7% crop).
+# RetinaFace: BẮT BUỘC 0.0.7, bản đã sinh dữ liệu chính (0.0.8 trả hộp số thực, lệch 98.7% crop).
 retinaface-pytorch==0.0.7

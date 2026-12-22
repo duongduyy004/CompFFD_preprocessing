@@ -1,4 +1,4 @@
-"""Test cho compare_v2.py: hai cây giống nhau phải đạt; mỗi kiểu lệch phải bị bắt (video tổng hợp, model giả)."""
+"""Test cho compare_data.py: hai cây giống nhau phải đạt; mỗi kiểu lệch phải bị bắt (video tổng hợp, model giả)."""
 import json
 import shutil
 
@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 import celebdf
-import compare_v2 as V
+import compare_data as V
 import ffpp_raw
 import ffpp_rep
 from _synth import FakeDet, FakeParser, synth_tree
@@ -25,12 +25,12 @@ def base(tmp_path_factory):
 
 @pytest.fixture
 def pair(base, tmp_path):
-    shutil.copytree(base, tmp_path / "v2")
-    return tmp_path / "v2", base
+    shutil.copytree(base, tmp_path / "ref")
+    return tmp_path / "ref", base
 
 
-def run(v2, new, *parts):
-    return V.main(["--v2", str(v2), "--new", str(new), "--parts", *parts, "--out", str(v2.parent / "rep")])
+def run(ref, new, *parts):
+    return V.main(["--ref", str(ref), "--new", str(new), "--parts", *parts, "--out", str(ref.parent / "rep")])
 
 
 def edit(p, fn):
@@ -83,7 +83,7 @@ def test_params(pair):
 
 
 def test_celebdf_official_digest(pair, monkeypatch):
-    """v2 thiếu một video (bộ 495 cũ) vẫn đạt; nhưng bộ mới phải đúng tập frame của bộ 518 chính thức."""
+    """ref thiếu một video (bộ 495 cũ) vẫn đạt; nhưng bộ mới phải đúng tập frame của bộ 518 chính thức."""
     m = pair[0] / "celebdf/manifest.parquet"
     full = pd.read_parquet(m)
     edit(m, lambda d: d[d.video_id != d.video_id.iloc[0]])
