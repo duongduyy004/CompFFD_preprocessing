@@ -395,11 +395,10 @@ def test_defaults_are_v2(cfg):
         assert getattr(cfg, k) == v, k
 
 
-def test_defaults_match_monolith(cfg):
-    old = pytest.importorskip("preprocess_ffpp").Config(cfg.data_root, cfg.out_root, cfg.splits_dir)
-    names = {f.name for f in C.dataclasses.fields(old)} - {"celebdf_dirname"}
-    assert names == {f.name for f in C.dataclasses.fields(cfg)}
-    assert all(getattr(old, n) == getattr(cfg, n) for n in names)
+def test_all_output_defaults_pinned_to_v2(cfg):
+    """SHA-256 mọi giá trị mặc định ảnh hưởng đầu ra, tính từ `preprocess_ffpp.Config` (tag preprocessing_v2_monolith)."""
+    assert C.fields_sha256(cfg, (*C.RAW_FIELDS, *C.REP_FIELDS)) == (
+        "bba0212ec077297da5641fac431182e9c97b36687c3ee0761b89a9e035e7115d")
 
 
 def _yaml(tmp_path, line):
