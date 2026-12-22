@@ -143,3 +143,11 @@ Test dùng detector/parser giả và video tổng hợp. `golden_v2.json` là SH
 python check_against_v2.py rep    --v2 <preprocessing_v2> --data <FaceForensics++_C23> --tids 000 003
 python check_against_v2.py detect --v2 <preprocessing_v2> --data <FaceForensics++_C23> --tids 000
 ```
+
+So **toàn bộ** dữ liệu sinh lại với v2 gốc (manifest, ngưỡng, từng byte ảnh và mask; chỉ đọc, không cần GPU):
+
+```powershell
+python compare_v2.py --v2 <preprocessing_v2> --new <out_root> --parts raw rep celebdf
+```
+
+Mã thoát `0`: trùng hết. `1`: có lệch, danh sách file ở `outputs/compare_v2/lech_*.csv`.
