@@ -107,8 +107,8 @@ def run(cfg: C.Config, models: C.Models, *, limit=None, workers=1, fresh=False, 
         progress=True, show_warnings=False) -> list:
     if cfg.celebdf_root is None:
         raise C.GateError("celebdf.py cần celebdf_root trong config")
-    models.preflight()
     C.refuse_foreign_root(cfg)
+    models.preflight(workers)
     cfg = dataclasses.replace(cfg, **KEEP_ALL_OVERRIDES)
     root = Path(cfg.celebdf_root)
     lst = root / CELEB_LIST

@@ -79,7 +79,8 @@ python celebdf.py  --config config.yaml --workers 4 --fresh
 | `--retry-failed` | chạy lại đơn vị lỗi ở lần trước (mặc định bỏ qua) |
 | `--no-progress`, `--show-warnings` | tắt thanh tiến trình; hiện cảnh báo thư viện |
 
-- Bị ngắt thì chạy lại cùng lệnh **không có** `--fresh`: phần đã xong được giữ, phần dở tự dọn.
+- Bị ngắt thì chạy lại cùng lệnh **không có** `--fresh`: phần đã xong được giữ, phần dở tự dọn. Riêng khi bị ngắt lúc đang xóa, script yêu cầu chạy lại với `--fresh`.
+- `ffpp_rep.py` từ chối nếu raw chạy với config khác, hoặc raw mới chạy thử bằng `--limit` nhỏ hơn.
 - Đổi config, code hoặc đầu vào thì script từ chối trộn kết quả cũ và yêu cầu `--fresh`. `manifest_raw` đổi thì rep phải chạy lại.
 - Mã thoát: `0` ổn; `1` có đơn vị lỗi hoặc worker crash (chạy lại; crash thì giảm `--workers`); `2` chốt kiểm hỏng (xem dòng `[GATE]`).
 
@@ -97,7 +98,7 @@ python celebdf.py  --config config.yaml --workers 4 --fresh
     └─ test/{real,fake}/<video_id>/<frame>.jpg, manifest.parquet, drops.parquet, summary.md
 ```
 
-Ảnh và mask có cùng kích thước crop. Khác bản v2 ở ba điểm, không đổi ảnh, mask hay ngưỡng: `drops.parquet` tách thành raw và rep; `eye_dist` ghi float64 (v2 ghi float32); `params.json` có thêm thông tin phiên bản. Vì vậy SHA-256 của các file này khác v2: kiểm dữ liệu sinh lại bằng `python -m ffd.check_v2 --content` (trong `detector/`), và checkpoint v2 vẫn phải chấm trên dữ liệu v2 gốc.
+Ảnh và mask có cùng kích thước crop. Khác bản v2 ở ba điểm, không đổi ảnh, mask hay ngưỡng: `drops.parquet` tách thành raw và rep; `eye_dist` ghi float64 (v2 ghi float32); `params.json` có thêm thông tin phiên bản. Vì vậy SHA-256 của các file này khác v2: kiểm dữ liệu sinh lại bằng `python -m ffd.check_v2 --data-root <out_root> --content` (trong `detector/`; chỉ so tập frame và số rep, không so hộp crop hay pixel: phần đó dùng `check_against_v2.py`), và checkpoint v2 vẫn phải chấm trên dữ liệu v2 gốc.
 
 - Không có `manifest_aug_val/test.parquet` (đã bỏ rep val/test): phần đánh giá theo vùng của MLLM tự bỏ qua.
 - Celeb-DF chỉ yêu cầu detect được mặt (không lọc mặt phụ, mặt nhỏ, góc xoay, số frame tối thiểu) để giữ đủ 518 video.

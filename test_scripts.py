@@ -246,7 +246,7 @@ def test_limit(synth):
     assert raw(synth, "--limit", "1") == 0
     man = pd.read_parquet(synth.out / "ffpp/manifest_raw.parquet")
     assert man.groupby("split").tid.nunique().to_dict() == {s: 1 for s in C.SPLITS}
-    assert rep(synth) == 0
+    assert rep(synth, "--limit", "1") == 0
     assert set(pd.read_parquet(synth.out / "ffpp/manifest_aug.parquet").tid) == {E2E_SPLITS["train"][0][0]}
 
 
@@ -290,11 +290,11 @@ def test_celebdf_without_root_is_gate(synth):
 
 
 def test_rep_refuses_changed_manifest_raw(synth):
-    assert raw(synth, "--limit", "1") == 0 and rep(synth) == 0
+    assert raw(synth, "--limit", "1") == 0 and rep(synth, "--limit", "1") == 0
     p = synth.out / "ffpp/manifest_raw.parquet"
     m = pd.read_parquet(p)
     C._write_parquet(p, m.iloc[:-1], C.RAW_COLS)
-    assert rep(synth) == 2 and rep(synth, "--fresh") == 2
+    assert rep(synth, "--limit", "1") == 2 and rep(synth, "--limit", "1", "--fresh") == 2
     assert (synth.out / "ffpp/manifest_aug.parquet").exists()  # từ chối trước khi xóa
 
 
@@ -316,3 +316,70 @@ def test_summary_rep_lists_video_drop_reasons(tmp_path):
     txt = (tmp_path / "summary_rep.md").read_text(encoding="utf-8")
     for t in ("071/NT/size_mismatch", "071/FSh/unreadable", "071/DF/lag"):
         assert t in txt
+
+
+# ---------------- lỗi tìm ra khi review ----------------
+
+
+def test_interrupted_fresh_cannot_be_resumed_silently(synth, monkeypatch):
+    """--fresh bị ngắt sau khi xóa ảnh: chạy lại không --fresh phải từ chối, không báo 0 với ảnh bị mất."""
+    assert raw(synth, "--limit", "1") == 0
+    orig, n = C.shutil.rmtree, []
+
+    def once(p, *a, **k):
+        orig(p, *a, **k)
+        n.append(p)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(C.shutil, "rmtree", once)
+    with pytest.raises(KeyboardInterrupt):
+        raw(synth, "--limit", "1", "--fresh")
+    monkeypatch.setattr(C.shutil, "rmtree", orig)
+    assert n and not (synth.out / "ffpp/raw").exists()
+    assert raw(synth, "--limit", "1") == 2
+    assert rep(synth, "--limit", "1") == 2
+    assert raw(synth, "--limit", "1", "--fresh") == 0
+    man = pd.read_parquet(synth.out / "ffpp/manifest_raw.parquet")
+    assert all((synth.out / "ffpp" / p).exists() for p in man.path)
+
+
+@pytest.mark.parametrize("line", ["jpeg_quality: 60", "crop_margin_w: 0.3"])
+def test_rep_refuses_raw_made_with_other_config(synth, line):
+    """raw q95 + rep q60 = mức nén lộ nhãn: phải từ chối."""
+    assert raw(synth, "--limit", "1") == 0
+    _append_cfg(synth, line)
+    assert rep(synth, "--limit", "1") == 2
+    assert not (synth.out / "ffpp/params.json").exists()
+
+
+def test_rep_refuses_limited_raw(synth):
+    assert raw(synth, "--limit", "1") == 0
+    assert rep(synth) == 2 and rep(synth, "--limit", "2") == 2
+    assert not (synth.out / "ffpp/params.json").exists()
+    assert rep(synth, "--limit", "1") == 0
+
+
+@pytest.mark.parametrize("name,cls", [("raw", "RetinaFaceSBI"), ("rep", "BiSeNetParser")])
+def test_model_load_failure_deletes_nothing(synth, monkeypatch, name, cls):
+    assert raw(synth, "--limit", "1") == 0 and rep(synth, "--limit", "1") == 0
+    before = _snapshot(synth.out)
+
+    def boom(*a, **k):
+        raise ModuleNotFoundError("facexlib")
+    monkeypatch.setattr(C, cls, boom)
+    monkeypatch.setattr(C, "_installed", lambda pkg: "0.0.7")
+    mod = {"raw": ffpp_raw, "rep": ffpp_rep}[name]
+    for w in ("1", "2"):
+        assert mod.main(["--config", str(synth.cfg), "--no-progress", "--limit", "1", "--fresh", "--workers", w]) == 2
+        assert _snapshot(synth.out) == before
+
+
+def test_v3_root_refused_by_all(synth):
+    """run.json của v3 không có khóa pipeline: không script nào ghi thêm vào out_root đó."""
+    assert raw(synth, "--limit", "1") == 0
+    p = synth.out / "ffpp/_state_raw/run.json"
+    rec = json.loads(p.read_text(encoding="utf-8"))
+    del rec["pipeline"]
+    p.write_text(json.dumps(rec), encoding="utf-8")
+    before = _snapshot(synth.out)
+    assert raw(synth) == 2 and rep(synth, "--limit", "1") == 2 and celeb(synth) == 2
+    assert _snapshot(synth.out) == before

@@ -114,8 +114,8 @@ def write_summary(ff: Path, man_raw, drops, near, errors, counts, cfg, gate_fail
 def run(cfg: C.Config, models: C.Models, *, limit=None, workers=1, fresh=False, retry_failed=False,
         progress=True, show_warnings=False) -> list:
     ff = ffpp_dir(cfg)
-    models.preflight()
     C.refuse_foreign_root(cfg)
+    models.preflight(workers)
     vids = C.ffpp_videos(cfg)
     counts = C.video_counts(vids)
     targets = C.ffpp_targets(vids)

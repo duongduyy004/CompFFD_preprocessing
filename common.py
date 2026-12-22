@@ -798,7 +798,12 @@ def _counts(df: pd.DataFrame, by: list) -> pd.DataFrame:
 
 def refuse_foreign_root(cfg: Config) -> None:
     """Không bao giờ chạm vào out_root do script cũ `preprocess_ffpp.py` sinh ra (dữ liệu v2 chính)."""
-    old = Path(cfg.out_root) / "ffpp" / "_state"
+    root = Path(cfg.out_root)
+    for d in (root / "ffpp/_state_raw", root / "ffpp/_state_rep", root / "celebdf/_state"):
+        rec = _read_json(d / "run.json")
+        if d.exists() and any(d.iterdir()) and (not isinstance(rec, dict) or rec.get("pipeline") != PIPELINE):
+            raise GateError(f"{d} không phải của pipeline này: không ghi, không xóa (kể cả --fresh). Đổi out_root.")
+    old = root / "ffpp" / "_state"
     if old.exists():
         raise GateError(f"{cfg.out_root} là dữ liệu do preprocess_ffpp.py (v2) sinh ra ({old}): không ghi, không xóa "
                         "(kể cả --fresh). Đổi out_root sang thư mục mới.")
@@ -824,7 +829,10 @@ def stage_begin(state_dir: Path, stamp: dict, outputs: Sequence[Path], fresh: bo
         raise GateError(f"đã có đầu ra không phải của pipeline này ({stale[:3]}). Script không xóa dữ liệu đó: "
                         "đổi out_root, hoặc tự xóa bằng tay nếu chắc chắn.")
     if fresh:
-        for p in [*outputs, state_dir]:  # state_dir xóa sau cùng: bị ngắt giữa chừng thì vẫn nhận ra nguồn gốc
+        # Đánh dấu TRƯỚC khi xóa: bị ngắt giữa chừng thì lần sau (không --fresh) bị từ chối thay vì coi các .done cũ
+        # là đã xong trong khi ảnh đã mất. run.json là thứ cuối cùng bị thay.
+        _write_json(run, {"pipeline": PIPELINE, "fresh_dang_do": True})
+        for p in [*outputs, *(q for q in state_dir.iterdir() if q != run)]:
             p = Path(p)
             if p.is_dir():
                 shutil.rmtree(p)
@@ -896,10 +904,27 @@ class Models:
     def spec(self) -> tuple:
         return (self.device, self.need_det, self.need_parser)
 
-    def preflight(self) -> None:
-        """Kiểm phiên bản thư viện trước khi stage xóa hoặc ghi bất cứ thứ gì."""
-        if self.need_det and self._det is None:
+    def preflight(self, workers: int = 1) -> None:
+        """Kiểm phiên bản, GPU và nạp thử model TRƯỚC khi stage xóa hoặc ghi bất cứ thứ gì. Lỗi → GateError.
+
+        workers = 1: nạp luôn model sẽ dùng. workers > 1: dựng trên CPU để tải trọng số vào cache một lần (tránh
+        các worker cùng tải một file), rồi bỏ; process cha không giữ model trên GPU."""
+        det, parser = self.need_det and self._det is None, self.need_parser and self._parser is None
+        if det:
             check_retinaface_version(_installed("retinaface-pytorch"))
+        try:
+            if (det or parser) and str(self.device).startswith("cuda"):
+                import torch
+                if not torch.cuda.is_available():
+                    raise RuntimeError("torch không thấy GPU (torch.cuda.is_available() = False)")
+            if workers <= 1:
+                _ = det and self.det, parser and self.parser
+            else:
+                _ = det and RetinaFaceSBI("cpu"), parser and BiSeNetParser("cpu")
+        except GateError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise GateError(f"không nạp được model ({type(e).__name__}: {e}); chưa xóa hay ghi gì") from e
 
 
 def _exec_unit(func, args, clean, models) -> dict | None:
@@ -959,14 +984,6 @@ def _collect(futs: dict, finish) -> None:
         finish(futs[fut], res)
 
 
-def _prefetch_weights(models: Models) -> None:
-    """Dựng model trên CPU một lần ở process cha để tải trọng số vào cache trước khi các worker khởi động."""
-    if models.need_det:
-        RetinaFaceSBI(device="cpu")
-    if models.need_parser:
-        BiSeNetParser(device="cpu")
-
-
 def run_units(units: list, workers: int, models: Models, retry_failed: bool, label: str,
               progress: bool = True, show_warnings: bool = False) -> list:
     """Chạy các đơn vị chưa `.done`. Trả list key bị lỗi (lỗi mới + lỗi cũ bị bỏ qua khi không --retry-failed)."""
@@ -997,12 +1014,13 @@ def run_units(units: list, workers: int, models: Models, retry_failed: bool, lab
             tqdm.write(f"[lỗi] {label} {u.key}: {res['type']}: {res['message']}", file=sys.stderr)
 
         if workers <= 1 or len(todo) <= 1:
+            if todo:
+                models.preflight()  # ngoài _exec_unit: lỗi nạp model không bị ghi thành lỗi của từng đơn vị
             for u in todo:
                 finish(u, _exec_unit(u.func, u.args, u.clean, models))
         else:
             if models.injected:
                 raise ValueError("--workers > 1 chỉ dùng với detector/parser mặc định (mỗi worker tự nạp model)")
-            _prefetch_weights(models)
             threads = max(1, (os.cpu_count() or 1) // workers)
             with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"),
                                      initializer=_worker_init,

@@ -53,8 +53,8 @@ def outputs(cfg: C.Config) -> list[Path]:
 # ---------------- đầu vào từ stage raw ----------------
 
 
-def load_raw(cfg: C.Config) -> tuple[pd.DataFrame, str]:
-    """manifest_raw của một lần chạy ffpp_raw.py đã xong, không lỗi. Trả (manifest, sha256)."""
+def load_raw(cfg: C.Config, limit: int | None = None) -> tuple[pd.DataFrame, str]:
+    """manifest_raw của một lần chạy ffpp_raw.py đã xong, không lỗi, cùng config raw. Trả (manifest, sha256)."""
     ff = ffpp_dir(cfg)
     info = C._read_json(ff / "_state_raw" / "complete.json")
     mp = ff / "manifest_raw.parquet"
@@ -62,6 +62,15 @@ def load_raw(cfg: C.Config) -> tuple[pd.DataFrame, str]:
         raise C.GateError(f"chưa có kết quả ffpp_raw.py hoàn chỉnh trong {ff} (chạy ffpp_raw.py trước)")
     if info.get("errors"):
         raise C.GateError(f"ffpp_raw.py còn {len(info['errors'])} video lỗi: chạy lại ffpp_raw.py --retry-failed")
+    run_ = C._read_json(ff / "_state_raw" / "run.json") or {}
+    if run_.get("config_sha256") != C.fields_sha256(cfg, C.RAW_FIELDS) or \
+            run_.get("splits") != C._sha_json(C.load_splits(cfg.splits_dir)):
+        raise C.GateError("ffpp_raw.py đã chạy với config hoặc split khác config hiện tại (vd jpeg_quality khác nhau "
+                          "giữa raw và rep sẽ làm lộ nhãn). Sửa config cho khớp, hoặc chạy lại ffpp_raw.py --fresh")
+    lim = info.get("limit")
+    if lim is not None and (limit is None or limit > lim):
+        raise C.GateError(f"ffpp_raw.py mới chạy thử với --limit {lim}: ngưỡng sẽ tính trên quá ít target val. "
+                          f"Chạy đủ ffpp_raw.py --fresh, hoặc chạy thử rep với --limit {lim}")
     sha = C._sha256_file(mp)
     if sha != info.get("manifest_raw_sha256"):
         raise C.GateError("manifest_raw.parquet đã bị sửa sau khi ffpp_raw.py chạy xong")
@@ -246,9 +255,9 @@ def _merge(cfg, tids, st) -> tuple[pd.DataFrame, pd.DataFrame]:
 def run(cfg: C.Config, models: C.Models, *, limit=None, workers=1, fresh=False, retry_failed=False,
         progress=True, show_warnings=False) -> list:
     ff = ffpp_dir(cfg)
-    models.preflight()
     C.refuse_foreign_root(cfg)
-    man_raw, raw_sha = load_raw(cfg)
+    man_raw, raw_sha = load_raw(cfg, limit)
+    models.preflight(workers)
     geo = real_geo(man_raw)
     targets = C.ffpp_targets(C.ffpp_videos(cfg))
     sel = {s: [t for t in targets[s] if t.tid in geo[s]] for s in ("train", "val")}
