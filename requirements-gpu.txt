@@ -7,6 +7,7 @@
 torch==2.14.1+cu130
 torchvision==0.29.1+cu130
 -r requirements.txt
-# Chỉ cần cho extract (RetinaFace, BiSeNet). Chưa ghim: chưa cài ở máy local.
+# BiSeNet. Chưa ghim (bản dùng cho v2 không được ghi lại; 0.3.0 là bản mới nhất lúc đó).
 facexlib
-retinaface-pytorch
+# RetinaFace: BẮT BUỘC 0.0.7, bản đã sinh dữ liệu v2 (0.0.8 trả hộp số thực, lệch 98.7% crop).
+retinaface-pytorch==0.0.7

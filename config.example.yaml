@@ -1,4 +1,4 @@
-# Cấu hình mẫu cho preprocess_ffpp.py (giá trị theo file chốt).
+# Cấu hình mẫu, dùng chung cho ffpp_raw.py, ffpp_rep.py, celebdf.py (giá trị v2 đã chốt).
 data_root: "F:/DeepFakeData/FaceForensics++_C23"
 out_root: "out"
 splits_dir: "ffpp_splits"
