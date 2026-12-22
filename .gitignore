@@ -39,3 +39,6 @@ Thumbs.db
 
 # Đầu ra chạy thử (smoke) để trong repo
 preprocessing_v2_smoke/
+
+# Đối chiếu với v2 (check_against_v2.py)
+.venv_check/

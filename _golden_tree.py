@@ -31,10 +31,10 @@ def _write(path: Path, frames: list) -> None:
     vw.release()
 
 
-def _real(seed: int, n: int = N) -> list:
+def _real(seed: int, n: int = N, ramp: int = 2) -> list:
     rng = np.random.default_rng(seed)
-    base = cv2.resize(rng.integers(30, 170, (10, 10, 3), dtype=np.uint8), (SIZE, SIZE), interpolation=cv2.INTER_CUBIC)
-    return [np.clip(base.astype(int) + i, 0, 255).astype(np.uint8) for i in range(n)]
+    base = cv2.resize(rng.integers(30, 140, (10, 10, 3), dtype=np.uint8), (SIZE, SIZE), interpolation=cv2.INTER_CUBIC)
+    return [np.clip(base.astype(int) + ramp * i, 0, 255).astype(np.uint8) for i in range(n)]
 
 
 def _fake(real: list, m: str, seed: int) -> list:
@@ -43,7 +43,12 @@ def _fake(real: list, m: str, seed: int) -> list:
     amp = np.zeros((SIZE, SIZE, 1), np.float32)
     for y0, y1, x0, x1 in PATCH[m]:
         amp[y0:y1, x0:x1] = 1
-    return [np.clip(f + tex * amp, 0, 255).astype(np.uint8) for f in real]
+    if m == "NT":  # sửa nhẹ, đậm dần theo frame: sinh ca no_mask / small_mask / invisible
+        gain = [0.10 + 0.8 * i / len(real) for i in range(len(real))]
+    else:
+        gain = [1.0] * len(real)
+    tint = rng.integers(-1, 2, 3) * 1.5  # sai khác nén/màu ở nền: misaligned_thr > 0
+    return [np.clip(f + tex * amp * g + tint, 0, 255).astype(np.uint8) for f, g in zip(real, gain)]
 
 
 def build_tree(root: Path) -> SimpleNamespace:
@@ -55,7 +60,7 @@ def build_tree(root: Path) -> SimpleNamespace:
         for a, b in pairs:
             for x, y in ((a, b), (b, a)):
                 k += 1
-                real = _real(k)
+                real = _real(k + 40, ramp=0) if x == "001" else _real(k)  # 001: cảnh tĩnh, để lệch nền không bị tính là lệch pha
                 _write(data / "original" / f"{x}.mp4", real)
                 for j, (m, d) in enumerate(DIRS.items()):
                     p = data / d / f"{x}_{y}.mp4"
@@ -67,7 +72,8 @@ def build_tree(root: Path) -> SimpleNamespace:
                     if m == "DF" and x == "002":
                         fk = _fake(_real(k, N + 3)[3:], m, 1000 * k + j)  # lệch pha 3 frame
                     if m == "FS" and x == "001":
-                        fk = [np.clip(f.astype(int) + 60, 0, 255).astype(np.uint8) for f in fk]  # lệch nền
+                        wave = 45 * np.sign(np.sin(np.arange(SIZE) / 6))[None, :, None]
+                        fk = [np.clip(f + wave, 0, 255).astype(np.uint8) for f in fk]  # lệch nền
                     if m == "FSh" and x in ("003", "101", "200"):
                         p.parent.mkdir(parents=True, exist_ok=True)
                         p.write_bytes(f"hong {x}".encode())  # video hỏng (nội dung khác nhau: chốt SHA-256)

@@ -1,5 +1,4 @@
 """Đầu ra phải trùng từng byte với code v2 (`preprocess_ffpp.py`) trên cây tổng hợp có các ca khó."""
-import sys
 
 import numpy as np
 import pandas as pd
@@ -8,6 +7,7 @@ import pytest
 import celebdf
 import common as C
 import ffpp_raw
+import ffpp_rep
 from _golden_tree import GoldenDet, GoldenParser, build_tree, params_core
 
 
@@ -20,6 +20,7 @@ def runs(tmp_path_factory):
     old = t.out.rename(t.root / "old")
     assert ffpp_raw.main(args, det=GoldenDet(C.FaceDet)) == 0
     assert celebdf.main(args, det=GoldenDet(C.FaceDet)) == 0
+    assert ffpp_rep.main(args, parser=GoldenParser()) == 0
     return old, t.out
 
 
@@ -51,3 +52,17 @@ def test_golden_celebdf(runs):
     for n in ("manifest.parquet", "drops.parquet"):
         pd.testing.assert_frame_equal(pd.read_parquet(old / n), pd.read_parquet(new / n), check_exact=True)
     assert pd.read_parquet(new / "manifest.parquet").video_id.nunique() == 6
+
+
+def test_golden_rep(runs):
+    old, new = (r / "ffpp" for r in runs)
+    same_files(old / "aug", new / "aug", 100)
+    a, b = (pd.read_parquet(d / "manifest_aug.parquet") for d in (old, new))
+    pd.testing.assert_frame_equal(a, b, check_exact=True)
+    assert params_core(old) == params_core(new)
+    d = pd.read_parquet(old / "drops.parquet")
+    d = d[d.kind == "rep"].reset_index(drop=True)
+    pd.testing.assert_frame_equal(d, pd.read_parquet(new / "drops_rep.parquet"), check_exact=True)
+    print(a.regions.value_counts().to_dict(), d.reason.value_counts().to_dict(), params_core(new))
+    assert {"lag", "misaligned", "unreadable", "fake_short", "no_mask"} <= set(d.reason)  # cây phủ đủ ca
+    assert set("+".join(a.regions).split("+")) == {"eyes", "nose", "mouth", "skin"}
