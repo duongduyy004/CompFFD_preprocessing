@@ -182,8 +182,10 @@ def main(argv=None) -> int:
     man_raw = pd.read_parquet(ff / "manifest_raw.parquet")
     man_aug = pd.read_parquet(ff / "manifest_aug.parquet")
     man_aug = man_aug[man_aug.kind == "rep"].reset_index(drop=True)  # manifest cũ có thể còn dòng seam
-    drops = pd.read_parquet(ff / "drops.parquet") if (ff / "drops.parquet").exists() else pd.DataFrame(
-        columns=["level", "reason"])
+    # v2 cũ: một drops.parquet; bản 3 script: raw ở drops.parquet, rep ở drops_rep.parquet
+    parts = [pd.read_parquet(p) for p in (ff / "drops.parquet", ff / "drops_rep.parquet") if p.exists()]
+    parts = [d for d in parts if len(d)]
+    drops = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["level", "reason"])
     a.out.mkdir(parents=True, exist_ok=True)
     basic = scan_basic(ff, man_raw, man_aug, a.workers)
     aug = scan_aug(ff, man_raw, man_aug, a.workers)

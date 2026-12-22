@@ -199,3 +199,20 @@ def test_c3_is_a_rate():
     assert sd.gates(basic, aug, man_aug, drops)["C3"]["pass"] is True
     aug.loc[:10, "d_in"] = 1.0  # 5,5%: trượt
     assert sd.gates(basic, aug, man_aug, drops)["C3"]["pass"] is False
+
+
+def test_video_drops_read_from_both_drop_files(tmp_path):
+    """Bản 3 script ghi drops của rep ở drops_rep.parquet: C4 phải đếm được, không âm thầm báo 0."""
+    _build(tmp_path / "ds", bad_rep=False)
+    ff = tmp_path / "ds" / "ffpp"
+    n0 = _gates_c4(ff.parent, tmp_path / "o0")
+    pd.DataFrame([{"level": "video", "reason": "misaligned"}, {"level": "video", "reason": "size_mismatch"}]
+                 ).to_parquet(ff / "drops_rep.parquet")
+    n1 = _gates_c4(ff.parent, tmp_path / "o1")
+    assert (n1["misaligned_video_drops"], n1["size_mismatch_video_drops"]) == (
+        n0["misaligned_video_drops"] + 1, n0["size_mismatch_video_drops"] + 1)
+
+
+def _gates_c4(root, out):
+    sd.main(["--root", str(root), "--out", str(out), "--workers", "1"])
+    return json.loads((out / "gates.json").read_text(encoding="utf-8"))["C4"]["value"]

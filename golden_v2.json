@@ -1,0 +1,76 @@
+{
+ "source": "preprocessing_v2_monolith",
+ "env": {
+  "opencv": "5.0.0",
+  "os": "Windows",
+  "machine": "AMD64"
+ },
+ "digests": {
+  "raw": {
+   "n": 544,
+   "sha256": "8efe489004a00efec5707ce8a3746d760f5329c513a04f9edf7bfd20984ed9e0"
+  },
+  "aug": {
+   "n": 244,
+   "sha256": "1b5de7eb80f2b68701c43eeb47d4f1e51058b6e506e22d58d029117bf0d90052"
+  },
+  "celebdf": {
+   "n": 43,
+   "sha256": "c9426853b0392074ecc7270ae323349ae496f398b8b7d3c6ba9eb699f89012c7"
+  },
+  "manifest_raw": {
+   "n": 544,
+   "sha256": "ccae64237c8e7019cc7692f8017e6d4215805a79f800af33dadd1087e394503c"
+  },
+  "manifest_aug": {
+   "n": 122,
+   "sha256": "1672270d49199520753717bd77287e2c974b1c1f28bb2996f36346476e0a8cd5"
+  },
+  "drops_raw": {
+   "n": 398,
+   "sha256": "dfb0dd21cab325e8648fa872eb9b29e304685708d1943b60324f790cf89750ad"
+  },
+  "drops_rep": {
+   "n": 13,
+   "sha256": "a00278f6a28710eab12b9c40320bffc3d5761dbfc91a4bae85207948441975f3"
+  },
+  "celebdf_manifest": {
+   "n": 43,
+   "sha256": "fb3a95dad4574b3c1091d8ee1fc49db7cd1098cfbd121e24485c78ac60b0bac1"
+  },
+  "celebdf_drops": {
+   "n": 6,
+   "sha256": "437f295ba37c22f3419b5f60a9dde5dfac8c72eef83aed3d4a7947438ede0aa3"
+  },
+  "params": {
+   "tau": 5.75,
+   "misaligned_thr": 5.093950688838959,
+   "min_mask_frac": 0.005,
+   "min_mask_frac_rule_met": false,
+   "n_val_targets": 4,
+   "fallback": {
+    "0.005": {
+     "DF": 0.0,
+     "F2F": 0.0,
+     "FS": 0.0,
+     "NT": 0.20689655172413793,
+     "FSh": 0.0
+    },
+    "0.0075": {
+     "DF": 0.0,
+     "F2F": 0.0,
+     "FS": 0.0,
+     "NT": 0.3448275862068966,
+     "FSh": 0.0
+    },
+    "0.01": {
+     "DF": 0.0,
+     "F2F": 0.0,
+     "FS": 0.0,
+     "NT": 0.4482758620689655,
+     "FSh": 0.0
+    }
+   }
+  }
+ }
+}

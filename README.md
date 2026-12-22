@@ -1,15 +1,24 @@
-# preprocess_ffpp — tiền xử lý FF++ và Celeb-DF v2
+# Tiền xử lý FF++ và Celeb-DF v2 (thuật toán v2)
 
-Một script (`preprocess_ffpp.py`) sinh crop mặt ở **độ phân giải gốc** (JPEG q95, 4:4:4; mask PNG; không resize) cho FF++ c23 (raw + ảnh tăng cường `rep` cho train) và Celeb-DF v2 (test).
+Ba script độc lập, sinh crop mặt ở **độ phân giải gốc** (JPEG q95, 4:4:4; mask PNG; không resize):
 
-- Luồng v1: `CompFFD/luong_preprocessing_224_2026-11-14.md`.
-- Thay đổi v2: `CompFFD/thiet_ke_preprocessing_v2_2026-11-26.md`.
-- Bản v1 (ảnh PNG 224) giữ ở tag `preprocessing_v1`.
-- **Bản chính từ 22/12/2026: v2** (khôi phục từ commit `104430c`). Bản viết lại 18–21/12 (rep cân bằng vùng, 3 script) giữ ở tag `preprocessing_v3`.
-- **Không chạy `preprocess_ffpp.py` trên `out_root` của v2 đã có** (`C:\duy_output\preprocessing_v2`): stamp đã đổi nên script sẽ làm lại toàn bộ. Sinh lại thì dùng thư mục mới.
-- Phiên bản `retinaface-pytorch` lúc sinh v2 không được ghi lại; chưa ghim trong `requirements-gpu.txt`.
+| Script | Đầu ra | Model | Phụ thuộc |
+|---|---|---|---|
+| `ffpp_raw.py` | crop FF++ c23 (real + 5 method, train/val/test) | RetinaFace 0.0.7 | – |
+| `ffpp_rep.py` | ngưỡng từ val, rồi ảnh `rep` cho train | BiSeNet | `ffpp_raw.py` đã chạy xong, không lỗi |
+| `celebdf.py` | crop đủ 518 video test của Celeb-DF v2 | RetinaFace 0.0.7 | – |
 
-> **Detector:** đọc được dữ liệu này từ 26/11 (resize về 224 khi nạp, `detector/ffd/data/transforms.py::to_size`; chạy `python -m ffd.cli main` cho 3 arm `raw`, `raw_aug`, `raw_rep`). Run trên dữ liệu này phải so với đối chứng `raw` train lại trên chính nó, không so với run cũ (tag `detector_v1`).
+`common.py` là phần dùng chung, `rep_core.py` là thuật toán rep.
+
+- **Thuật toán là v2** (dữ liệu của kết quả chính, xem `CompFFD/ket_qua_chinh_v2_2026-12-22.md`). Code tách từ `preprocess_ffpp.py`; `test_golden.py` giữ đầu ra trùng từng byte với bản đó.
+- **Dữ liệu v2 cũ được bảo vệ:** cả ba script từ chối `out_root` do script cũ sinh ra (có `ffpp/_state/`), kể cả khi có `--fresh`. Sinh lại thì dùng thư mục mới.
+- Thiết kế v2: `CompFFD/thiet_ke_preprocessing_v2_2026-11-26.md`. Kế hoạch tách: `CompFFD/ke_hoach_refactor_preprocessing_2026-12-22.md`.
+
+| Tag | Nội dung |
+|---|---|
+| `preprocessing_v1` | ảnh PNG 224 |
+| `preprocessing_v2_monolith` | một script `preprocess_ffpp.py`, cùng `build_rep_blend.py`, `build_rep_eval.py`, `rebuild_aug_v2.py` (đã bỏ) |
+| `preprocessing_v3` | bản 18–21/12, rep cân bằng vùng (không dùng) |
 
 ## Cài môi trường (máy GPU, Windows, PowerShell)
 
@@ -22,7 +31,7 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements-gpu.txt
-python -m pip freeze > freeze_gpu.txt      # lưu phiên bản thực tế (facexlib, retinaface-pytorch chưa ghim)
+python -m pip freeze > freeze_gpu.txt      # lưu phiên bản thực tế
 ```
 
 Kiểm tra:
@@ -32,6 +41,7 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available(), tor
 python -c "import retinaface, facexlib, cv2, tqdm; print('ok')"
 ```
 
+- **`retinaface-pytorch` phải là 0.0.7** (bản đã sinh v2). Bản 0.0.8 làm lệch 98.7% crop; `ffpp_raw.py` và `celebdf.py` từ chối chạy nếu sai bản.
 - `Activate.ps1` bị chặn: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` (một lần).
 - Không có Python 3.14 (`py -0` để xem): đổi `torch`/`torchvision` trong `requirements-gpu.txt` sang bản có wheel cho Python đang có.
 - Máy local không GPU chỉ để chạy test: `python -m pip install -r requirements.txt`.
@@ -42,50 +52,55 @@ python -c "import retinaface, facexlib, cv2, tqdm; print('ok')"
 Copy-Item config.example.yaml config.yaml
 ```
 
-Sửa trong `config.yaml`: `data_root` (thư mục FF++ c23 chứa `original/`, `Deepfakes/`, `Face2Face/`, `FaceSwap/`, `NeuralTextures/`, `FaceShifter/`), `out_root` (nơi ghi kết quả), `celebdf_root` (thư mục Celeb-DF v2 có `List_of_testing_videos.txt`; để `null` nếu chưa chạy Celeb-DF), `device` (`cuda` hoặc `cpu`). Các ngưỡng còn lại giữ như file mẫu (đã chốt; chỉ chỉnh trên val). Config v1 có khóa `save_size` sẽ bị báo lỗi khóa lạ: thay bằng `jpeg_quality: 95`. Config cũ có `crf`, `seam_delta`, `seam_tries`, `seam_balance_max` cũng bị báo khóa lạ: xóa các khóa đó (seam đã bỏ ngày 02/12/2026).
+Sửa trong `config.yaml`: `data_root` (thư mục FF++ c23 chứa `original/`, `Deepfakes/`, `Face2Face/`, `FaceSwap/`, `NeuralTextures/`, `FaceShifter/`), `out_root` (nơi ghi kết quả), `celebdf_root` (thư mục Celeb-DF v2 có `List_of_testing_videos.txt`; để `null` nếu chưa chạy Celeb-DF), `device` (`cuda` hoặc `cpu`). Các ngưỡng còn lại giữ như file mẫu (đã chốt; chỉ chỉnh trên val). Config v1 có khóa `save_size` sẽ bị báo lỗi khóa lạ: thay bằng `jpeg_quality: 95`. Config cũ có `crf`, `seam_delta`, `seam_tries`, `seam_balance_max` cũng bị báo khóa lạ: xóa các khóa đó (seam đã bỏ ngày 02/12/2026). `celebdf_dirname` cũng đã bỏ.
 
 ## Chạy
 
 Luôn kích hoạt venv của preprocessing (không dùng venv của `detector`).
 
 ```powershell
-# Smoke: 3 target mỗi split (Celeb-DF: 3 video), 1 worker
-python preprocess_ffpp.py --config config.yaml --limit 3 --workers 1
+# Smoke: 3 target mỗi split (Celeb-DF: 3 video)
+python ffpp_raw.py --config config.yaml --limit 3
+python ffpp_rep.py --config config.yaml --limit 3
+python celebdf.py  --config config.yaml --limit 3
 
 # Chạy toàn bộ (5060 Ti 16 GB, 32 GB RAM: bắt đầu 4 worker)
-python preprocess_ffpp.py --config config.yaml --workers 4
+python ffpp_raw.py --config config.yaml --workers 4 --fresh
+python ffpp_rep.py --config config.yaml --workers 4 --fresh
+python celebdf.py  --config config.yaml --workers 4 --fresh
 ```
 
 | Cờ | Ý nghĩa |
 |---|---|
 | `--config` | file cấu hình (bắt buộc) |
 | `--limit K` | chỉ K target đầu mỗi split (Celeb-DF: K video) |
-| `--workers N` | số process; mỗi process nạp RetinaFace + BiSeNet lên GPU (~2–3 GB VRAM, ~3,5–4,5 GB RAM mỗi worker, ước lượng) |
-| `--retry-failed` | chạy lại các target lỗi ở lần trước (mặc định bỏ qua) |
-| `--no-progress` | tắt thanh tiến trình |
-| `--show-warnings` | hiện cảnh báo của thư viện (mặc định tắt) |
+| `--workers N` | số process; mỗi process nạp một model lên GPU |
+| `--fresh` | xóa đầu ra cũ **của chính script đó** rồi chạy từ đầu |
+| `--retry-failed` | chạy lại đơn vị lỗi ở lần trước (mặc định bỏ qua) |
+| `--no-progress`, `--show-warnings` | tắt thanh tiến trình; hiện cảnh báo thư viện |
 
-- Thứ tự: FF++ val → test → train → Celeb-DF. Ngưỡng tăng cường chỉ tính trên val.
-- Chạy tiếp được: ngắt giữa chừng rồi chạy lại cùng lệnh; target đã xong được bỏ qua, target dở tự dọn và chạy lại. Đổi tham số ảnh hưởng nội dung trong `config.yaml` làm các target liên quan tự chạy lại.
-- Mã thoát: `0` ổn; `1` có target lỗi hoặc worker crash (chạy lại; crash thì giảm `--workers`); `2` chốt kiểm hỏng (xem dòng `GATE FAILED` đầu `summary.md`).
+- Bị ngắt thì chạy lại cùng lệnh **không có** `--fresh`: phần đã xong được giữ, phần dở tự dọn.
+- Đổi config, code hoặc đầu vào thì script từ chối trộn kết quả cũ và yêu cầu `--fresh`. `manifest_raw` đổi thì rep phải chạy lại.
+- Mã thoát: `0` ổn; `1` có đơn vị lỗi hoặc worker crash (chạy lại; crash thì giảm `--workers`); `2` chốt kiểm hỏng (xem dòng `[GATE]`).
 
 ## Kết quả
 
 ```
 <out_root>/
 ├─ ffpp/
-│   ├─ raw/{train,val,test}/{real,DF,F2F,FS,NT,FSh}/<video_id>/<frame>.jpg
-│   ├─ aug/train/rep/<method>/<tid>/<frame>.jpg, aug/train/masks/rep_<method>/<tid>/<frame>.png
-│   ├─ manifest_raw.parquet, manifest_aug.parquet, drops.parquet
-│   ├─ params.json        ← ngưỡng (từ val), config, phiên bản thư viện, git commit
-│   ├─ summary.md         ← số liệu, lý do loại, số ảnh train theo nguồn (raw real, raw fake, rep)
-│   └─ summary_grid.png   ← 20 cặp rep | real gốc cùng frame để xem tay
-└─ celebdf/
-    ├─ test/{real,fake}/<video_id>/<frame>.jpg
-    └─ manifest.parquet, drops.parquet, summary.md
+│   ├─ raw/{train,val,test}/{real,DF,F2F,FS,NT,FSh}/<video_id>/<frame>.jpg       ← ffpp_raw.py
+│   ├─ manifest_raw.parquet, drops.parquet, summary_raw.md, _state_raw/          ← ffpp_raw.py
+│   ├─ aug/train/rep/<method>/<tid>/<frame>.jpg                                  ← ffpp_rep.py
+│   ├─ aug/train/masks/rep_<method>/<tid>/<frame>.png                            ← ffpp_rep.py
+│   └─ params.json, manifest_aug.parquet, drops_rep.parquet, summary_rep.md, summary_grid.png, _state_rep/
+└─ celebdf/                                                                      ← celebdf.py
+    └─ test/{real,fake}/<video_id>/<frame>.jpg, manifest.parquet, drops.parquet, summary.md
 ```
 
-Ảnh và mask có cùng kích thước crop. Manifest có thêm các cột `w`, `h`, `jpeg_q`; `manifest_aug` có thêm `de_vis`.
+Ảnh và mask có cùng kích thước crop. Khác bản v2 ở ba điểm, không đổi ảnh, mask hay ngưỡng: `drops.parquet` tách thành raw và rep; `eye_dist` ghi float64 (v2 ghi float32); `params.json` có thêm thông tin phiên bản. Vì vậy SHA-256 của các file này khác v2: kiểm dữ liệu sinh lại bằng `python -m ffd.check_v2 --content` (trong `detector/`), và checkpoint v2 vẫn phải chấm trên dữ liệu v2 gốc.
+
+- Không có `manifest_aug_val/test.parquet` (đã bỏ rep val/test): phần đánh giá theo vùng của MLLM tự bỏ qua.
+- Celeb-DF chỉ yêu cầu detect được mặt (không lọc mặt phụ, mặt nhỏ, góc xoay, số frame tối thiểu) để giữ đủ 518 video.
 
 ### Quy tắc aug v2 và các lý do loại mới
 
@@ -101,7 +116,7 @@ python preprocess_ffpp.py --config config.yaml --workers 4
   Chốt kiểm mới: `manifest_aug` chỉ chứa `kind = rep`, nhãn 1. Lý do: `CompFFD/de_xuat_da_dang_fake_2026-12-02.md`.
 - Frame vượt độ dài video fake: `fake_short`.
 
-Sau mỗi lần chạy, xem `ffpp/summary.md` (không có `GATE FAILED`), `ffpp/summary_grid.png` (rep dán đúng bộ phận) và `celebdf/summary.md`.
+Sau mỗi lần chạy, xem `ffpp/summary_raw.md` và `ffpp/summary_rep.md` (không có `GATE FAILED`), `ffpp/summary_grid.png` (rep dán đúng bộ phận) và `celebdf/summary.md`.
 
 ## Quét chốt kiểm (C1, C3–C6)
 
@@ -113,25 +128,17 @@ python scan_dataset.py --root <out_root> --out <thư_mục_kết_quả> [--v1 <o
 - Mã thoát `1` nếu có chốt trượt.
 - `d_in` đo giống lần quét v1: trung bình |aug − real raw| trong mask.
 
-## Test (máy local, không cần GPU)
+## Test và đối chiếu (máy local, không cần GPU)
 
 ```powershell
-python -m pytest test_preprocess_ffpp.py test_scan_dataset.py -q
+python -m pytest -q
 ```
 
-Test dùng detector/parser giả và video tổng hợp; code GPU (RetinaFace, BiSeNet) chỉ kiểm được khi chạy thật trên máy GPU.
+Test dùng detector/parser giả và video tổng hợp. `golden_v2.json` là SHA-256 đầu ra của code v2 cũ; chỉ dùng được với đúng phiên bản OpenCV ghi trong đó (khác bản thì test tự bỏ qua).
 
-## Bổ sung rep cho dữ liệu v2 đã có (`rebuild_aug_v2.py`)
-
-Dữ liệu v2 (sinh trước 02/12/2026) bị bước cân bằng seam/rep cắt bớt rep. Rep bị cắt vẫn có ảnh trên đĩa và có dòng trong
-`ffpp/_state/train/<tid>_aug.parquet`. Script dựng lại `manifest_aug` gồm mọi rep (bỏ seam), không chạy lại preprocessing.
+Đối chiếu với dữ liệu v2 thật (cần torch, facexlib, retinaface-pytorch 0.0.7; chạy được trên CPU):
 
 ```powershell
-python rebuild_aug_v2.py --root C:\duy_output\preprocessing_v2           # dry-run: chỉ in báo cáo
-python rebuild_aug_v2.py --root C:\duy_output\preprocessing_v2 --write   # ghi (sao lưu trước)
+python check_against_v2.py rep    --v2 <preprocessing_v2> --data <FaceForensics++_C23> --tids 000 003
+python check_against_v2.py detect --v2 <preprocessing_v2> --data <FaceForensics++_C23> --tids 000
 ```
-
-- Kiểm trước khi ghi: `.done` khớp params v2; mọi rep v2 có mặt và giống hệt; số rep thêm = số drops `balance` của rep
-  (cả theo method và theo từng (tid, frame, method)); mọi file ảnh/mask tồn tại. Không đạt → mã 2, không ghi gì.
-- Ghi: sao lưu `manifest_aug.parquet`, `drops.parquet` vào `ffpp/_backup_truoc_bo_sung_rep/`; ghi `ffpp/rebuild_aug_v2.json`.
-- Sau khi ghi, **không** chạy `preprocess_ffpp.py` bản mới trên out_root này (stamp đã đổi, sẽ chạy lại toàn bộ).
