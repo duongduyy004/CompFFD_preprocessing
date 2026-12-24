@@ -112,6 +112,30 @@ python celebdf.py  --config config.yaml --workers 4 --fresh
 
 Sau mỗi lần chạy, xem `ffpp/summary_raw.md` và `ffpp/summary_rep.md` (không có `GATE FAILED`), `ffpp/summary_grid.png` (rep dán đúng bộ phận) và `celebdf/summary.md`.
 
+## Bộ đánh giá cross-dataset (DFD, UADFV, WildDeepfake)
+
+Mỗi bộ một script, chạy độc lập. Đường dẫn nguồn và đích mặc định ghi ở `SRC`, `OUT` đầu mỗi script; đổi bằng `--src`, `--out`.
+
+```powershell
+python dfd.py --config config.yaml --limit 3                      # chạy thử 3 video mỗi nhãn
+python dfd.py --config config.yaml --workers 4 --fresh --zip      # chạy đủ
+python uadfv.py --config config.yaml --workers 4 --zip
+python wilddeepfake.py --config config.yaml --workers 4 --zip
+```
+
+| Script | Nguồn (thư mục đã giải nén) | Số video | Cụm bootstrap |
+|---|---|---|---|
+| `dfd.py` | real dưới thư mục `original...`, fake dưới `manipulated...` | 363 real + 3.068 fake (toàn bộ DFD, bộ này không có split) | người đích |
+| `uadfv.py` | `real/<id>.mp4`, `fake/<id>_fake.mp4` | 49 real + 49 fake | cặp real/fake |
+| `wilddeepfake.py` | `real_test/`, `fake_test/` chứa `*.tar.gz` hoặc ảnh đã giải nén | 806 chuỗi ảnh | file tar |
+
+Kết quả: `<OUT>/test/{real,fake}/<video_id>/<frame>.jpg`, `manifest.parquet`, `drops.parquet`, `summary.md`, và `<OUT>/<tên bộ>.zip` nếu có `--zip`.
+
+- DFD, UADFV: chọn frame và crop giống hệt `celebdf.py`, tối đa 32 frame/video, mặt lớn nhất mỗi frame. Chỉ dùng để đánh giá.
+- WildDeepfake chỉ có ảnh mặt đã cắt sẵn: không detect/crop lại, không cần GPU; lấy tối đa 32 ảnh cách đều mỗi chuỗi. Cách cắt mặt khác dữ liệu train, phải ghi rõ khi báo cáo.
+- Số video khác bảng trên thì script dừng; chấp nhận số khác thì thêm `--allow-count` và ghi rõ khi báo cáo.
+- Số video bị bỏ vì không detect được mặt ghi ở `summary.md`.
+
 ## Quét chốt kiểm (C1, C3–C6)
 
 ```powershell
