@@ -112,6 +112,19 @@ python ffpp_rep_eval.py --config config.yaml --workers 4             # đủ val
 - `--fresh` chỉ xóa đầu ra của các split được chọn. Chạy lại `ffpp_rep.py --fresh` sẽ xóa cả `aug/`, khi đó phải chạy lại script này với `--fresh`.
 - Bộ này để chẩn đoán theo vùng, không trộn vào bảng detection.
 
+## Nhãn vùng E0
+
+```powershell
+python ffpp_labels_e0.py --config config.yaml --limit 3              # chạy thử 3 target mỗi split
+python ffpp_labels_e0.py --config config.yaml --workers 4            # đủ train, val, test
+```
+
+- Cần `ffpp_rep_eval.py` đã chạy xong cho val/test. Chỉ đọc ảnh và manifest đã có, không cần video gốc; chỉ thêm file trong `ffpp/e0/`.
+- `regions` của manifest là vùng **được bốc**; `mask_path` là mask **trước** khi làm mềm. Script dựng lại mask mềm đã dùng khi dán rồi đo từng vùng.
+- `labels_rep_<split>.parquet`: `lab_<vùng>` (có bị dán không) và `vis_<vùng>` (có thay đổi thấy được không). Giá trị 1 / 0 / -1 (không rõ), ngưỡng 0,20 / 0,05 trên diện tích vùng. Tỉ lệ gốc ở `cover_<vùng>`, `de_<vùng>`.
+- `labels_fake_<split>.parquet` (val, test): `vis_<vùng>` của fake gốc, căn với real theo tọa độ crop; chỉ dùng dòng `status = ok`. Mask theo pixel ở `masks_fake/` (255 đổi, 0 không đổi, 128 không biết).
+- Bảng tổng hợp: `ffpp/e0/summary_<split>.md`.
+
 ### Quy tắc aug và các lý do loại
 
 - **F2F/NT bị cắt giữa theo chiều rộng** (ví dụ 720 → 704): fake được căn bằng `dx = (W_real − W_fake)//2`.
