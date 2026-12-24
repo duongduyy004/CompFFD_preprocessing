@@ -8,10 +8,12 @@ Ba script độc lập, sinh crop mặt ở **độ phân giải gốc** (JPEG q
 | `ffpp_rep.py` | ngưỡng từ val, rồi ảnh `rep` cho train | BiSeNet | `ffpp_raw.py` đã chạy xong, không lỗi |
 | `celebdf.py` | crop đủ 518 video test của Celeb-DF v2 | RetinaFace 0.0.7 | – |
 
+Script bổ sung `ffpp_rep_eval.py` sinh `rep` cho val/test (xem mục riêng bên dưới).
+
 `common.py` là phần dùng chung, `rep_core.py` là thuật toán rep.
 
 - `test_golden.py` khóa đầu ra trùng từng byte với bản đã sinh dữ liệu chính.
-- **Dữ liệu chính được bảo vệ:** cả ba script từ chối ghi vào `out_root` có `ffpp/_state/`, kể cả khi có `--fresh`. Sinh lại thì đặt `out_root` là thư mục mới.
+- **Dữ liệu chính được bảo vệ:** cả ba script từ chối ghi vào `out_root` có `ffpp/_state/`, kể cả khi có `--fresh`. Riêng `ffpp_rep_eval.py` chạy được ở đó vì chỉ thêm file mới. Sinh lại thì đặt `out_root` là thư mục mới.
 
 ## Cài môi trường (máy GPU, Windows, PowerShell)
 
@@ -93,8 +95,22 @@ python celebdf.py  --config config.yaml --workers 4 --fresh
 
 Ảnh và mask có cùng kích thước crop. Kiểm dữ liệu sinh lại bằng `compare_data.py` (mục cuối).
 
-- Không có `manifest_aug_val/test.parquet` (đã bỏ rep val/test): phần đánh giá theo vùng của MLLM tự bỏ qua.
+- `manifest_aug_val/test.parquet` chỉ có sau khi chạy `ffpp_rep_eval.py`; thiếu thì `probe_h0` báo lỗi và phần đánh giá theo vùng của MLLM bị bỏ qua.
 - Celeb-DF chỉ yêu cầu detect được mặt (không lọc mặt phụ, mặt nhỏ, góc xoay, số frame tối thiểu) để giữ đủ 518 video.
+
+## Rep cho val/test
+
+```powershell
+python ffpp_rep_eval.py --config config.yaml --limit 3               # chạy thử 3 target mỗi split
+python ffpp_rep_eval.py --config config.yaml --workers 4             # đủ val và test
+```
+
+- Chạy thẳng trên `out_root` của dữ liệu chính. Chỉ thêm `ffpp/aug/{val,test}/`, `manifest_aug_{val,test}.parquet`, `drops_rep_{val,test}.parquet`, `_state_rep_eval/`; SHA của `manifest_raw`, `manifest_aug`, `params.json` được kiểm lại sau khi chạy.
+- Cần video FF++ gốc. Ngưỡng đọc từ `params.json`; config khác lúc sinh rep train thì từ chối.
+- Mặc định 8 frame cách đều mỗi target (`--frames-per-tid`, 0 = mọi frame). Chạy đủ ngay sau `--limit` thì không cần `--fresh`.
+- Không lọc `r` và diện tích. Cột `in_cprf` đánh dấu rep qua bộ lọc cũ (`r >= 0.75`, diện tích từ median rep train trở lên).
+- `--fresh` chỉ xóa đầu ra của các split được chọn. Chạy lại `ffpp_rep.py --fresh` sẽ xóa cả `aug/`, khi đó phải chạy lại script này với `--fresh`.
+- Bộ này để chẩn đoán theo vùng, không trộn vào bảng detection.
 
 ### Quy tắc aug và các lý do loại
 

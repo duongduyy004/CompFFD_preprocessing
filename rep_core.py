@@ -619,7 +619,8 @@ def _aug_row(path, mask_path, tid, real, f, method, res, seed, jpeg_q) -> dict:
 
 
 def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, crop_geo: dict, cfg: Config,
-                     parser: FaceParser, params: dict, out_dir: Path) -> tuple[list, list]:
+                     parser: FaceParser, params: dict, out_dir: Path, *, eval_split: bool = False,
+                     emit_frames=None) -> tuple[list, list]:
     """Nhánh tăng cường cho một target train. Trả (rows manifest_aug, drops).
 
     `keep`/`crop_geo` của video real lấy từ manifest_raw (không detect lại): crop_geo = {frame: ((x0, y0, x1, y1),
@@ -627,9 +628,15 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, crop_geo: d
     Mọi xử lý và mọi ảnh lưu đều ở độ phân giải gốc của crop (không resize). Chỉ crop ngữ cảnh được giữ trong bộ nhớ.
 
     Ghi chú cột: `m0_frac` tính SAU erode. Frame có nền rỗng bị bỏ qua khi kiểm lag/misaligned.
+
+    Dùng cho rep val/test (`ffpp_rep_eval.py`): `eval_split=True` chỉ nhận split val/test, ghi vào `aug/{split}/`, seed
+    tag `rep_{split}`. `emit_frames` giới hạn frame được ghi rep; kiểm lag/misaligned vẫn dùng toàn bộ `keep`.
     """
-    if real.split != "train":
-        raise GateError(f"build_aug_target chỉ chạy cho target thuộc train, nhận split={real.split!r} (tid={tid})")
+    allowed = ("val", "test") if eval_split else ("train",)
+    if real.split not in allowed:
+        raise GateError(f"build_aug_target chỉ chạy cho target thuộc {'/'.join(allowed)}, "
+                        f"nhận split={real.split!r} (tid={tid})")
+    seed_tag = f"rep_{real.split}" if eval_split else "rep"
     out_dir = Path(out_dir)
     keep = [int(f) for f in keep]
     methods = sorted(fakes)
@@ -722,7 +729,10 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, crop_geo: d
 
     # từng frame: rep cho mọi method dùng được
     base = Path("aug") / real.split
+    emit = None if emit_frames is None else {int(f) for f in emit_frames}
     for f in keep:
+        if emit is not None and f not in emit:
+            continue
         box, cbox, eye, s = geo[f]
         rc = _view(real_st, f, box)
         U = []
@@ -743,7 +753,7 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, crop_geo: d
         parse_real, pf, fc = parsed[0], dict(zip(U, parsed[1:])), dict(zip(U, fcrops))
 
         for m in U:
-            rr = np.random.default_rng(item_seed(tid, f, m, "rep"))
+            rr = np.random.default_rng(item_seed(tid, f, m, seed_tag))
             res = _build_mask(parse_real, pf[m], rc, fc[m], eye, s, rr, cfg, params, src_vis=True)
             if isinstance(res, str):
                 drops.append(_adrop(real, f, "frame", "rep", res, m))
@@ -753,7 +763,7 @@ def build_aug_target(tid: str, real: Video, fakes: dict, keep: list, crop_geo: d
             save_img(out_dir / rel, paste(rc, fc[m], res["M"]), cfg.jpeg_quality)
             save_mask(out_dir / mrel, res["m0e"].astype(np.uint8) * 255)
             rows.append(_aug_row(rel.as_posix(), mrel.as_posix(), tid, real, f, m, res,
-                                 item_seed(tid, f, m, "rep"), cfg.jpeg_quality))
+                                 item_seed(tid, f, m, seed_tag), cfg.jpeg_quality))
     return rows, drops
 
 
