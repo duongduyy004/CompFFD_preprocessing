@@ -122,7 +122,8 @@ python ffpp_labels_e0.py --config config.yaml --workers 4            # đủ tra
 - Cần `ffpp_rep_eval.py` đã chạy xong cho val/test. Chỉ đọc ảnh và manifest đã có, không cần video gốc; chỉ thêm file trong `ffpp/e0/`.
 - `regions` của manifest là vùng **được bốc**; `mask_path` là mask **trước** khi làm mềm. Script dựng lại mask mềm đã dùng khi dán rồi đo từng vùng.
 - `labels_rep_<split>.parquet`: `lab_<vùng>` (có bị dán không) và `vis_<vùng>` (có thay đổi thấy được không). Giá trị 1 / 0 / -1 (không rõ), ngưỡng 0,20 / 0,05 trên diện tích vùng. Tỉ lệ gốc ở `cover_<vùng>`, `de_<vùng>`.
-- `labels_fake_<split>.parquet` (val, test): `vis_<vùng>` của fake gốc, căn với real theo tọa độ crop; chỉ dùng dòng `status = ok`. Mask theo pixel ở `masks_fake/` (255 đổi, 0 không đổi, 128 không biết).
+- Fake gốc của train là phần riêng, thêm được sau mà không đụng nhãn rep đã có: `python ffpp_labels_e0.py --config config.yaml --workers 4 --splits train_fake`. Khi nhãn train/val/test đã sinh bằng bản code trước, chỉ chạy đúng phần này.
+- `labels_fake_<split>.parquet`: `vis_<vùng>` của fake gốc, căn với real theo tọa độ crop; chỉ dùng dòng `status = ok`. Mask theo pixel ở `masks_fake/` (255 đổi, 0 không đổi, 128 không biết).
 - Bảng tổng hợp: `ffpp/e0/summary_<split>.md`.
 
 ### Quy tắc aug và các lý do loại

@@ -14,12 +14,15 @@ Hai số đo cho mỗi vùng R (tỉ lệ diện tích của R):
 Đổi thành nhãn (`lab_R` từ cover, `vis_R` từ de): 1 nếu >= POS_MIN, 0 nếu <= NEG_MAX, -1 nếu ở giữa hoặc vùng bị che/mất.
 NEG_MAX lớn hơn 1% nhiễu nền theo định nghĩa của tau (phân vị 99). Hai ngưỡng chốt 24/12/2026, trước khi xem kết quả.
 
-Fake gốc (chỉ val/test) được căn với real cùng (tid, frame) theo tọa độ crop; cột `status` ghi lý do không dùng được.
+Phần `train_fake`: nhãn cho fake gốc của FF++ train, để train đầu vùng. Tách riêng khỏi `train` (rep) với state riêng nên
+chạy thêm không đụng nhãn rep đã có. Ghi labels_fake_train.parquet, masks_fake/train/, summary_train_fake.md.
+
+Fake gốc được căn với real cùng (tid, frame) theo tọa độ crop; cột `status` ghi lý do không dùng được.
 PNG masks_fake nằm trên khung crop của FAKE: 255 = đổi, 0 = không đổi, 128 = không biết.
 
 Chống leakage: nhãn test chỉ để báo cáo; nhãn lấy từ ảnh ghép cặp nên không bao giờ là đầu vào của model.
 
-Chạy:  python ffpp_labels_e0.py --config config.yaml --workers 4 [--splits train val test] [--limit K] [--fresh]
+Chạy:  python ffpp_labels_e0.py --config config.yaml --workers 4 [--splits train val test train_fake] [--limit K] [--fresh]
 Mã thoát: 0 ổn; 1 có target lỗi / worker crash; 2 chốt kiểm hỏng.
 """
 from __future__ import annotations
@@ -39,7 +42,7 @@ from ffpp_rep import ffpp_dir
 
 STAGE = "ffpp_labels_e0"
 CODE_FILES = ("common.py", "rep_core.py", "ffpp_rep_eval.py", "ffpp_labels_e0.py")
-SPLITS = ("train", "val", "test")
+SPLITS = ("train", "val", "test", "train_fake")
 PARTS = R.SAMPLE_REGIONS
 POS_MIN, NEG_MAX = 0.20, 0.05
 VALID_MIN = 0.90    # fake phủ ít hơn phần này của một vùng thì vùng đó là -1
@@ -64,8 +67,16 @@ def state_dir(cfg: C.Config, split: str) -> Path:
     return e0_dir(cfg) / "_state" / split
 
 
+def base_split(split: str) -> str:
+    return split.removesuffix("_fake")
+
+
 def outputs(cfg: C.Config, split: str) -> list[Path]:
     d = e0_dir(cfg)
+    if split == "train":  # chỉ có rep; fake gốc của train thuộc phần train_fake
+        return [d / "labels_rep_train.parquet", d / "summary_train.md"]
+    if split == "train_fake":
+        return [d / "labels_fake_train.parquet", d / "summary_train_fake.md", d / "masks_fake/train"]
     return [d / f"labels_rep_{split}.parquet", d / f"labels_fake_{split}.parquet", d / f"summary_{split}.md",
             d / "masks_fake" / split]
 
@@ -187,8 +198,9 @@ def _files(cfg, split, tid) -> dict:
 
 
 def clean_target(split, tid, rep, real, fake, cfg, st, thr) -> None:
-    for d in (e0_dir(cfg) / "masks_fake" / split).glob(f"*/{tid}"):
-        shutil.rmtree(d, ignore_errors=True)
+    if split != "train":
+        for d in (e0_dir(cfg) / "masks_fake" / base_split(split)).glob(f"*/{tid}"):
+            shutil.rmtree(d, ignore_errors=True)
     for p in _files(cfg, split, tid).values():
         p.unlink(missing_ok=True)
 
@@ -224,7 +236,7 @@ def run_target(split, tid, rep, real, fake, cfg, st, thr, models) -> None:
                 continue
             d, m = fake_row(r, by[f], rimg[f], im, rparse[f], pa, cfg, thr)
             if m is not None:
-                rel = Path("e0/masks_fake") / split / r.method / tid / f"{f:05d}.png"
+                rel = Path("e0/masks_fake") / base_split(split) / r.method / tid / f"{f:05d}.png"
                 C.save_mask(ff / rel, m)
                 d["mask_path"] = rel.as_posix()
             rows[kind].append(d)
@@ -319,25 +331,32 @@ def aug_name(split: str) -> str:
 def load_split(cfg: C.Config, split: str, man_raw: pd.DataFrame, n_frames: int) -> tuple[dict, dict]:
     """({tid: (rep, real, fake)}, SHA các file riêng của split)."""
     ff = ffpp_dir(cfg)
-    names = [aug_name(split)] + ([] if split == "train" else [f"drops_rep_{split}.parquet"])
+    base = base_split(split)
+    if split == "train_fake":  # bản dữ liệu cũ gộp mọi drops vào một file
+        drops = "drops_rep.parquet" if (ff / "drops_rep.parquet").exists() else "drops.parquet"
+    else:
+        drops = f"drops_rep_{split}.parquet"
+    names = [aug_name(base)] + ([] if split == "train" else [drops])
     miss = [n for n in names if not (ff / n).exists()]
     if miss:
-        raise C.GateError(f"{ff} thiếu {miss}" + ("" if split == "train" else ": chạy ffpp_rep_eval.py trước"))
+        raise C.GateError(f"{ff} thiếu {miss}" + ("" if base == "train" else ": chạy ffpp_rep_eval.py trước"))
     sha = {n: C._sha256_file(ff / n) for n in names}
     rep = pd.read_parquet(ff / names[0])
     rep = rep[rep.kind == "rep"]
-    raw = man_raw[man_raw.split == split]
+    if split == "train_fake":
+        rep = rep.iloc[:0]
+    raw = man_raw[man_raw.split == base]
     real, fake = raw[raw.method == "real"], raw[raw.method != "real"]
     keys = set(zip(real.tid.astype(str), real.frame_idx.astype(int)))
     lone = [k for k in zip(rep.tid.astype(str), rep.frame_idx.astype(int)) if k not in keys]
     if lone:
         raise C.GateError(f"rep {split} không có ảnh real cùng (tid, frame): {lone[:5]}")
-    if split == "train":  # fake gốc chỉ dùng để đánh giá
+    if split == "train":  # fake gốc của train: phần train_fake
         fake = fake.iloc[:0]
     else:
         fake = fake[[k in keys for k in zip(fake.tid.astype(str), fake.frame_idx.astype(int))]]
         dr = pd.read_parquet(ff / names[1])
-        dr = dr[(dr.level == "video") & dr.reason.isin(["lag", "misaligned"])]  # lệch pha chỉ đo được trên video
+        dr = dr[(dr.level == "video") & (dr.split == base) & dr.reason.isin(["lag", "misaligned"])]  # lệch pha chỉ đo được trên video
         lag = set(zip(dr.tid.astype(str), dr.method))
         fake = fake[[k not in lag for k in zip(fake.tid.astype(str), fake.method)]]
         pick = [g[g.frame_idx.isin(E.pick_frames(sorted(g.frame_idx), n_frames))] for _, g in fake.groupby(["tid", "method"])]
@@ -366,9 +385,10 @@ def run_split(cfg: C.Config, split: str, models: C.Models, inputs: tuple, data: 
     fake = C._concat_parquets([_files(cfg, split, t)["fake"] for t in done], FAKE_COLS)
     check_rep(rep, split)
     d = e0_dir(cfg)
-    C._write_parquet(d / f"labels_rep_{split}.parquet", rep, REP_COLS)
+    if split != "train_fake":
+        C._write_parquet(d / f"labels_rep_{split}.parquet", rep, REP_COLS)
     if split != "train":
-        C._write_parquet(d / f"labels_fake_{split}.parquet", fake, FAKE_COLS)
+        C._write_parquet(d / f"labels_fake_{base_split(split)}.parquet", fake, FAKE_COLS)
     text = summarize(split, rep, fake, limit)
     C._write_text(d / f"summary_{split}.md", text)
     C.stage_finish(sd, {"errors": sorted(errors), "limit": limit, "n_rep": len(rep), "n_fake": len(fake),

@@ -105,14 +105,17 @@ def test_end_to_end_only_adds_files(synth):
     assert {k: after.get(k) for k in before} == before
     assert all(k.startswith("ffpp/e0/") for k in set(after) - set(before))
     ff = synth.out / "ffpp"
-    for sp in L.SPLITS:
+    for sp in ("train", "val", "test"):
         man = pd.read_parquet(ff / L.aug_name(sp))
         d = pd.read_parquet(ff / f"e0/labels_rep_{sp}.parquet")
         assert list(d.columns) == L.REP_COLS and len(d) == len(man)
         assert not d.duplicated(L.KEY).any() and (d.resid_out <= L.RESID_MAX).all()
         # fake tổng hợp chỉ sửa miệng; vài mask bị erode còn rất nhỏ nên không đòi 100%
         assert (d.lab_mouth == 1).mean() > 0.9 and (d.lab_eyes == 0).all() and (d.vis_mouth == 1).mean() > 0.9
-    assert not (ff / "e0/labels_fake_train.parquet").exists()
+    t = pd.read_parquet(ff / "e0/labels_fake_train.parquet")
+    raw = pd.read_parquet(ff / "manifest_raw.parquet")
+    assert len(t) and set(t.path) <= set(raw[(raw.split == "train") & (raw.label == 1)].path)
+    assert t.mask_path.str.startswith("e0/masks_fake/train/").all() and not (ff / "e0/labels_rep_train_fake.parquet").exists()
     f = pd.read_parquet(ff / "e0/labels_fake_val.parquet")
     assert list(f.columns) == L.FAKE_COLS and (f.status == "ok").all() and (f.vis_mouth == 1).all()
     assert all((ff / p).exists() for p in f.mask_path)
@@ -129,6 +132,23 @@ def test_limit_then_full_and_missing_inputs(synth):
     (ff / "manifest_aug_test.parquet").unlink()
     keep = snap(synth.out)
     assert go(synth, "--splits", "val", "test") == 2 and snap(synth.out) == keep
+
+
+def test_train_fake_is_independent_of_train_rep(synth):
+    """Thêm nhãn fake train sau khi đã có nhãn rep (kể cả do bản code cũ sinh): không đụng gì cái đã có, và ngược lại."""
+    ff = synth.out / "ffpp"
+    assert go(synth, "--splits", "train") == 0
+    run = ff / "e0/_state/train/run.json"
+    run.write_text(run.read_text(encoding="utf-8").replace('"code_sha256": "', '"code_sha256": "cu'), encoding="utf-8")
+    before = snap(synth.out)
+    assert go(synth, "--splits", "train_fake", "--frames-per-tid", "2") == 0
+    after = snap(synth.out)
+    assert {k: after.get(k) for k in before} == before and len(after) > len(before)
+    assert pd.read_parquet(ff / "e0/labels_fake_train.parquet").groupby(["tid", "method"]).size().max() == 2
+    keep = {k: v for k, v in after.items() if "fake" in k}
+    assert go(synth, "--splits", "train") == 2 and go(synth, "--splits", "train", "--fresh") == 0
+    now = snap(synth.out)
+    assert {k: now.get(k) for k in keep} == keep
 
 
 def test_wrong_rep_image_is_gate(synth):
