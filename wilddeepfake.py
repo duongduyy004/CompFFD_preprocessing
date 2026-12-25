@@ -15,8 +15,8 @@ from pathlib import Path
 import common as C
 import cross_common as X
 
-SRC = r"F:\DeepFakedata\WildDeepFake_offical"
-OUT = r"C:\duy_output\WildDeepFake"
+SRC = r"F:\DeepFakedata\WildDeepfake_official"
+OUT = r"C:\duy_output\WildDeepfake"
 
 
 def _frame_no(stem: str) -> int | None:
@@ -76,7 +76,7 @@ def list_items(src: Path) -> list[X.Item]:
     return out
 
 
-SPEC = X.Spec("WildDeepFake", "wilddeepfake.py", SRC, OUT, list_items, 806, crop=False)
+SPEC = X.Spec("WildDeepfake", "wilddeepfake.py", SRC, OUT, list_items, 806, crop=False)
 
 
 def main(argv=None, *, det=None) -> int:

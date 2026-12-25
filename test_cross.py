@@ -16,7 +16,7 @@ import uadfv
 import wilddeepfake as wdf
 from _synth import FakeDet, fd, touch, write_flat_mp4
 
-MODS = {"DFD": dfd, "UADFV": uadfv, "WildDeepFake": wdf}
+MODS = {"DFD": dfd, "UADFV": uadfv, "WildDeepfake": wdf}
 
 
 @pytest.fixture
@@ -161,9 +161,9 @@ def test_wdf_uses_images_as_is(cfg, tmp_path):
     class NoDet:
         def detect_batch(self, imgs):
             raise AssertionError("wdf không được detect")
-    src, d = make("WildDeepFake", tmp_path / "s/deepfake_in_the_wild"), tmp_path / "o"
-    assert go(cfg, "WildDeepFake", src.parent, d, det=NoDet()) == 2  # 3 chuỗi, bộ chuẩn 806
-    assert go(cfg, "WildDeepFake", src.parent, d, "--allow-count", "--zip", det=NoDet()) == 0
+    src, d = make("WildDeepfake", tmp_path / "s/deepfake_in_the_wild"), tmp_path / "o"
+    assert go(cfg, "WildDeepfake", src.parent, d, det=NoDet()) == 2  # 3 chuỗi, bộ chuẩn 806
+    assert go(cfg, "WildDeepfake", src.parent, d, "--allow-count", "--zip", det=NoDet()) == 0
     man = pd.read_parquet(d / "manifest.parquet")
     assert man.groupby("video_id").size().to_dict() == {"WDF-real__0__0__real__7": 8, "WDF-real__0__0__real__8": 3,
                                                         "WDF-fake__0__0__fake__7": 8}
@@ -177,14 +177,14 @@ def test_wdf_uses_images_as_is(cfg, tmp_path):
     for k in ("real", "fake"):
         with tarfile.open(src / f"{k}_test/0.tar.gz") as t:
             t.extractall(tmp_path / f"x/{k}_test/0", filter="data")
-    assert go(cfg, "WildDeepFake", tmp_path / "x", tmp_path / "o2", "--allow-count", det=NoDet()) == 0
+    assert go(cfg, "WildDeepfake", tmp_path / "x", tmp_path / "o2", "--allow-count", det=NoDet()) == 0
     pd.testing.assert_frame_equal(man, pd.read_parquet(tmp_path / "o2/manifest.parquet"))
 
 
 def test_wdf_refuses_ambiguous(tmp_path):
     with pytest.raises(C.GateError, match="số frame"):
         wdf.sequences(["x/0.png", "x/khong_so.png"], "t")
-    src = make("WildDeepFake", tmp_path / "s")
+    src = make("WildDeepfake", tmp_path / "s")
     (src / "real_test/1").mkdir()
     with pytest.raises(C.GateError, match="cả file tar"):
         wdf.list_items(src)
